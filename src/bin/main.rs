@@ -12,7 +12,7 @@ use core::{
 
 use cst92xx::{CST92xx, Orientation, TouchConfig};
 
-use embassy_embedded_hal::shared_bus::asynch::i2c::I2cDevice;
+use embassy_embedded_hal::shared_bus::{I2cDeviceError, asynch::i2c::I2cDevice};
 use embassy_executor::Spawner;
 use embassy_futures::join::join;
 use embassy_sync::{
@@ -26,16 +26,21 @@ use esp_hal::{
     dma_rx_buffer, dma_tx_buffer,
     gpio::{Input, InputConfig, Level, Output, OutputConfig},
     i2c::master::{Config as I2cConfig, I2c, SoftwareTimeout},
-    peripherals::GPIO1,
+    peripherals::{GPIO1, GPIO2, GPIO11},
     psram::{Psram, PsramConfig, PsramMode, SpiRamFreq},
     spi::{
         Mode,
         master::{Config as SpiConfig, Spi, SpiDma},
     },
+    system::Cpu,
     time::Rate,
     timer::timg::TimerGroup,
 };
 use esp_hal_co5300::{Co5300, Config};
+use esp_rtos::{
+    embassy::Executor,
+    thread::{Stack, ThreadSpawner},
+};
 use log::{error, info};
 use slint::{
     ComponentHandle, LogicalPosition, PhysicalSize, Window,
@@ -45,7 +50,7 @@ use slint::{
     },
 };
 
-use static_cell::StaticCell;
+use static_cell::{ConstStaticCell, StaticCell};
 
 #[path = "../axp2101.rs"]
 mod axp2101;
@@ -65,6 +70,8 @@ slint::include_modules!();
 type Bus = I2c<'static, esp_hal::Async>;
 type Device = I2cDevice<'static, CriticalSectionRawMutex, Bus>;
 static I2C_BUS: StaticCell<Mutex<CriticalSectionRawMutex, Bus>> = StaticCell::new();
+static I2C_STACK: ConstStaticCell<Stack<8192>> = ConstStaticCell::new(Stack::new());
+static I2C_EXECUTOR: StaticCell<Executor> = StaticCell::new();
 const TOUCH_QUEUE_DEPTH: usize = 8;
 static TOUCH_EVENTS: Channel<CriticalSectionRawMutex, touch::Event, TOUCH_QUEUE_DEPTH> =
     Channel::new();
@@ -83,10 +90,22 @@ impl Platform for DisplayPlatform {
 }
 
 #[esp_rtos::main]
-async fn main(spawner: Spawner) -> ! {
+async fn main(_spawner: Spawner) -> ! {
     esp_println::logger::init_logger_from_env();
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
+    info!("Waveshare Rust: starting PSRAM detection");
+    // Finish cache/PSRAM setup before starting any worker or scheduler interrupts.
+    let psram = Psram::new(
+        peripherals.PSRAM,
+        PsramConfig {
+            mode: PsramMode::OctalSpi,
+            ram_frequency: SpiRamFreq::Freq80m,
+            ..Default::default()
+        },
+    );
+    let (pointer, bytes) = psram.raw_parts();
+
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0);
 
@@ -101,36 +120,15 @@ async fn main(spawner: Spawner) -> ! {
     .map(|i2c| {
         i2c.with_sda(peripherals.GPIO15)
             .with_scl(peripherals.GPIO14)
-            .into_async()
     });
     match i2c {
-        Ok(i2c) => {
-            let bus = I2C_BUS.init(Mutex::new(i2c));
-            match poll_axp2101(I2cDevice::new(bus)) {
-                Ok(token) => spawner.spawn(token),
-                Err(err) => error!("AXP2101: task allocation failed: {err}"),
-            }
-            let reset = Output::new(peripherals.GPIO2, Level::High, OutputConfig::default());
-            let irq = Input::new(peripherals.GPIO11, InputConfig::default());
-            match read_touch(I2cDevice::new(bus), reset, irq) {
-                Ok(token) => spawner.spawn(token),
-                Err(err) => error!("CST92xx: task allocation failed: {err}"),
-            }
+        Ok(i2c) => start_i2c_tasks(i2c, peripherals.GPIO2, peripherals.GPIO11),
+        Err(err) => {
+            error!("AXP2101: I2C configuration failed: {err:?}");
+            error!("CST92xx: disabled because I2C1 is unavailable");
         }
-        Err(err) => error!("AXP2101/CST92xx: I2C configuration failed: {err:?}"),
     }
 
-    info!("Waveshare Rust: starting PSRAM detection");
-    // Match the Waveshare LVGL demo's bus settings, but detect capacity at boot.
-    let psram = Psram::new(
-        peripherals.PSRAM,
-        PsramConfig {
-            mode: PsramMode::OctalSpi,
-            ram_frequency: SpiRamFreq::Freq80m,
-            ..Default::default()
-        },
-    );
-    let (pointer, bytes) = psram.raw_parts();
     let start_display = || -> Result<Co5300<'static>, ()> {
         let spi = Spi::new(
             peripherals.SPI2,
@@ -178,10 +176,40 @@ async fn main(spawner: Spawner) -> ! {
     }
 }
 
+fn start_i2c_tasks(i2c: I2c<'static, Blocking>, reset: GPIO2<'static>, irq: GPIO11<'static>) {
+    // Let I2C transactions with a 5 ms deadline preempt the blocking QSPI transfer.
+    // Bind the I2C interrupt on the core where this thread will stay.
+    drop(
+        ThreadSpawner::from_static(I2C_STACK.take())
+            .with_pinned_to(Cpu::current())
+            .with_priority(1)
+            .spawn(move || {
+                I2C_EXECUTOR.init_with(Executor::new).run(|spawner| {
+                    let bus = I2C_BUS.init(Mutex::new(i2c.into_async()));
+                    match poll_axp2101(I2cDevice::new(bus)) {
+                        Ok(token) => spawner.spawn(token),
+                        Err(err) => error!("AXP2101: task allocation failed: {err}"),
+                    }
+                    let reset = Output::new(reset, Level::High, OutputConfig::default());
+                    let irq = Input::new(irq, InputConfig::default());
+                    match read_touch(I2cDevice::new(bus), reset, irq) {
+                        Ok(token) => spawner.spawn(token),
+                        Err(err) => error!("CST92xx: task allocation failed: {err}"),
+                    }
+                });
+            }),
+    );
+}
+
 #[embassy_executor::task]
 async fn poll_axp2101(mut i2c: Device) {
     let mut transport = async |addr: u8, write: &[u8], read: &mut [u8]| {
-        embedded_hal_async::i2c::I2c::write_read(&mut i2c, addr, write, read).await
+        embedded_hal_async::i2c::I2c::write_read(&mut i2c, addr, write, read)
+            .await
+            .map_err(|err| match err {
+                I2cDeviceError::I2c(source) => source,
+                I2cDeviceError::Config => unreachable!("I2cDevice does not reconfigure the bus"),
+            })
     };
     match axp2101::probe(&mut transport).await {
         Ok(id) => info!("AXP2101: addr=0x34 id=0x{id:02X}"),
@@ -251,6 +279,8 @@ async fn read_touch(device: Device, reset: Output<'static>, mut irq: Input<'stat
                 info!("CST92xx: {event:?}");
                 TOUCH_EVENTS.send(event).await;
             }
+            // An IRQ storm must not keep taking the bus or keep Slint from running.
+            Timer::after_millis(1).await;
         }
     };
     join(watch_irq, read_reports).await;
@@ -297,6 +327,25 @@ fn init_display(
     Ok(display)
 }
 
+fn drain_touch_events(ui: &Phase3) {
+    for _ in 0..TOUCH_QUEUE_DEPTH {
+        let Ok(event) = TOUCH_EVENTS.try_receive() else {
+            break;
+        };
+        match event {
+            touch::Event::Press(x, y) | touch::Event::Move(x, y) => {
+                ui.set_touch_x(f32::from(x));
+                ui.set_touch_y(f32::from(y));
+                ui.set_touch_active(true);
+            }
+            touch::Event::Release(..) | touch::Event::Cancel => ui.set_touch_active(false),
+        }
+        if let Err(err) = dispatch_touch(ui.window(), event) {
+            error!("Slint: pointer dispatch failed: {err}");
+        }
+    }
+}
+
 async fn run_slint(
     display: &mut Co5300<'_>,
     framebuffer: &mut [Rgb565Pixel],
@@ -317,22 +366,7 @@ async fn run_slint(
     let mut next_heartbeat = Instant::now();
     loop {
         slint::platform::update_timers_and_animations();
-        for _ in 0..TOUCH_QUEUE_DEPTH {
-            let Ok(event) = TOUCH_EVENTS.try_receive() else {
-                break;
-            };
-            match event {
-                touch::Event::Press(x, y) | touch::Event::Move(x, y) => {
-                    ui.set_touch_x(f32::from(x));
-                    ui.set_touch_y(f32::from(y));
-                    ui.set_touch_active(true);
-                }
-                touch::Event::Release(..) | touch::Event::Cancel => ui.set_touch_active(false),
-            }
-            if let Err(err) = dispatch_touch(ui.window(), event) {
-                error!("Slint: pointer dispatch failed: {err}");
-            }
-        }
+        drain_touch_events(&ui);
         window.draw_if_needed(|renderer| {
             let render_start = Instant::now();
             renderer.render(framebuffer, usize::from(FRAME_WIDTH));
