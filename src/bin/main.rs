@@ -54,6 +54,8 @@ use static_cell::{ConstStaticCell, StaticCell};
 
 #[path = "../axp2101.rs"]
 mod axp2101;
+#[path = "main/board_bus.rs"]
+mod board_bus;
 #[path = "main/frame_stats.rs"]
 mod frame_stats;
 #[path = "main/framebuffer.rs"]
@@ -237,7 +239,8 @@ async fn read_touch(device: Device, reset: Output<'static>, mut irq: Input<'stat
         },
         ..TouchConfig::default().with_target_resolution(FRAME_WIDTH, FRAME_HEIGHT)
     };
-    let mut driver = CST92xx::new(device, Delay)
+    let transport = board_bus::BoardBus(device, async || Timer::after_millis(2).await);
+    let mut driver = CST92xx::new(transport, Delay)
         .with_reset(reset)
         .with_config(config);
     if let Err(err) = driver.init().await {
@@ -269,7 +272,8 @@ async fn read_touch(device: Device, reset: Output<'static>, mut irq: Input<'stat
             pending.wait().await;
             TOUCH_READS.fetch_add(1, Ordering::Relaxed);
             let event = match driver.touches().await {
-                Ok(points) => pointer.update(points.map(|p| p.map(|p| (p.track_id, p.x, p.y)))),
+                // The Waveshare report used by BoardBus contains only the first contact.
+                Ok([first, _]) => pointer.update([first.map(|p| (p.track_id, p.x, p.y)), None]),
                 Err(err) => {
                     error!("CST92xx: report read failed: {err:?}");
                     pointer.cancel()
