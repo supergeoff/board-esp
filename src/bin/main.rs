@@ -26,7 +26,7 @@ use esp_hal::{
     dma_rx_buffer, dma_tx_buffer,
     gpio::{Input, InputConfig, Level, Output, OutputConfig},
     i2c::master::{Config as I2cConfig, I2c, SoftwareTimeout},
-    peripherals::{GPIO1, GPIO2, GPIO11},
+    peripherals::{GPIO0, GPIO1, GPIO2, GPIO3, GPIO11},
     psram::{Psram, PsramConfig, PsramMode, SpiRamFreq},
     spi::{
         Mode,
@@ -56,6 +56,8 @@ use static_cell::{ConstStaticCell, StaticCell};
 mod axp2101;
 #[path = "main/board_bus.rs"]
 mod board_bus;
+#[path = "main/button.rs"]
+mod button;
 #[path = "main/frame_stats.rs"]
 mod frame_stats;
 #[path = "main/framebuffer.rs"]
@@ -63,6 +65,7 @@ mod framebuffer;
 #[path = "main/touch.rs"]
 mod touch;
 
+use button::{Button, Transition};
 use frame_stats::FrameStats;
 use framebuffer::{FRAME_HEIGHT, FRAME_WIDTH, FRAMEBUFFER_PIXELS};
 
@@ -72,12 +75,21 @@ slint::include_modules!();
 type Bus = I2c<'static, esp_hal::Async>;
 type Device = I2cDevice<'static, CriticalSectionRawMutex, Bus>;
 static I2C_BUS: StaticCell<Mutex<CriticalSectionRawMutex, Bus>> = StaticCell::new();
-static I2C_STACK: ConstStaticCell<Stack<8192>> = ConstStaticCell::new(Stack::new());
-static I2C_EXECUTOR: StaticCell<Executor> = StaticCell::new();
+static IO_STACK: ConstStaticCell<Stack<8192>> = ConstStaticCell::new(Stack::new());
+static IO_EXECUTOR: StaticCell<Executor> = StaticCell::new();
 const TOUCH_QUEUE_DEPTH: usize = 8;
 static TOUCH_EVENTS: Channel<CriticalSectionRawMutex, touch::Event, TOUCH_QUEUE_DEPTH> =
     Channel::new();
 static TOUCH_READS: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Clone, Copy, Debug)]
+enum Key {
+    Boot,
+    Pwr,
+}
+
+const BUTTON_QUEUE_DEPTH: usize = 8;
+static BUTTON_EVENTS: Channel<CriticalSectionRawMutex, Key, BUTTON_QUEUE_DEPTH> = Channel::new();
 
 struct DisplayPlatform(Rc<MinimalSoftwareWindow>);
 
@@ -123,13 +135,19 @@ async fn main(_spawner: Spawner) -> ! {
         i2c.with_sda(peripherals.GPIO15)
             .with_scl(peripherals.GPIO14)
     });
-    match i2c {
-        Ok(i2c) => start_i2c_tasks(i2c, peripherals.GPIO2, peripherals.GPIO11),
-        Err(err) => {
+    let i2c = i2c
+        .map_err(|err| {
             error!("AXP2101: I2C configuration failed: {err:?}");
             error!("CST92xx: disabled because I2C1 is unavailable");
-        }
-    }
+        })
+        .ok();
+    start_io_tasks(
+        i2c,
+        peripherals.GPIO2,
+        peripherals.GPIO11,
+        peripherals.GPIO0,
+        peripherals.GPIO3,
+    );
 
     let start_display = || -> Result<Co5300<'static>, ()> {
         let spi = Spi::new(
@@ -178,29 +196,73 @@ async fn main(_spawner: Spawner) -> ! {
     }
 }
 
-fn start_i2c_tasks(i2c: I2c<'static, Blocking>, reset: GPIO2<'static>, irq: GPIO11<'static>) {
-    // Let I2C transactions with a 5 ms deadline preempt the blocking QSPI transfer.
+fn start_io_tasks(
+    i2c: Option<I2c<'static, Blocking>>,
+    reset: GPIO2<'static>,
+    irq: GPIO11<'static>,
+    boot: GPIO0<'static>,
+    pwr: GPIO3<'static>,
+) {
+    // Service I2C deadlines and GPIO input during the blocking QSPI transfer.
     // Bind the I2C interrupt on the core where this thread will stay.
     drop(
-        ThreadSpawner::from_static(I2C_STACK.take())
+        ThreadSpawner::from_static(IO_STACK.take())
             .with_pinned_to(Cpu::current())
             .with_priority(1)
             .spawn(move || {
-                I2C_EXECUTOR.init_with(Executor::new).run(|spawner| {
-                    let bus = I2C_BUS.init(Mutex::new(i2c.into_async()));
-                    match poll_axp2101(I2cDevice::new(bus)) {
-                        Ok(token) => spawner.spawn(token),
-                        Err(err) => error!("AXP2101: task allocation failed: {err}"),
+                IO_EXECUTOR.init_with(Executor::new).run(|spawner| {
+                    if let Some(i2c) = i2c {
+                        let bus = I2C_BUS.init(Mutex::new(i2c.into_async()));
+                        match poll_axp2101(I2cDevice::new(bus)) {
+                            Ok(token) => spawner.spawn(token),
+                            Err(err) => error!("AXP2101: task allocation failed: {err}"),
+                        }
+                        let reset = Output::new(reset, Level::High, OutputConfig::default());
+                        let irq = Input::new(irq, InputConfig::default());
+                        match read_touch(I2cDevice::new(bus), reset, irq) {
+                            Ok(token) => spawner.spawn(token),
+                            Err(err) => error!("CST92xx: task allocation failed: {err}"),
+                        }
                     }
-                    let reset = Output::new(reset, Level::High, OutputConfig::default());
-                    let irq = Input::new(irq, InputConfig::default());
-                    match read_touch(I2cDevice::new(bus), reset, irq) {
+                    let boot = Input::new(boot, InputConfig::default());
+                    let pwr = Input::new(pwr, InputConfig::default());
+                    match read_buttons(boot, pwr) {
                         Ok(token) => spawner.spawn(token),
-                        Err(err) => error!("CST92xx: task allocation failed: {err}"),
+                        Err(err) => error!("Buttons: task allocation failed: {err}"),
                     }
                 });
             }),
     );
+}
+
+#[embassy_executor::task]
+async fn read_buttons(boot: Input<'static>, pwr: Input<'static>) {
+    join(watch_button(boot, Key::Boot), watch_button(pwr, Key::Pwr)).await;
+}
+
+async fn watch_button(mut pin: Input<'static>, key: Key) {
+    let initial_high = pin.is_high();
+    info!("Button {key:?}: initial high={initial_high}");
+    // shortcut: PWR learns idle at boot until its polarity is verified on the board.
+    let mut button = Button::new(match key {
+        Key::Boot => true,
+        Key::Pwr => initial_high,
+    });
+    loop {
+        if button.target_high() {
+            pin.wait_for_high().await;
+        } else {
+            pin.wait_for_low().await;
+        }
+        Timer::after_millis(20).await;
+        let high = pin.is_high();
+        if let Some(transition) = button.confirm(high) {
+            info!("Button {key:?}: {transition:?}, high={high}");
+            if transition == Transition::Press {
+                BUTTON_EVENTS.send(key).await;
+            }
+        }
+    }
 }
 
 #[embassy_executor::task]
@@ -350,6 +412,18 @@ fn drain_touch_events(ui: &Phase3) {
     }
 }
 
+fn drain_button_events(ui: &Phase3) {
+    for _ in 0..BUTTON_QUEUE_DEPTH {
+        let Ok(key) = BUTTON_EVENTS.try_receive() else {
+            break;
+        };
+        match key {
+            Key::Boot => ui.set_boot_count(ui.get_boot_count().saturating_add(1)),
+            Key::Pwr => ui.set_pwr_count(ui.get_pwr_count().saturating_add(1)),
+        }
+    }
+}
+
 async fn run_slint(
     display: &mut Co5300<'_>,
     framebuffer: &mut [Rgb565Pixel],
@@ -371,6 +445,7 @@ async fn run_slint(
     loop {
         slint::platform::update_timers_and_animations();
         drain_touch_events(&ui);
+        drain_button_events(&ui);
         window.draw_if_needed(|renderer| {
             let render_start = Instant::now();
             renderer.render(framebuffer, usize::from(FRAME_WIDTH));

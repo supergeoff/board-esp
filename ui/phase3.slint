@@ -6,6 +6,19 @@ export component Phase3 inherits Window {
     in property <length> touch-x;
     in property <length> touch-y;
     in property <bool> touch-active;
+    in property <int> boot-count: 0;
+    in property <int> pwr-count: 0;
+
+    Text {
+        x: 63px;
+        y: 112px;
+        width: 340px;
+        height: 40px;
+        text: "BOOT : \{root.boot-count}    PWR : \{root.pwr-count}";
+        color: #ffffff;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
 
     Rectangle {
         width: 64px;
