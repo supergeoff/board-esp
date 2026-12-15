@@ -4,7 +4,7 @@
 
 extern crate alloc;
 
-use alloc::{boxed::Box, format, rc::Rc, string::ToString};
+use alloc::{boxed::Box, rc::Rc, string::ToString};
 use core::time::Duration;
 
 use embassy_executor::Spawner;
@@ -78,7 +78,10 @@ async fn main(spawner: Spawner) -> ! {
     )
     .map(|i2c| i2c.with_sda(peripherals.GPIO15).with_scl(peripherals.GPIO14));
     match i2c {
-        Ok(i2c) => spawner.spawn(poll_axp2101(i2c).unwrap()),
+        Ok(i2c) => match poll_axp2101(i2c) {
+            Ok(token) => spawner.spawn(token),
+            Err(err) => error!("AXP2101: task allocation failed: {err}"),
+        },
         Err(err) => error!("AXP2101: I2C configuration failed: {err:?}"),
     }
 
@@ -154,15 +157,7 @@ async fn poll_axp2101(mut i2c: I2c<'static, Blocking>) {
     }
     loop {
         match axp2101::sample(&mut transport) {
-            Ok(sample) => {
-                let battery = sample.battery_percent.map_or_else(|| "absent".into(), |v| format!("{v}%"));
-                let setpoint = sample.aldo1_setpoint_mv.map_or_else(|| "unknown".into(), |v| format!("{v}mV"));
-                info!(
-                    "AXP2101: battery={battery} charger={:?} ALDO1={} setpoint={setpoint}",
-                    sample.charge_stage,
-                    if sample.aldo1_enabled { "on" } else { "off" }
-                );
-            }
+            Ok(sample) => info!("AXP2101: {sample}"),
             Err(err) => error!("AXP2101: sample failed: {err:?}"),
         }
         Timer::after_secs(5).await;
