@@ -13,6 +13,12 @@ pub struct FrameReport {
     pub mean_transfer_us: u64,
 }
 
+impl FrameReport {
+    pub fn meets_fps_target(&self) -> bool {
+        self.fps >= 20.0
+    }
+}
+
 impl FrameStats {
     pub fn record(&mut self, render_us: u64, transfer_us: u64) {
         self.frames += 1;
@@ -58,8 +64,20 @@ mod tests {
         }
         let report = stats.take_if_ready(5_000_000).unwrap();
         assert_eq!(report.fps, 20.0);
+        assert!(report.meets_fps_target());
         assert_eq!(report.mean_render_us, 10_000);
         assert_eq!(report.mean_transfer_us, 25_000);
+    }
+
+    #[test]
+    fn rounded_twenty_fps_can_still_miss_target() {
+        let mut stats = FrameStats::default();
+        for _ in 0..100 {
+            stats.record(10_000, 25_000);
+        }
+        let report = stats.take_if_ready(5_001_000).unwrap();
+        assert_eq!(format!("{:.2}", report.fps), "20.00");
+        assert!(!report.meets_fps_target());
     }
 
     #[test]

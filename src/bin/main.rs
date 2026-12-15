@@ -11,13 +11,15 @@ use embassy_executor::Spawner;
 use embassy_time::{Instant, Timer};
 use esp_backtrace as _;
 use esp_hal::{
+    Blocking,
     clock::CpuClock,
     dma_rx_buffer, dma_tx_buffer,
     gpio::{Level, Output, OutputConfig},
+    peripherals::GPIO1,
     psram::{Psram, PsramConfig, PsramMode, SpiRamFreq},
     spi::{
         Mode,
-        master::{Config as SpiConfig, Spi},
+        master::{Config as SpiConfig, Spi, SpiDma},
     },
     time::Rate,
     timer::timg::TimerGroup,
@@ -75,7 +77,6 @@ async fn main(_spawner: Spawner) -> ! {
     );
     let (pointer, bytes) = psram.raw_parts();
     let start_display = || -> Result<Co5300<'static>, ()> {
-        let config = Config::default();
         let spi = Spi::new(
             peripherals.SPI2,
             SpiConfig::default()
@@ -90,17 +91,7 @@ async fn main(_spawner: Spawner) -> ! {
         .with_sio2(peripherals.GPIO6)
         .with_sio3(peripherals.GPIO7)
         .with_dma(peripherals.DMA_CH0);
-        const TX_BYTES: usize = 4096;
-        let tx0 = dma_tx_buffer!(TX_BYTES).map_err(|err| error!("CO5300: TX0 DMA: {err:?}"))?;
-        let tx1 = dma_tx_buffer!(TX_BYTES).map_err(|err| error!("CO5300: TX1 DMA: {err:?}"))?;
-        let rx = dma_rx_buffer!(64).map_err(|err| error!("CO5300: RX DMA: {err:?}"))?;
-        let reset = Output::new(peripherals.GPIO1, Level::High, OutputConfig::default());
-        let mut display = Co5300::new(spi, [tx0, tx1], rx, reset, config)
-            .map_err(|err| error!("CO5300: driver configuration failed: {err:?}"))?;
-        display
-            .init()
-            .map_err(|err| error!("CO5300: panel initialization failed: {err:?}"))?;
-        Ok(display)
+        init_display(spi, peripherals.GPIO1)
     };
     if let Some(layout) = framebuffer::psram_layout(pointer, bytes) {
         if let Ok(mut display) = start_display() {
@@ -130,6 +121,23 @@ async fn main(_spawner: Spawner) -> ! {
         info!("Waveshare Rust: PSRAM={bytes} bytes");
         Timer::after_secs(1).await;
     }
+}
+
+fn init_display(
+    spi: SpiDma<'static, Blocking>,
+    reset: GPIO1<'static>,
+) -> Result<Co5300<'static>, ()> {
+    const TX_BYTES: usize = 4096;
+    let tx0 = dma_tx_buffer!(TX_BYTES).map_err(|err| error!("CO5300: TX0 DMA: {err:?}"))?;
+    let tx1 = dma_tx_buffer!(TX_BYTES).map_err(|err| error!("CO5300: TX1 DMA: {err:?}"))?;
+    let rx = dma_rx_buffer!(64).map_err(|err| error!("CO5300: RX DMA: {err:?}"))?;
+    let reset = Output::new(reset, Level::High, OutputConfig::default());
+    let mut display = Co5300::new(spi, [tx0, tx1], rx, reset, Config::default())
+        .map_err(|err| error!("CO5300: driver configuration failed: {err:?}"))?;
+    display
+        .init()
+        .map_err(|err| error!("CO5300: panel initialization failed: {err:?}"))?;
+    Ok(display)
 }
 
 async fn run_slint(
@@ -176,8 +184,13 @@ async fn run_slint(
                 );
                 if let Some(report) = stats.take_if_ready((completed - start).as_micros()) {
                     window_start = Some(completed);
+                    let target_status = if report.meets_fps_target() {
+                        "met"
+                    } else {
+                        "not met"
+                    };
                     info!(
-                        "Slint: {:.2} FPS, mean render={} us, mean transfer={} us",
+                        "Slint: {:.2} FPS (20 FPS target: {target_status}), mean render={} us, mean transfer={} us",
                         report.fps, report.mean_render_us, report.mean_transfer_us
                     );
                 }
