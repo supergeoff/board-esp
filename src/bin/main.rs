@@ -4,7 +4,7 @@
 
 extern crate alloc;
 
-use alloc::{boxed::Box, rc::Rc, string::ToString};
+use alloc::{boxed::Box, format, rc::Rc, string::ToString};
 use core::time::Duration;
 
 use embassy_executor::Spawner;
@@ -15,6 +15,7 @@ use esp_hal::{
     clock::CpuClock,
     dma_rx_buffer, dma_tx_buffer,
     gpio::{Level, Output, OutputConfig},
+    i2c::master::{Config as I2cConfig, I2c, SoftwareTimeout},
     peripherals::GPIO1,
     psram::{Psram, PsramConfig, PsramMode, SpiRamFreq},
     spi::{
@@ -34,6 +35,8 @@ use slint::{
     },
 };
 
+#[path = "../axp2101.rs"]
+mod axp2101;
 #[path = "main/frame_stats.rs"]
 mod frame_stats;
 #[path = "main/framebuffer.rs"]
@@ -58,12 +61,26 @@ impl Platform for DisplayPlatform {
 }
 
 #[esp_rtos::main]
-async fn main(_spawner: Spawner) -> ! {
+async fn main(spawner: Spawner) -> ! {
     esp_println::logger::init_logger_from_env();
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0);
+
+    let i2c = I2c::new(
+        peripherals.I2C1,
+        I2cConfig::default()
+            .with_frequency(Rate::from_khz(100))
+            .with_software_timeout(SoftwareTimeout::Transaction(
+                esp_hal::time::Duration::from_millis(5),
+            )),
+    )
+    .map(|i2c| i2c.with_sda(peripherals.GPIO15).with_scl(peripherals.GPIO14));
+    match i2c {
+        Ok(i2c) => spawner.spawn(poll_axp2101(i2c).unwrap()),
+        Err(err) => error!("AXP2101: I2C configuration failed: {err:?}"),
+    }
 
     info!("Waveshare Rust: starting PSRAM detection");
     // Match the Waveshare LVGL demo's bus settings, but detect capacity at boot.
@@ -120,6 +137,35 @@ async fn main(_spawner: Spawner) -> ! {
     loop {
         info!("Waveshare Rust: PSRAM={bytes} bytes");
         Timer::after_secs(1).await;
+    }
+}
+
+#[embassy_executor::task]
+async fn poll_axp2101(mut i2c: I2c<'static, Blocking>) {
+    let mut transport = |addr: u8, write: &[u8], read: &mut [u8]| {
+        i2c.write_read(addr, write, read)
+    };
+    match axp2101::probe(&mut transport) {
+        Ok(id) => info!("AXP2101: addr=0x34 id=0x{id:02X}"),
+        Err(err) => {
+            error!("AXP2101: probe failed: {err:?}");
+            return;
+        }
+    }
+    loop {
+        match axp2101::sample(&mut transport) {
+            Ok(sample) => {
+                let battery = sample.battery_percent.map_or_else(|| "absent".into(), |v| format!("{v}%"));
+                let setpoint = sample.aldo1_setpoint_mv.map_or_else(|| "unknown".into(), |v| format!("{v}mV"));
+                info!(
+                    "AXP2101: battery={battery} charger={:?} ALDO1={} setpoint={setpoint}",
+                    sample.charge_stage,
+                    if sample.aldo1_enabled { "on" } else { "off" }
+                );
+            }
+            Err(err) => error!("AXP2101: sample failed: {err:?}"),
+        }
+        Timer::after_secs(5).await;
     }
 }
 
