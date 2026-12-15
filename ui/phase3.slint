@@ -3,6 +3,10 @@ export component Phase3 inherits Window {
     height: 466px;
     background: #102038;
 
+    in property <length> touch-x;
+    in property <length> touch-y;
+    in property <bool> touch-active;
+
     Rectangle {
         width: 64px;
         height: 64px;
@@ -10,5 +14,33 @@ export component Phase3 inherits Window {
         background: #ffe04b;
         x: 201px + 140px * Math.sin(animation-tick() / 4s * 360deg);
         y: 201px;
+    }
+
+    Rectangle {
+        x: 153px;
+        y: 300px;
+        width: 160px;
+        height: 72px;
+        border-radius: 16px;
+        background: target.pressed ? #146b5a : #274563;
+
+        Text {
+            text: "Tactile";
+            color: #ffffff;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        target := TouchArea {}
+    }
+
+    if root.touch-active: Rectangle {
+        x: root.touch-x - 6px;
+        y: root.touch-y - 6px;
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        background: #ffffff;
+        border-width: 2px;
+        border-color: #102038;
     }
 }

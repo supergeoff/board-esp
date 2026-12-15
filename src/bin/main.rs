@@ -5,18 +5,26 @@
 extern crate alloc;
 
 use alloc::{boxed::Box, rc::Rc, string::ToString};
-use core::time::Duration;
+use core::{
+    sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
+};
+
+use cst92xx::{CST92xx, Orientation, TouchConfig};
 
 use embassy_embedded_hal::shared_bus::asynch::i2c::I2cDevice;
 use embassy_executor::Spawner;
-use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, mutex::Mutex};
-use embassy_time::{Instant, Timer};
+use embassy_futures::join::join;
+use embassy_sync::{
+    blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, mutex::Mutex, signal::Signal,
+};
+use embassy_time::{Delay, Instant, Timer};
 use esp_backtrace as _;
 use esp_hal::{
     Blocking,
     clock::CpuClock,
     dma_rx_buffer, dma_tx_buffer,
-    gpio::{Level, Output, OutputConfig},
+    gpio::{Input, InputConfig, Level, Output, OutputConfig},
     i2c::master::{Config as I2cConfig, I2c, SoftwareTimeout},
     peripherals::GPIO1,
     psram::{Psram, PsramConfig, PsramMode, SpiRamFreq},
@@ -30,9 +38,9 @@ use esp_hal::{
 use esp_hal_co5300::{Co5300, Config};
 use log::{error, info};
 use slint::{
-    ComponentHandle, PhysicalSize,
+    ComponentHandle, LogicalPosition, PhysicalSize, Window,
     platform::{
-        Platform, PlatformError, WindowAdapter,
+        Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent,
         software_renderer::{MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel},
     },
 };
@@ -45,6 +53,8 @@ mod axp2101;
 mod frame_stats;
 #[path = "main/framebuffer.rs"]
 mod framebuffer;
+#[path = "main/touch.rs"]
+mod touch;
 
 use frame_stats::FrameStats;
 use framebuffer::{FRAME_HEIGHT, FRAME_WIDTH, FRAMEBUFFER_PIXELS};
@@ -55,6 +65,10 @@ slint::include_modules!();
 type Bus = I2c<'static, esp_hal::Async>;
 type Device = I2cDevice<'static, CriticalSectionRawMutex, Bus>;
 static I2C_BUS: StaticCell<Mutex<CriticalSectionRawMutex, Bus>> = StaticCell::new();
+const TOUCH_QUEUE_DEPTH: usize = 8;
+static TOUCH_EVENTS: Channel<CriticalSectionRawMutex, touch::Event, TOUCH_QUEUE_DEPTH> =
+    Channel::new();
+static TOUCH_READS: AtomicU32 = AtomicU32::new(0);
 
 struct DisplayPlatform(Rc<MinimalSoftwareWindow>);
 
@@ -96,8 +110,14 @@ async fn main(spawner: Spawner) -> ! {
                 Ok(token) => spawner.spawn(token),
                 Err(err) => error!("AXP2101: task allocation failed: {err}"),
             }
+            let reset = Output::new(peripherals.GPIO2, Level::High, OutputConfig::default());
+            let irq = Input::new(peripherals.GPIO11, InputConfig::default());
+            match read_touch(I2cDevice::new(bus), reset, irq) {
+                Ok(token) => spawner.spawn(token),
+                Err(err) => error!("CST92xx: task allocation failed: {err}"),
+            }
         }
-        Err(err) => error!("AXP2101: I2C configuration failed: {err:?}"),
+        Err(err) => error!("AXP2101/CST92xx: I2C configuration failed: {err:?}"),
     }
 
     info!("Waveshare Rust: starting PSRAM detection");
@@ -179,6 +199,87 @@ async fn poll_axp2101(mut i2c: Device) {
     }
 }
 
+#[embassy_executor::task]
+async fn read_touch(device: Device, reset: Output<'static>, mut irq: Input<'static>) {
+    let config = TouchConfig {
+        orientation: Orientation {
+            swap_xy: false,
+            mirror_x: true,
+            mirror_y: true,
+        },
+        ..TouchConfig::default().with_target_resolution(FRAME_WIDTH, FRAME_HEIGHT)
+    };
+    let mut driver = CST92xx::new(device, Delay)
+        .with_reset(reset)
+        .with_config(config);
+    if let Err(err) = driver.init().await {
+        error!("CST92xx: initialization failed: {err:?}");
+        return;
+    }
+    let chip = driver.chip_info();
+    info!("CST92xx: {} {chip:?}", driver.model_name());
+    if chip.resolution_x == 0 || chip.resolution_y == 0 {
+        error!("CST92xx: invalid panel resolution");
+        return;
+    }
+
+    // Coalesce pending IRQs, not decoded pointer transitions. Keep listening
+    // while I2C is busy or the display has not yet drained the event queue.
+    let pending = Signal::<CriticalSectionRawMutex, ()>::new();
+    if irq.is_low() {
+        pending.signal(());
+    }
+    let watch_irq = async {
+        loop {
+            irq.wait_for_falling_edge().await;
+            pending.signal(());
+        }
+    };
+    let read_reports = async {
+        let mut pointer = touch::Pointer::default();
+        loop {
+            pending.wait().await;
+            TOUCH_READS.fetch_add(1, Ordering::Relaxed);
+            let event = match driver.touches().await {
+                Ok(points) => pointer.update(points.map(|p| p.map(|p| (p.track_id, p.x, p.y)))),
+                Err(err) => {
+                    error!("CST92xx: report read failed: {err:?}");
+                    pointer.cancel()
+                }
+            };
+            if let Some(event) = event {
+                info!("CST92xx: {event:?}");
+                TOUCH_EVENTS.send(event).await;
+            }
+        }
+    };
+    join(watch_irq, read_reports).await;
+}
+
+fn dispatch_touch(window: &Window, event: touch::Event) -> Result<(), PlatformError> {
+    let position = |x, y| LogicalPosition::new(f32::from(x), f32::from(y));
+    let button = PointerEventButton::Left;
+    let pointer_event = match event {
+        touch::Event::Press(x, y) => WindowEvent::PointerPressed {
+            position: position(x, y),
+            button,
+        },
+        touch::Event::Move(x, y) => WindowEvent::PointerMoved {
+            position: position(x, y),
+        },
+        touch::Event::Release(x, y) => WindowEvent::PointerReleased {
+            position: position(x, y),
+            button,
+        },
+        touch::Event::Cancel => WindowEvent::PointerExited,
+    };
+    window.dispatch_event_with_result(pointer_event)?;
+    if matches!(event, touch::Event::Release(..)) {
+        window.dispatch_event_with_result(WindowEvent::PointerExited)?;
+    }
+    Ok(())
+}
+
 fn init_display(
     spi: SpiDma<'static, Blocking>,
     reset: GPIO1<'static>,
@@ -216,6 +317,22 @@ async fn run_slint(
     let mut next_heartbeat = Instant::now();
     loop {
         slint::platform::update_timers_and_animations();
+        for _ in 0..TOUCH_QUEUE_DEPTH {
+            let Ok(event) = TOUCH_EVENTS.try_receive() else {
+                break;
+            };
+            match event {
+                touch::Event::Press(x, y) | touch::Event::Move(x, y) => {
+                    ui.set_touch_x(f32::from(x));
+                    ui.set_touch_y(f32::from(y));
+                    ui.set_touch_active(true);
+                }
+                touch::Event::Release(..) | touch::Event::Cancel => ui.set_touch_active(false),
+            }
+            if let Err(err) = dispatch_touch(ui.window(), event) {
+                error!("Slint: pointer dispatch failed: {err}");
+            }
+        }
         window.draw_if_needed(|renderer| {
             let render_start = Instant::now();
             renderer.render(framebuffer, usize::from(FRAME_WIDTH));
@@ -257,7 +374,8 @@ async fn run_slint(
         });
         let now = Instant::now();
         if now >= next_heartbeat {
-            info!("Waveshare Rust: PSRAM={psram_bytes} bytes");
+            let reads = TOUCH_READS.load(Ordering::Relaxed);
+            info!("Waveshare Rust: PSRAM={psram_bytes} bytes, CST92xx reads={reads}");
             next_heartbeat = now + embassy_time::Duration::from_secs(1);
         }
         Timer::after_ticks(1).await;
