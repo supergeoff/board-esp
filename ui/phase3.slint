@@ -1,0 +1,14 @@
+export component Phase3 inherits Window {
+    width: 466px;
+    height: 466px;
+    background: #102038;
+
+    Rectangle {
+        width: 64px;
+        height: 64px;
+        border-radius: 32px;
+        background: #ffe04b;
+        x: 201px + 140px * Math.sin(animation-tick() / 4s * 360deg);
+        y: 201px;
+    }
+}

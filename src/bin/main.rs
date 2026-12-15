@@ -2,15 +2,13 @@
 #![no_main]
 #![deny(clippy::mem_forget, clippy::large_stack_frames)]
 
+extern crate alloc;
+
+use alloc::{boxed::Box, rc::Rc, string::ToString};
+use core::time::Duration;
+
 use embassy_executor::Spawner;
-use embassy_time::Timer;
-use embedded_graphics::{
-    mono_font::{MonoTextStyle, ascii::FONT_10X20},
-    pixelcolor::Rgb565,
-    prelude::{Dimensions, DrawTarget, Drawable, Point, RgbColor, Size},
-    primitives::Rectangle,
-    text::{Alignment, Baseline, Text, TextStyleBuilder},
-};
+use embassy_time::{Instant, Timer};
 use esp_backtrace as _;
 use esp_hal::{
     clock::CpuClock,
@@ -24,13 +22,38 @@ use esp_hal::{
     time::Rate,
     timer::timg::TimerGroup,
 };
-use esp_hal_co5300::{BufferedDisplay, Co5300, Config};
+use esp_hal_co5300::{Co5300, Config};
 use log::{error, info};
+use slint::{
+    ComponentHandle, PhysicalSize,
+    platform::{
+        Platform, PlatformError, WindowAdapter,
+        software_renderer::{MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel},
+    },
+};
 
+#[path = "main/frame_stats.rs"]
+mod frame_stats;
 #[path = "main/framebuffer.rs"]
 mod framebuffer;
 
+use frame_stats::FrameStats;
+use framebuffer::{FRAME_HEIGHT, FRAME_WIDTH, FRAMEBUFFER_PIXELS};
+
 esp_bootloader_esp_idf::esp_app_desc!();
+slint::include_modules!();
+
+struct DisplayPlatform(Rc<MinimalSoftwareWindow>);
+
+impl Platform for DisplayPlatform {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+        Ok(self.0.clone())
+    }
+
+    fn duration_since_start(&self) -> Duration {
+        Duration::from_micros(Instant::now().as_micros())
+    }
+}
 
 #[esp_rtos::main]
 async fn main(_spawner: Spawner) -> ! {
@@ -51,18 +74,8 @@ async fn main(_spawner: Spawner) -> ! {
         },
     );
     let (pointer, bytes) = psram.raw_parts();
-    let demo = || -> Result<Co5300<'static>, ()> {
+    let start_display = || -> Result<Co5300<'static>, ()> {
         let config = Config::default();
-        let count = usize::from(config.width) * usize::from(config.height);
-        let required_bytes = count * size_of::<u16>();
-        let pixels = pointer.cast::<u16>();
-        if !framebuffer::framebuffer_fits(pixels, bytes, required_bytes) {
-            error!(
-                "CO5300: unusable PSRAM framebuffer ({bytes} bytes, need {required_bytes} aligned bytes)"
-            );
-            return Err(());
-        }
-
         let spi = Spi::new(
             peripherals.SPI2,
             SpiConfig::default()
@@ -87,25 +100,31 @@ async fn main(_spawner: Spawner) -> ! {
         display
             .init()
             .map_err(|err| error!("CO5300: panel initialization failed: {err:?}"))?;
-
-        // SAFETY: The live Psram handle supplies this mapped range. Its size and alignment
-        // were checked, and no allocator, DMA or other code uses it. Initialize all pixels
-        // before creating the exclusive slice, which stays within this one-shot demo.
-        let framebuffer = unsafe {
-            pixels.write_bytes(0, count);
-            core::slice::from_raw_parts_mut(pixels, count)
-        };
-        draw_demo(&mut display, framebuffer)
-            .map_err(|err| error!("CO5300: drawing or flush failed: {err:?}"))?;
-        display.wait();
-        info!(
-            "CO5300: demo frame sent ({}x{})",
-            config.width, config.height
-        );
         Ok(display)
     };
-    // Keep the bus pin routing active while the panel displays the one-shot frame.
-    let _display = demo().ok();
+    if let Some(layout) = framebuffer::psram_layout(pointer, bytes) {
+        if let Ok(mut display) = start_display() {
+            // SAFETY: The live PSRAM mapping is permanent. The checked layout keeps the
+            // aligned, exclusively owned heap after the aligned framebuffer, within PSRAM.
+            let framebuffer = unsafe {
+                esp_alloc::HEAP.add_region(esp_alloc::HeapRegion::new(
+                    pointer.add(layout.heap_offset),
+                    layout.heap_bytes,
+                    esp_alloc::MemoryCapability::External.into(),
+                ));
+                // Slint 1.19.1 defines Rgb565Pixel as repr(transparent) over u16;
+                // zero-initialize all pixels before creating the exclusive slice.
+                let pixels = pointer.cast::<Rgb565Pixel>();
+                pixels.write_bytes(0, FRAMEBUFFER_PIXELS);
+                core::slice::from_raw_parts_mut(pixels, FRAMEBUFFER_PIXELS)
+            };
+            if let Err(err) = run_slint(&mut display, framebuffer, bytes).await {
+                error!("Slint: startup failed: {err}");
+            }
+        }
+    } else {
+        error!("CO5300: unusable PSRAM framebuffer and Slint heap ({bytes} bytes)");
+    }
 
     loop {
         info!("Waveshare Rust: PSRAM={bytes} bytes");
@@ -113,34 +132,65 @@ async fn main(_spawner: Spawner) -> ! {
     }
 }
 
-fn draw_demo(
+async fn run_slint(
     display: &mut Co5300<'_>,
-    framebuffer: &mut [u16],
-) -> Result<(), esp_hal_co5300::Error> {
-    let mut graphics = BufferedDisplay::new(display, framebuffer)?;
-    graphics.clear(Rgb565::BLUE)?;
-    let center = graphics.bounding_box().center();
-    // Mark the axes near the rim, where a shifted address window is easy to see.
-    for offset in [
-        Point::new(0, -208),
-        Point::new(0, 208),
-        Point::new(-208, 0),
-        Point::new(208, 0),
-    ] {
-        graphics.fill_solid(
-            &Rectangle::with_center(center + offset, Size::new(8, 8)),
-            Rgb565::WHITE,
-        )?;
+    framebuffer: &mut [Rgb565Pixel],
+    psram_bytes: usize,
+) -> Result<(), PlatformError> {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+    slint::platform::set_platform(Box::new(DisplayPlatform(window.clone())))
+        .map_err(|err| err.to_string())?;
+    let ui = Phase3::new()?;
+    window.set_size(PhysicalSize::new(
+        u32::from(FRAME_WIDTH),
+        u32::from(FRAME_HEIGHT),
+    ));
+    ui.show()?;
+
+    let mut stats = FrameStats::default();
+    let mut window_start: Option<Instant> = None;
+    let mut next_heartbeat = Instant::now();
+    loop {
+        slint::platform::update_timers_and_animations();
+        window.draw_if_needed(|renderer| {
+            let render_start = Instant::now();
+            renderer.render(framebuffer, usize::from(FRAME_WIDTH));
+            let transfer_start = Instant::now();
+            let result = display.write_pixels(
+                0,
+                0,
+                FRAME_WIDTH,
+                FRAME_HEIGHT,
+                framebuffer.iter().map(|pixel| pixel.0),
+            );
+            if let Err(err) = result {
+                error!("CO5300: frame transfer failed: {err:?}");
+                return;
+            }
+            display.wait();
+            let completed = Instant::now();
+            if let Some(start) = window_start {
+                stats.record(
+                    (transfer_start - render_start).as_micros(),
+                    (completed - transfer_start).as_micros(),
+                );
+                if let Some(report) = stats.take_if_ready((completed - start).as_micros()) {
+                    window_start = Some(completed);
+                    info!(
+                        "Slint: {:.2} FPS, mean render={} us, mean transfer={} us",
+                        report.fps, report.mean_render_us, report.mean_transfer_us
+                    );
+                }
+            } else {
+                window_start = Some(completed);
+                info!("CO5300: first Slint frame sent ({FRAME_WIDTH}x{FRAME_HEIGHT})");
+            }
+        });
+        let now = Instant::now();
+        if now >= next_heartbeat {
+            info!("Waveshare Rust: PSRAM={psram_bytes} bytes");
+            next_heartbeat = now + embassy_time::Duration::from_secs(1);
+        }
+        Timer::after_ticks(1).await;
     }
-    Text::with_text_style(
-        "CO5300 - Phase 2",
-        center,
-        MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE),
-        TextStyleBuilder::new()
-            .alignment(Alignment::Center)
-            .baseline(Baseline::Middle)
-            .build(),
-    )
-    .draw(&mut graphics)?;
-    graphics.flush()
 }

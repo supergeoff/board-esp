@@ -1,6 +1,12 @@
 fn main() {
     linker_be_nice();
     check_xtensa_linker_available();
+    slint_build::compile_with_config(
+        "ui/phase3.slint",
+        slint_build::CompilerConfiguration::new()
+            .embed_resources(slint_build::EmbedResourcesKind::EmbedForSoftwareRenderer),
+    )
+    .expect("compile Phase 3 Slint scene");
     // make sure linkall.x is the last linker script (otherwise might cause problems with flip-link)
     println!("cargo:rustc-link-arg=-Tlinkall.x");
 }

@@ -9,9 +9,15 @@ name = "board-esp"
 path = "./src/bin/main.rs"
 
 [dependencies]
-embedded-graphics = "0.8.2"
+esp-alloc = { version = "0.12.0", default-features = false, features = ["esp32s3", "global-allocator"] }
 esp-hal = { version = "~1.3.0", features = ["esp32s3", "log-04", "unstable"] }
-esp-hal-co5300 = { path = "vendor/esp-hal-co5300", features = ["embedded-graphics"] }
+esp-hal-co5300 = { path = "vendor/esp-hal-co5300" }
+slint = { version = "=1.19.1", default-features = false, features = [
+  "compat-1-2",
+  "unsafe-single-threaded",
+  "libm",
+  "renderer-software",
+] }
 
 esp-rtos = { version = "0.5.0", features = ["embassy", "esp32s3", "log-04"] }
 
@@ -32,6 +38,9 @@ esp-println = { version = "0.19.0", default-features = false, features = [
   "log-04",
 ] }
 
+
+[build-dependencies]
+slint-build = "=1.19.1"
 
 # For fine tuning these settings, please refer to https://doc.rust-lang.org/cargo/reference/profiles.html
 [profile.dev]
