@@ -40,7 +40,7 @@ build() { cargo +esp build --locked --release --target-dir "$HOME/.cache/wavesha
 
 **Interfaces:** Le module consomme des niveaux logiques (`true` = haut). Il expose `pub struct Button`, `pub enum Transition { Press, Release }`, `pub fn new(idle_high: bool) -> Self`, `pub fn target_high(&self) -> bool` et `pub fn confirm(&mut self, high: bool) -> Option<Transition>` sur `Button`. Le pilote de la tâche 2 assure la temporisation.
 
-- [ ] Écrire ces quatre tests indépendants avec `use super::{Button, Transition::*};`. Chaque appel à `confirm` représente la relecture après l’attente, pas le premier front.
+- [x] Écrire ces quatre tests indépendants avec `use super::{Button, Transition::*};`. Chaque appel à `confirm` représente la relecture après l’attente, pas le premier front.
 
 ```rust
 // bounce_returns_to_idle
@@ -76,10 +76,10 @@ assert_eq!(boot.confirm(false), None);
 assert_eq!(boot.confirm(true), Some(Release));
 ```
 
-- [ ] Lancer `host src/bin/main/button.rs` et vérifier que les types manquent.
-- [ ] Implémenter les signatures ci-dessus. Initialiser le dernier niveau confirmé au repos, attendre son opposé et ignorer les relectures inchangées. Dériver `Debug, PartialEq, Eq` sur `Transition`.
-- [ ] Relancer `host src/bin/main/button.rs` et vérifier quatre succès.
-- [ ] Exécuter `git add -- src/bin/main/button.rs && git diff --cached --check && git commit -m 'Confirm independent button press and release transitions'`.
+- [x] Lancer `host src/bin/main/button.rs` et vérifier que les types manquent.
+- [x] Implémenter les signatures ci-dessus. Initialiser le dernier niveau confirmé au repos, attendre son opposé et ignorer les relectures inchangées. Dériver `Debug, PartialEq, Eq` sur `Transition`.
+- [x] Relancer `host src/bin/main/button.rs` et vérifier quatre succès.
+- [x] Exécuter `git add -- src/bin/main/button.rs && git diff --cached --check && git commit -m 'Confirm independent button press and release transitions'`.
 
 ### Task 2: Relier les interruptions aux compteurs Slint
 
@@ -87,12 +87,12 @@ assert_eq!(boot.confirm(true), Some(Release));
 
 **Interfaces:** Dans `main.rs`, importer `button::{Button, Transition}` et définir `enum Key { Boot, Pwr }` (`Copy, Clone, Debug`), `static BUTTON_EVENTS: Channel<CriticalSectionRawMutex, Key, 8>`, `async fn watch_button(mut pin: Input<'static>, key: Key)`, `async fn read_buttons(boot: Input<'static>, pwr: Input<'static>)` et `fn drain_button_events(ui: &Phase3)`. Slint génère les accesseurs Rust `get_boot_count() -> i32`, `set_boot_count(i32)` et leurs équivalents pour PWR.
 
-- [ ] Déclarer `#[path = "main/button.rs"] mod button;`, `Key` et `BUTTON_EVENTS` initialisé avec `Channel::new()`. Dans `run_slint`, appeler `drain_button_events(&ui)` juste après `drain_touch_events(&ui)`. Consommer au plus huit événements avec `try_receive()` et incrémenter uniquement la propriété concernée via `saturating_add(1)`.
-- [ ] Lancer `build` et vérifier l’échec sur les accesseurs absents de `Phase3`.
-- [ ] Dans `ui/phase3.slint`, ajouter `in property <int> boot-count: 0;` et `in property <int> pwr-count: 0;`. Centrer « BOOT : 3    PWR : 2 » avec les valeurs dynamiques dans un `Text` blanc de 340 × 40 px en (63, 112), sans zone interactive. Conserver le composant `Phase3` et les éléments existants.
-- [ ] Remplacer `start_i2c_tasks` par `fn start_io_tasks(i2c: Option<I2c<'static, Blocking>>, reset: GPIO2<'static>, irq: GPIO11<'static>, boot: GPIO0<'static>, pwr: GPIO3<'static>)`. Démarrer le même thread, au même niveau de priorité, même si la configuration I²C échoue. Conserver les erreurs existantes et réserver l’initialisation du bus et de ses deux tâches au cas `Some`. Lancer séparément la tâche Embassy `read_buttons` avec deux `Input::new` et `InputConfig::default()` ; tracer tout échec d’allocation sans arrêter les autres tâches.
-- [ ] Dans `read_buttons`, exécuter les deux `watch_button` avec `embassy_futures::join::join`. Au début de chaque `watch_button`, lire une seule fois `let initial_high = pin.is_high();` et journaliser ce niveau. Construire `Button::new(true)` pour BOOT et `Button::new(initial_high)` pour PWR. Attendre `wait_for_high()` ou `wait_for_low()` selon `target_high()`, sans annuler l’attente de l’autre bouton. Après `Timer::after_millis(20).await`, relire `pin.is_high()` et appeler `confirm`. Tracer la touche, le niveau et chaque transition confirmée. Seul `Press` fait `BUTTON_EVENTS.send(key).await`. Ne pas utiliser de `Signal` qui écraserait un appui en attente.
-- [ ] Exécuter les contrôles ci-dessous. Attendre 37 tests hôte réussis, un ELF Xtensa et aucune différence dans les fichiers protégés.
+- [x] Déclarer `#[path = "main/button.rs"] mod button;`, `Key` et `BUTTON_EVENTS` initialisé avec `Channel::new()`. Dans `run_slint`, appeler `drain_button_events(&ui)` juste après `drain_touch_events(&ui)`. Consommer au plus huit événements avec `try_receive()` et incrémenter uniquement la propriété concernée via `saturating_add(1)`.
+- [x] Lancer `build` et vérifier l’échec sur les accesseurs absents de `Phase3`.
+- [x] Dans `ui/phase3.slint`, ajouter `in property <int> boot-count: 0;` et `in property <int> pwr-count: 0;`. Centrer « BOOT : 3    PWR : 2 » avec les valeurs dynamiques dans un `Text` blanc de 340 × 40 px en (63, 112), sans zone interactive. Conserver le composant `Phase3` et les éléments existants.
+- [x] Remplacer `start_i2c_tasks` par `fn start_io_tasks(i2c: Option<I2c<'static, Blocking>>, reset: GPIO2<'static>, irq: GPIO11<'static>, boot: GPIO0<'static>, pwr: GPIO3<'static>)`. Démarrer le même thread, au même niveau de priorité, même si la configuration I²C échoue. Conserver les erreurs existantes et réserver l’initialisation du bus et de ses deux tâches au cas `Some`. Lancer séparément la tâche Embassy `read_buttons` avec deux `Input::new` et `InputConfig::default()` ; tracer tout échec d’allocation sans arrêter les autres tâches.
+- [x] Dans `read_buttons`, exécuter les deux `watch_button` avec `embassy_futures::join::join`. Au début de chaque `watch_button`, lire une seule fois `let initial_high = pin.is_high();` et journaliser ce niveau. Construire `Button::new(true)` pour BOOT et `Button::new(initial_high)` pour PWR. Attendre `wait_for_high()` ou `wait_for_low()` selon `target_high()`, sans annuler l’attente de l’autre bouton. Après `Timer::after_millis(20).await`, relire `pin.is_high()` et appeler `confirm`. Tracer la touche, le niveau et chaque transition confirmée. Seul `Press` fait `BUTTON_EVENTS.send(key).await`. Ne pas utiliser de `Signal` qui écraserait un appui en attente.
+- [x] Exécuter les contrôles ci-dessous. Attendre 37 tests hôte réussis, un ELF Xtensa et aucune différence dans les fichiers protégés.
 
 ```bash
 set -e
@@ -103,8 +103,10 @@ git diff --check
 git diff --exit-code 924fdae -- Cargo.toml Cargo.lock vendor/ src/axp2101.rs src/bin/main/{touch,board_bus,frame_stats,framebuffer}.rs
 ```
 
-- [ ] Appliquer `quality-gates` aux changements. Distinguer la couverture hôte de la validation sur carte et documenter les limites du POC sans refondre le code transitoire pour son seul score CRAP.
-- [ ] Exécuter `git add -- src/bin/main.rs ui/phase3.slint && git diff --cached --check && git commit -m 'Deliver BOOT and PWR presses to the Slint counters'`. Faire relire la branche selon la méthode retenue, puis relancer les contrôles après toute correction.
+- [x] Appliquer `quality-gates` aux changements. Distinguer la couverture hôte de la validation sur carte et documenter les limites du POC sans refondre le code transitoire pour son seul score CRAP.
+- [x] Exécuter `git add -- src/bin/main.rs ui/phase3.slint && git diff --cached --check && git commit -m 'Deliver BOOT and PWR presses to the Slint counters'`. Faire relire la branche selon la méthode retenue, puis relancer les contrôles après toute correction.
+
+Les commits `2db57ed` et `4583b81` ont été relus sans défaut bloquant. Les 37 tests hôte passent, la cible Xtensa compile en release et les fichiers protégés sont inchangés. `Button::confirm` couvre 100 % de ses lignes (CRAP 3) ; les trois mutants du module sont tués et `dryer` ne trouve pas de doublon. Le CRAP hôte dépasse le seuil sur `start_io_tasks` (72) et `watch_button` (56), que les tests hôte n’exécutent pas. La validation sur carte doit encore confirmer GPIO3, le délai de 20 ms et la coexistence avec les autres entrées. Une file pleine conserve les événements déjà reçus, mais les transitions physiques suivantes d’un bouton bloqué ne sont pas mises en mémoire.
 
 ### Validation matérielle après autorisation séparée
 
