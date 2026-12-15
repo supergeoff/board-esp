@@ -423,8 +423,11 @@ dependencies = [
 name = "board-esp"
 version = "0.1.0"
 dependencies = [
+ "embassy-embedded-hal",
  "embassy-executor",
+ "embassy-sync 0.8.0",
  "embassy-time",
+ "embedded-hal-async",
  "esp-alloc",
  "esp-backtrace",
  "esp-bootloader-esp-idf",
@@ -435,6 +438,7 @@ dependencies = [
  "log",
  "slint",
  "slint-build",
+ "static_cell",
 ]
 
 [[package]]

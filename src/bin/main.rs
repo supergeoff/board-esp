@@ -7,7 +7,9 @@ extern crate alloc;
 use alloc::{boxed::Box, rc::Rc, string::ToString};
 use core::time::Duration;
 
+use embassy_embedded_hal::shared_bus::asynch::i2c::I2cDevice;
 use embassy_executor::Spawner;
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, mutex::Mutex};
 use embassy_time::{Instant, Timer};
 use esp_backtrace as _;
 use esp_hal::{
@@ -35,6 +37,8 @@ use slint::{
     },
 };
 
+use static_cell::StaticCell;
+
 #[path = "../axp2101.rs"]
 mod axp2101;
 #[path = "main/frame_stats.rs"]
@@ -47,6 +51,10 @@ use framebuffer::{FRAME_HEIGHT, FRAME_WIDTH, FRAMEBUFFER_PIXELS};
 
 esp_bootloader_esp_idf::esp_app_desc!();
 slint::include_modules!();
+
+type Bus = I2c<'static, esp_hal::Async>;
+type Device = I2cDevice<'static, CriticalSectionRawMutex, Bus>;
+static I2C_BUS: StaticCell<Mutex<CriticalSectionRawMutex, Bus>> = StaticCell::new();
 
 struct DisplayPlatform(Rc<MinimalSoftwareWindow>);
 
@@ -76,12 +84,19 @@ async fn main(spawner: Spawner) -> ! {
                 esp_hal::time::Duration::from_millis(5),
             )),
     )
-    .map(|i2c| i2c.with_sda(peripherals.GPIO15).with_scl(peripherals.GPIO14));
+    .map(|i2c| {
+        i2c.with_sda(peripherals.GPIO15)
+            .with_scl(peripherals.GPIO14)
+            .into_async()
+    });
     match i2c {
-        Ok(i2c) => match poll_axp2101(i2c) {
-            Ok(token) => spawner.spawn(token),
-            Err(err) => error!("AXP2101: task allocation failed: {err}"),
-        },
+        Ok(i2c) => {
+            let bus = I2C_BUS.init(Mutex::new(i2c));
+            match poll_axp2101(I2cDevice::new(bus)) {
+                Ok(token) => spawner.spawn(token),
+                Err(err) => error!("AXP2101: task allocation failed: {err}"),
+            }
+        }
         Err(err) => error!("AXP2101: I2C configuration failed: {err:?}"),
     }
 
@@ -144,11 +159,11 @@ async fn main(spawner: Spawner) -> ! {
 }
 
 #[embassy_executor::task]
-async fn poll_axp2101(mut i2c: I2c<'static, Blocking>) {
-    let mut transport = |addr: u8, write: &[u8], read: &mut [u8]| {
-        i2c.write_read(addr, write, read)
+async fn poll_axp2101(mut i2c: Device) {
+    let mut transport = async |addr: u8, write: &[u8], read: &mut [u8]| {
+        embedded_hal_async::i2c::I2c::write_read(&mut i2c, addr, write, read).await
     };
-    match axp2101::probe(&mut transport) {
+    match axp2101::probe(&mut transport).await {
         Ok(id) => info!("AXP2101: addr=0x34 id=0x{id:02X}"),
         Err(err) => {
             error!("AXP2101: probe failed: {err:?}");
@@ -156,7 +171,7 @@ async fn poll_axp2101(mut i2c: I2c<'static, Blocking>) {
         }
     }
     loop {
-        match axp2101::sample(&mut transport) {
+        match axp2101::sample(&mut transport).await {
             Ok(sample) => info!("AXP2101: {sample}"),
             Err(err) => error!("AXP2101: sample failed: {err:?}"),
         }
