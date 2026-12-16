@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 2024 `no_std`, esp-hal 1.3.0, esp-rtos 0.5.0, embassy-executor 0.10.0, embassy-futures 0.1.2, embassy-time 0.5.2, embassy-sync 0.8.0, Slint 1.19.1.
 
-**Spec:** [docs/superpowers/specs/2026-12-15-buttons-phase-6-design.md](../specs/2026-12-15-buttons-phase-6-design.md)
+**Spec:** [docs/superpowers/specs/2026-12-15-buttons-phase-6-design.md](../superpowers/specs/2026-12-15-buttons-phase-6-design.md)
 
 ## Global Constraints
 
@@ -107,6 +107,10 @@ git diff --exit-code 924fdae -- Cargo.toml Cargo.lock vendor/ src/axp2101.rs src
 - [x] Exécuter `git add -- src/bin/main.rs ui/phase3.slint && git diff --cached --check && git commit -m 'Deliver BOOT and PWR presses to the Slint counters'`. Faire relire la branche selon la méthode retenue, puis relancer les contrôles après toute correction.
 
 Les commits `2db57ed` et `4583b81` ont été relus sans défaut bloquant. Les 37 tests hôte passent, la cible Xtensa compile en release et les fichiers protégés sont inchangés. `Button::confirm` couvre 100 % de ses lignes (CRAP 3) ; les trois mutants du module sont tués et `dryer` ne trouve pas de doublon. Le CRAP hôte dépasse le seuil sur `start_io_tasks` (72) et `watch_button` (56), que les tests hôte n’exécutent pas. La validation sur carte doit encore confirmer GPIO3, le délai de 20 ms et la coexistence avec les autres entrées. Une file pleine conserve les événements déjà reçus, mais les transitions physiques suivantes d’un bouton bloqué ne sont pas mises en mémoire.
+
+### Résultats matériels du 16 décembre 2026
+
+Le firmware `4583b81` a été flashé sur COM3 après accord. Son SHA-256 est `1a199518a3b8db3914a7a1025db048a0e616cafe5b4c2c7f8360165cd38ee542`. supergeoff confirme que les essais fonctionnent et que l’écran affiche BOOT 13 et PWR 16, soit les nombres d’appuis dans le journal. Le journal montre un maintien de BOOT pendant lequel PWR réagit, puis des appuis rapprochés distincts. GPIO3 est haut à l’appui et bas au relâchement de PWR. Le journal a enregistré des lectures tactiles, environ 36 à 39 FPS pendant les gestes et des relevés AXP2101 successifs sans erreur observée. Les zéros au démarrage et les étapes intermédiaires 10/10 et 12/12 n’ont pas été relevés individuellement. La capture de démarrage n’a pas conservé les niveaux initiaux.
 
 ### Validation matérielle après autorisation séparée
 
