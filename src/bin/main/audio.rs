@@ -21,15 +21,18 @@ use crate::{axp2101, tone};
 
 pub const SAMPLE_RATE: u32 = 22_050;
 const TONE_BYTES: usize = tone::FRAMES * 4;
-const DMA_START_TIMEOUT: Duration = Duration::from_millis(250);
 static AUDIO_STACK: ConstStaticCell<Stack<4096>> = ConstStaticCell::new(Stack::new());
 static AUDIO_EXECUTOR: StaticCell<Executor> = StaticCell::new();
-static PLAY: Channel<CriticalSectionRawMutex, u8, 1> = Channel::new();
+static PLAY: Channel<CriticalSectionRawMutex, tone::PlaybackRequest, 1> = Channel::new();
 static DMA_START: Signal<CriticalSectionRawMutex, Option<Instant>> = Signal::new();
 static READY: AtomicBool = AtomicBool::new(false);
 
 pub fn request(level: u8) {
-    if level != 0 && READY.load(Ordering::Relaxed) && PLAY.try_send(level).is_err() {
+    if level == 0 || !READY.load(Ordering::Relaxed) {
+        return;
+    }
+    let request = tone::PlaybackRequest::new(level, Instant::now().as_micros());
+    if PLAY.try_send(request).is_err() {
         error!("Audio: playback queue full");
     }
 }
@@ -135,17 +138,28 @@ async fn playback(
     mut amp: Output<'static>,
 ) {
     loop {
-        let level = PLAY.receive().await;
+        let request = PLAY.receive().await;
+        if !request.is_fresh(Instant::now().as_micros()) {
+            continue;
+        }
         for (frame, slots) in buffer.as_mut_slice().chunks_exact_mut(4).enumerate() {
-            let [low, high] = tone::sample(frame, level).to_le_bytes();
+            let [low, high] = tone::sample(frame, request.level).to_le_bytes();
             slots.copy_from_slice(&[low, high, low, high]);
         }
-        let deadline = Instant::now() + DMA_START_TIMEOUT;
-        DMA_START.signal(Some(deadline));
+        if !request.is_fresh(Instant::now().as_micros()) {
+            continue;
+        }
+        DMA_START.signal(Some(Instant::from_micros(request.deadline_micros())));
         let started = tx.write(buffer);
         DMA_START.signal(None);
+        let enable_amp = request.allows_amp(Instant::now().as_micros(), started.is_ok());
         let transfer = match started {
-            Ok(transfer) => transfer,
+            Ok(transfer) if enable_amp => transfer,
+            Ok(transfer) => {
+                error!("Audio: DMA started after the deadline; discarding playback");
+                (tx, buffer) = transfer.stop();
+                continue;
+            }
             Err((err, output, data)) => {
                 amp.set_low();
                 error!("Audio: DMA start failed: {err:?}");
@@ -153,11 +167,6 @@ async fn playback(
                 continue;
             }
         };
-        if Instant::now() >= deadline {
-            error!("Audio: DMA started after the deadline; discarding playback");
-            (tx, buffer) = transfer.stop();
-            continue;
-        }
         amp.set_high();
         // HAL wait_async spins for I2S idle after DMA EOF, so poll idle with a timer instead.
         let drained = with_timeout(Duration::from_millis(250), async {

@@ -1,6 +1,32 @@
 pub const INITIAL: u8 = 1;
 pub const FRAMES: usize = 4500;
 
+pub struct PlaybackRequest {
+    pub level: u8,
+    deadline_micros: u64,
+}
+
+impl PlaybackRequest {
+    pub fn new(level: u8, clicked_at_micros: u64) -> Self {
+        Self {
+            level,
+            deadline_micros: clicked_at_micros + 250_000,
+        }
+    }
+
+    pub fn deadline_micros(&self) -> u64 {
+        self.deadline_micros
+    }
+
+    pub fn is_fresh(&self, now_micros: u64) -> bool {
+        now_micros < self.deadline_micros()
+    }
+
+    pub fn allows_amp(&self, now_micros: u64, dma_started: bool) -> bool {
+        dma_started && self.is_fresh(now_micros)
+    }
+}
+
 pub fn powered(enabled: bool, mv: Option<u16>) -> bool {
     enabled && mv == Some(3300)
 }
@@ -23,6 +49,48 @@ pub fn sample(frame: usize, level: u8) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_click_remains_eligible_after_a_nominal_tone() {
+        let click = PlaybackRequest::new(2, 1_000_000);
+        assert!(click.is_fresh(1_204_000));
+        assert_eq!(click.level, 2);
+    }
+
+    #[test]
+    fn click_expires_at_exactly_250_ms() {
+        let click = PlaybackRequest::new(2, 1_000_000);
+        assert!(click.is_fresh(1_249_999));
+        assert!(!click.is_fresh(1_250_000));
+    }
+
+    #[test]
+    fn queued_click_cannot_restart_after_dma_stalls_for_seconds() {
+        let queued = PlaybackRequest::new(2, 1_000_000);
+        assert!(!queued.is_fresh(5_000_000));
+    }
+
+    #[test]
+    fn fresh_click_after_stall_can_enable_amplifier() {
+        let fresh = PlaybackRequest::new(4, 5_000_000);
+        assert!(fresh.is_fresh(5_010_000));
+        assert!(fresh.allows_amp(5_020_000, true));
+    }
+
+    #[test]
+    fn successful_dma_start_cannot_enable_amplifier_at_or_after_click_deadline() {
+        let click = PlaybackRequest::new(2, 1_000_000);
+        assert!(click.is_fresh(1_204_000));
+        assert!(click.allows_amp(1_249_999, true));
+        assert!(!click.allows_amp(1_250_000, true));
+        assert!(!click.allows_amp(5_000_000, true));
+    }
+
+    #[test]
+    fn failed_dma_start_keeps_amplifier_off_even_before_deadline() {
+        let click = PlaybackRequest::new(2, 1_000_000);
+        assert!(!click.allows_amp(1_020_000, false));
+    }
 
     #[test]
     fn requires_enabled_aldo1_with_exact_setpoint() {
