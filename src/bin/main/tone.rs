@@ -39,6 +39,7 @@ mod tests {
             assert_eq!(sample(0, level), 0);
             assert_eq!(sample(FRAMES - 1, level), 0);
             let center = 50..FRAMES - 100;
+            assert_eq!((100..150).filter(|&i| sample(i, level) == peak).count(), 1);
             assert!(center.clone().any(|i| sample(i, level) > 0));
             assert!(center.clone().any(|i| sample(i, level) < 0));
             assert!(
