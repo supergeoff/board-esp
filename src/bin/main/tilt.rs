@@ -1,13 +1,13 @@
 pub fn disk_step(position: [f32; 2], accel_g: [f32; 2], bias_g: [f32; 2]) -> [f32; 2] {
     const GRAVITY: f32 = 9.806_65;
-    const DEADZONE: f32 = 0.05;
-    const PIXELS_PER_MPS2: f32 = 5.0;
+    const DEADZONE_G: f32 = 0.05 / GRAVITY;
+    const PIXELS_PER_G: f32 = 5.0 * GRAVITY;
     let displacement = |axis: usize| {
-        let acceleration = (accel_g[axis] - bias_g[axis]) * GRAVITY;
-        if acceleration.abs() < DEADZONE {
+        let offset_g = accel_g[axis] - bias_g[axis];
+        if offset_g.abs() < DEADZONE_G {
             0.0
         } else {
-            acceleration * PIXELS_PER_MPS2
+            offset_g * PIXELS_PER_G
         }
     };
     [
@@ -16,9 +16,40 @@ pub fn disk_step(position: [f32; 2], accel_g: [f32; 2], bias_g: [f32; 2]) -> [f3
     ]
 }
 
+#[derive(Default)]
+pub struct LevelCalibration {
+    sum_g: [f32; 2],
+    count: u16,
+}
+
+impl LevelCalibration {
+    pub fn observe(&mut self, [x, y]: [f32; 2]) {
+        self.sum_g[0] += x;
+        self.sum_g[1] += y;
+        self.count += 1;
+    }
+
+    pub fn bias_g(self) -> Option<[f32; 2]> {
+        (self.count != 0).then(|| self.sum_g.map(|sum| sum / f32::from(self.count)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::disk_step;
+    use super::{LevelCalibration, disk_step};
+
+    #[test]
+    fn no_samples_produce_no_bias() {
+        assert_eq!(LevelCalibration::default().bias_g(), None);
+    }
+
+    #[test]
+    fn averages_valid_samples_per_axis() {
+        let mut calibration = LevelCalibration::default();
+        calibration.observe([0.1, -0.2]);
+        calibration.observe([0.3, 0.0]);
+        assert_eq!(calibration.bias_g(), Some([0.2, -0.1]));
+    }
 
     #[test]
     fn keeps_position_at_calibrated_level() {
@@ -31,6 +62,14 @@ mod tests {
     fn ignores_small_offsets_on_both_axes() {
         let position = [15.0, -8.0];
         assert_eq!(disk_step(position, [0.004, -0.004], [0.0; 2]), position);
+    }
+
+    #[test]
+    fn moves_at_the_deadzone_boundary() {
+        let threshold_g = 0.05 / 9.806_65;
+        let next = disk_step([0.0; 2], [-threshold_g, threshold_g], [0.0; 2]);
+        assert!((next[0] - 0.25).abs() < 0.000_01);
+        assert!((next[1] + 0.25).abs() < 0.000_01);
     }
 
     #[test]
