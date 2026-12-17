@@ -320,7 +320,12 @@ async fn poll_imu(mut device: Device) {
     let mut ticks = Ticker::every(embassy_time::Duration::from_millis(10));
     for _ in 0..200 {
         ticks.next().await;
-        if let Ok(sample) = imu.read_sample().await {
+        if imu
+            .data_ready()
+            .await
+            .is_ok_and(|status| status.accel_ready)
+            && let Ok(sample) = imu.read_sample().await
+        {
             let [x, y, _] = sample.accel_g;
             calibration.observe([x, y]);
         }
