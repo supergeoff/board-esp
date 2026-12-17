@@ -2,7 +2,7 @@
 
 ## Objectif
 
-Le firmware anime un élément contrasté dans la zone visible de l’écran AMOLED 466 × 466. Sur COM3, il rapporte la cadence des trames effectivement envoyées. Le [plan du POC](<document-prive>) fixe le seuil à 20 images/s. Cette phase n’inclut ni tactile, ni simulateur, ni modification du pilote à titre préventif.
+Le firmware anime un élément contrasté dans la zone visible de l’écran AMOLED 466 × 466. Sur COM3, il rapporte la cadence des trames effectivement envoyées. Le [plan du POC](../plan.md) fixe le seuil à 20 images/s. Cette phase n’inclut ni tactile, ni simulateur, ni modification du pilote à titre préventif.
 
 ## Approches
 

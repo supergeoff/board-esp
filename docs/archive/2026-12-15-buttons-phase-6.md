@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 2024 `no_std`, esp-hal 1.3.0, esp-rtos 0.5.0, embassy-executor 0.10.0, embassy-futures 0.1.2, embassy-time 0.5.2, embassy-sync 0.8.0, Slint 1.19.1.
 
-**Spec:** [docs/superpowers/specs/2026-12-15-buttons-phase-6-design.md](../superpowers/specs/2026-12-15-buttons-phase-6-design.md)
+**Spec:** [docs/phases/2026-12-15-buttons-phase-6-design.md](../phases/2026-12-15-buttons-phase-6-design.md)
 
 ## Global Constraints
 
