@@ -438,6 +438,7 @@ dependencies = [
  "esp-println",
  "esp-rtos",
  "log",
+ "qmi8658",
  "slint",
  "slint-build",
  "static_cell",
@@ -4173,6 +4174,16 @@ name = "pxfm"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9d5207175643fe365c695fd1305b42d6092df342c55a9e9468fed7f65b6ad54f"
+
+[[package]]
+name = "qmi8658"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b1fb32cb53d58b4756a58c4dfe5c2963cd89d0c0ccc1cfd97ee06ebd0e47886"
+dependencies = [
+ "embedded-hal 1.0.0",
+ "embedded-hal-async",
+]
 
 [[package]]
 name = "quick-error"

@@ -25,6 +25,7 @@ esp-bootloader-esp-idf = { version = "0.7.0", features = ["esp32s3", "log-04"] }
 log                    = "0.4.27"
 
 cst92xx = "=0.2.4"
+qmi8658 = { version = "=0.2.0", features = ["async"] }
 embassy-futures = "=0.1.2"
 embassy-embedded-hal = "=0.6.0"
 embassy-sync = "=0.8.0"

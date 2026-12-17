@@ -18,7 +18,7 @@ use embassy_futures::join::join;
 use embassy_sync::{
     blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, mutex::Mutex, signal::Signal,
 };
-use embassy_time::{Delay, Instant, Timer};
+use embassy_time::{Delay, Instant, Ticker, Timer};
 use esp_backtrace as _;
 use esp_hal::{
     Blocking,
@@ -42,6 +42,11 @@ use esp_rtos::{
     thread::{Stack, ThreadSpawner},
 };
 use log::{error, info};
+use qmi8658::{
+    DeviceAddress, Qmi8658Async,
+    config::{AccelConfig, GyroConfig},
+    registers::{AccelOdr, AccelRange, GyroRange, LpfMode, Odr, WHO_AM_I_VALUE},
+};
 use slint::{
     ComponentHandle, LogicalPosition, PhysicalSize, Window,
     platform::{
@@ -62,6 +67,8 @@ mod button;
 mod frame_stats;
 #[path = "main/framebuffer.rs"]
 mod framebuffer;
+#[path = "main/tilt.rs"]
+mod tilt;
 #[path = "main/touch.rs"]
 mod touch;
 
@@ -81,6 +88,13 @@ const TOUCH_QUEUE_DEPTH: usize = 8;
 static TOUCH_EVENTS: Channel<CriticalSectionRawMutex, touch::Event, TOUCH_QUEUE_DEPTH> =
     Channel::new();
 static TOUCH_READS: AtomicU32 = AtomicU32::new(0);
+
+struct TiltSample {
+    accel_g: [f32; 2],
+    bias_g: [f32; 2],
+}
+
+static TILT: Signal<CriticalSectionRawMutex, TiltSample> = Signal::new();
 
 #[derive(Clone, Copy, Debug)]
 enum Key {
@@ -217,6 +231,10 @@ fn start_io_tasks(
                             Ok(token) => spawner.spawn(token),
                             Err(err) => error!("AXP2101: task allocation failed: {err}"),
                         }
+                        match poll_imu(I2cDevice::new(bus)) {
+                            Ok(token) => spawner.spawn(token),
+                            Err(err) => error!("QMI8658: task allocation failed: {err}"),
+                        }
                         let reset = Output::new(reset, Level::High, OutputConfig::default());
                         let irq = Input::new(irq, InputConfig::default());
                         match read_touch(I2cDevice::new(bus), reset, irq) {
@@ -260,6 +278,86 @@ async fn watch_button(mut pin: Input<'static>, key: Key) {
             info!("Button {key:?}: {transition:?}, high={high}");
             if transition == Transition::Press {
                 BUTTON_EVENTS.send(key).await;
+            }
+        }
+    }
+}
+
+async fn imu_address(device: &mut Device) -> Option<DeviceAddress> {
+    // init() resets the device, so check its identity before writing anything.
+    for address in [DeviceAddress::Primary, DeviceAddress::Secondary] {
+        let mut probe = Qmi8658Async::new_i2c(&mut *device, address, Delay);
+        if let Ok(id) = probe.device_id().await
+            && id.who_am_i == WHO_AM_I_VALUE
+        {
+            return Some(address);
+        }
+    }
+    None
+}
+
+#[embassy_executor::task]
+async fn poll_imu(mut device: Device) {
+    Timer::after_millis(15).await;
+    let Some(address) = imu_address(&mut device).await else {
+        error!("QMI8658: no matching device at 0x6A or 0x6B");
+        return;
+    };
+    let mut imu = Qmi8658Async::new_i2c(device, address, Delay);
+    let config = qmi8658::config::Config::new()
+        .with_accel(
+            AccelConfig::new(AccelRange::G8, AccelOdr::SixDof(Odr::Hz448))
+                .with_lpf(LpfMode::Pct3_63),
+        )
+        .with_gyro(GyroConfig::new(GyroRange::Dps512, Odr::Hz448));
+    if let Err(err) = imu.init(config).await {
+        error!("QMI8658: init failed: {err:?}");
+        return;
+    }
+    info!("QMI8658: addr=0x{:02X}, keep board level", address.as_u8());
+    Timer::after_millis(160).await;
+    let mut calibration = tilt::LevelCalibration::default();
+    let mut ticks = Ticker::every(embassy_time::Duration::from_millis(10));
+    for _ in 0..200 {
+        ticks.next().await;
+        if imu
+            .data_ready()
+            .await
+            .is_ok_and(|status| status.accel_ready)
+            && let Ok(sample) = imu.read_sample().await
+        {
+            let [x, y, _] = sample.accel_g;
+            calibration.observe([x, y]);
+        }
+    }
+    let Some(bias_g) = calibration.bias_g() else {
+        error!("QMI8658: no calibration samples");
+        return;
+    };
+    info!("QMI8658: calibrated, bias_g={bias_g:?}");
+    let mut ticks = Ticker::every(embassy_time::Duration::from_millis(33));
+    let mut next_log = Instant::now();
+    loop {
+        ticks.next().await;
+        if !imu
+            .data_ready()
+            .await
+            .is_ok_and(|status| status.accel_ready)
+        {
+            continue;
+        }
+        if let Ok(sample) = imu.read_sample().await {
+            let [x, y, _] = sample.accel_g;
+            TILT.signal(TiltSample {
+                accel_g: [x, y],
+                bias_g,
+            });
+            if Instant::now() >= next_log {
+                info!(
+                    "QMI8658: accel_g={:?} gyro_dps={:?}",
+                    sample.accel_g, sample.gyro_dps
+                );
+                next_log = Instant::now() + embassy_time::Duration::from_millis(500);
             }
         }
     }
@@ -412,6 +510,14 @@ fn drain_touch_events(ui: &Phase3) {
     }
 }
 
+fn drain_imu(ui: &Phase3, position: &mut [f32; 2]) {
+    if let Some(sample) = TILT.try_take() {
+        *position = tilt::disk_step(*position, sample.accel_g, sample.bias_g);
+        ui.set_disk_x(position[0]);
+        ui.set_disk_y(position[1]);
+    }
+}
+
 fn drain_button_events(ui: &Phase3) {
     for _ in 0..BUTTON_QUEUE_DEPTH {
         let Ok(key) = BUTTON_EVENTS.try_receive() else {
@@ -439,6 +545,7 @@ async fn run_slint(
     ));
     ui.show()?;
 
+    let mut disk_position = [0.0; 2];
     let mut stats = FrameStats::default();
     let mut window_start: Option<Instant> = None;
     let mut next_heartbeat = Instant::now();
@@ -446,6 +553,7 @@ async fn run_slint(
         slint::platform::update_timers_and_animations();
         drain_touch_events(&ui);
         drain_button_events(&ui);
+        drain_imu(&ui, &mut disk_position);
         window.draw_if_needed(|renderer| {
             let render_start = Instant::now();
             renderer.render(framebuffer, usize::from(FRAME_WIDTH));
