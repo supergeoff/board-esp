@@ -10,6 +10,8 @@ export component Phase3 inherits Window {
     in property <bool> touch-active;
     in property <int> boot-count: 0;
     in property <int> pwr-count: 0;
+    in property <int> volume;
+    callback play(int);
 
     Text {
         x: 63px;
@@ -40,12 +42,14 @@ export component Phase3 inherits Window {
         background: target.pressed ? #146b5a : #274563;
 
         Text {
-            text: "Tactile";
+            text: "Jouer (\{root.volume}/4)";
             color: #ffffff;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
-        target := TouchArea {}
+        target := TouchArea {
+            clicked => { root.play(root.volume); }
+        }
     }
 
     if root.touch-active: Rectangle {

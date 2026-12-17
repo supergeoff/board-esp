@@ -26,6 +26,7 @@ use esp_hal::{
     dma_rx_buffer, dma_tx_buffer,
     gpio::{Input, InputConfig, Level, Output, OutputConfig},
     i2c::master::{Config as I2cConfig, I2c, SoftwareTimeout},
+    i2s::master::{I2s, TdmConfig},
     peripherals::{GPIO0, GPIO1, GPIO2, GPIO3, GPIO11},
     psram::{Psram, PsramConfig, PsramMode, SpiRamFreq},
     spi::{
@@ -57,6 +58,8 @@ use slint::{
 
 use static_cell::{ConstStaticCell, StaticCell};
 
+#[path = "main/audio.rs"]
+mod audio;
 #[path = "../axp2101.rs"]
 mod axp2101;
 #[path = "main/board_bus.rs"]
@@ -69,6 +72,8 @@ mod frame_stats;
 mod framebuffer;
 #[path = "main/tilt.rs"]
 mod tilt;
+#[path = "main/tone.rs"]
+mod tone;
 #[path = "main/touch.rs"]
 mod touch;
 
@@ -118,10 +123,11 @@ impl Platform for DisplayPlatform {
 }
 
 #[esp_rtos::main]
-async fn main(_spawner: Spawner) -> ! {
+async fn main(spawner: Spawner) -> ! {
     esp_println::logger::init_logger_from_env();
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
+    let amp = Output::new(peripherals.GPIO46, Level::Low, OutputConfig::default());
     info!("Waveshare Rust: starting PSRAM detection");
     // Finish cache/PSRAM setup before starting any worker or scheduler interrupts.
     let psram = Psram::new(
@@ -149,12 +155,34 @@ async fn main(_spawner: Spawner) -> ! {
         i2c.with_sda(peripherals.GPIO15)
             .with_scl(peripherals.GPIO14)
     });
-    let i2c = i2c
+    let mut i2c = i2c
         .map_err(|err| {
             error!("AXP2101: I2C configuration failed: {err:?}");
             error!("CST92xx: disabled because I2C1 is unavailable");
         })
         .ok();
+    if let Some(bus) = i2c.as_mut() {
+        let config =
+            TdmConfig::new_tdm_philips().with_sample_rate(Rate::from_hz(audio::SAMPLE_RATE));
+        match I2s::new(peripherals.I2S0, peripherals.DMA_CH1, config) {
+            Ok(i2s) => {
+                let tx = i2s
+                    .with_mclk(peripherals.GPIO16)
+                    .into_async()
+                    .i2s_tx
+                    .with_bclk(peripherals.GPIO9)
+                    .with_ws(peripherals.GPIO45)
+                    .with_dout(peripherals.GPIO8)
+                    .build();
+                if audio::init_codec(bus).await {
+                    audio::start(spawner, tx, amp);
+                }
+            }
+            Err(err) => error!("Audio: I2S0 configuration failed: {err:?}"),
+        }
+    } else {
+        error!("Audio: disabled because I2C1 is unavailable");
+    }
     start_io_tasks(
         i2c,
         peripherals.GPIO2,
@@ -527,6 +555,8 @@ fn drain_button_events(ui: &Phase3) {
             Key::Boot => ui.set_boot_count(ui.get_boot_count().saturating_add(1)),
             Key::Pwr => ui.set_pwr_count(ui.get_pwr_count().saturating_add(1)),
         }
+        let volume = tone::adjust(ui.get_volume() as u8, matches!(key, Key::Pwr));
+        ui.set_volume(i32::from(volume));
     }
 }
 
@@ -539,6 +569,8 @@ async fn run_slint(
     slint::platform::set_platform(Box::new(DisplayPlatform(window.clone())))
         .map_err(|err| err.to_string())?;
     let ui = Phase3::new()?;
+    ui.set_volume(i32::from(tone::INITIAL));
+    ui.on_play(|level| audio::request(level as u8));
     window.set_size(PhysicalSize::new(
         u32::from(FRAME_WIDTH),
         u32::from(FRAME_HEIGHT),

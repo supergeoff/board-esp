@@ -1,5 +1,10 @@
 pub const INITIAL: u8 = 1;
 pub const FRAMES: usize = 4500;
+
+pub fn powered(enabled: bool, mv: Option<u16>) -> bool {
+    enabled && mv == Some(3300)
+}
+
 pub fn adjust(level: u8, up: bool) -> u8 {
     if up {
         level.saturating_add(1).min(4)
@@ -18,6 +23,15 @@ pub fn sample(frame: usize, level: u8) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requires_enabled_aldo1_with_exact_setpoint() {
+        assert!(powered(true, Some(3300)));
+        assert!(!powered(false, Some(3300)));
+        assert!(!powered(true, None));
+        assert!(!powered(true, Some(3200)));
+        assert!(!powered(true, Some(3400)));
+    }
 
     #[test]
     fn bounds() {
