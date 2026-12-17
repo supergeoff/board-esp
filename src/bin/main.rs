@@ -168,7 +168,6 @@ async fn main(spawner: Spawner) -> ! {
             Ok(i2s) => {
                 let tx = i2s
                     .with_mclk(peripherals.GPIO16)
-                    .into_async()
                     .i2s_tx
                     .with_bclk(peripherals.GPIO9)
                     .with_ws(peripherals.GPIO45)

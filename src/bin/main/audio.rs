@@ -1,20 +1,31 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use embassy_executor::Spawner;
-use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel};
-use embassy_time::{Duration, Timer, with_timeout};
+use embassy_sync::{
+    blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, signal::Signal,
+};
+use embassy_time::{Duration, Instant, Timer, with_deadline, with_timeout};
 use es8311::{ClockConfig, Es8311, Resolution};
 use esp_hal::{
-    Async, Blocking, delay::Delay, dma::DmaTxBuf, dma_tx_buffer, gpio::Output, i2c::master::I2c,
-    i2s::master::I2sTx,
+    Blocking, delay::Delay, dma::DmaTxBuf, dma_tx_buffer, gpio::Output, i2c::master::I2c,
+    i2s::master::I2sTx, system::Cpu,
+};
+use esp_rtos::{
+    embassy::Executor,
+    thread::{Stack, ThreadSpawner},
 };
 use log::error;
+use static_cell::{ConstStaticCell, StaticCell};
 
 use crate::{axp2101, tone};
 
 pub const SAMPLE_RATE: u32 = 22_050;
 const TONE_BYTES: usize = tone::FRAMES * 4;
+const DMA_START_TIMEOUT: Duration = Duration::from_millis(250);
+static AUDIO_STACK: ConstStaticCell<Stack<4096>> = ConstStaticCell::new(Stack::new());
+static AUDIO_EXECUTOR: StaticCell<Executor> = StaticCell::new();
 static PLAY: Channel<CriticalSectionRawMutex, u8, 1> = Channel::new();
+static DMA_START: Signal<CriticalSectionRawMutex, Option<Instant>> = Signal::new();
 static READY: AtomicBool = AtomicBool::new(false);
 
 pub fn request(level: u8) {
@@ -66,7 +77,7 @@ pub async fn init_codec(i2c: &mut I2c<'static, Blocking>) -> bool {
     result.is_ok()
 }
 
-pub fn start(spawner: Spawner, tx: I2sTx<'static, Async>, amp: Output<'static>) {
+pub fn start(spawner: Spawner, tx: I2sTx<'static, Blocking>, amp: Output<'static>) {
     let buffer = match dma_tx_buffer!(TONE_BYTES) {
         Ok(buffer) => buffer,
         Err(err) => {
@@ -74,24 +85,66 @@ pub fn start(spawner: Spawner, tx: I2sTx<'static, Async>, amp: Output<'static>) 
             return;
         }
     };
-    match playback(tx, buffer, amp) {
-        Ok(task) => {
-            spawner.spawn(task);
-            READY.store(true, Ordering::Relaxed);
+    match watch_dma_start() {
+        Ok(task) => spawner.spawn(task),
+        Err(err) => {
+            error!("Audio: DMA start monitor allocation failed: {err}");
+            return;
         }
-        Err(err) => error!("Audio: task allocation failed: {err}"),
+    }
+    // Match Slint's RTOS priority so the scheduler can preempt a stalled HAL FIFO poll.
+    drop(
+        ThreadSpawner::from_static(AUDIO_STACK.take())
+            .with_pinned_to(Cpu::current())
+            .with_priority(0)
+            .spawn(move || {
+                AUDIO_EXECUTOR.init_with(Executor::new).run(|spawner| {
+                    match playback(tx, buffer, amp) {
+                        Ok(task) => {
+                            spawner.spawn(task);
+                            READY.store(true, Ordering::Relaxed);
+                        }
+                        Err(err) => error!("Audio: task allocation failed: {err}"),
+                    }
+                });
+            }),
+    );
+}
+
+#[embassy_executor::task]
+async fn watch_dma_start() {
+    let mut deadline = None;
+    loop {
+        deadline = match deadline {
+            Some(until) => match with_deadline(until, DMA_START.wait()).await {
+                Ok(next) => next,
+                Err(_) => {
+                    error!("Audio: DMA start timed out; amplifier remains off");
+                    None
+                }
+            },
+            None => DMA_START.wait().await,
+        };
     }
 }
 
 #[embassy_executor::task]
-async fn playback(mut tx: I2sTx<'static, Async>, mut buffer: DmaTxBuf, mut amp: Output<'static>) {
+async fn playback(
+    mut tx: I2sTx<'static, Blocking>,
+    mut buffer: DmaTxBuf,
+    mut amp: Output<'static>,
+) {
     loop {
         let level = PLAY.receive().await;
         for (frame, slots) in buffer.as_mut_slice().chunks_exact_mut(4).enumerate() {
             let [low, high] = tone::sample(frame, level).to_le_bytes();
             slots.copy_from_slice(&[low, high, low, high]);
         }
-        let transfer = match tx.write(buffer) {
+        let deadline = Instant::now() + DMA_START_TIMEOUT;
+        DMA_START.signal(Some(deadline));
+        let started = tx.write(buffer);
+        DMA_START.signal(None);
+        let transfer = match started {
             Ok(transfer) => transfer,
             Err((err, output, data)) => {
                 amp.set_low();
@@ -100,6 +153,11 @@ async fn playback(mut tx: I2sTx<'static, Async>, mut buffer: DmaTxBuf, mut amp: 
                 continue;
             }
         };
+        if Instant::now() >= deadline {
+            error!("Audio: DMA started after the deadline; discarding playback");
+            (tx, buffer) = transfer.stop();
+            continue;
+        }
         amp.set_high();
         // HAL wait_async spins for I2S idle after DMA EOF, so poll idle with a timer instead.
         let drained = with_timeout(Duration::from_millis(250), async {
