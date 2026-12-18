@@ -70,6 +70,8 @@ mod button;
 mod frame_stats;
 #[path = "main/framebuffer.rs"]
 mod framebuffer;
+#[path = "main/mic.rs"]
+mod mic;
 #[path = "main/tilt.rs"]
 mod tilt;
 #[path = "main/tone.rs"]
@@ -161,27 +163,32 @@ async fn main(spawner: Spawner) -> ! {
             error!("CST92xx: disabled because I2C1 is unavailable");
         })
         .ok();
-    if let Some(bus) = i2c.as_mut() {
-        let config =
-            TdmConfig::new_tdm_philips().with_sample_rate(Rate::from_hz(audio::SAMPLE_RATE));
+    let audio = if let Some(bus) = i2c.as_mut() {
+        let config = TdmConfig::new_tdm_philips()
+            .with_sample_rate(Rate::from_hz(audio::SAMPLE_RATE))
+            .with_signal_loopback(true);
         match I2s::new(peripherals.I2S0, peripherals.DMA_CH1, config) {
             Ok(i2s) => {
-                let tx = i2s
-                    .with_mclk(peripherals.GPIO16)
+                let mut i2s = i2s.with_mclk(peripherals.GPIO16);
+                i2s.i2s_rx = i2s.i2s_rx.with_din(peripherals.GPIO10);
+                i2s.i2s_tx = i2s
                     .i2s_tx
                     .with_bclk(peripherals.GPIO9)
                     .with_ws(peripherals.GPIO45)
-                    .with_dout(peripherals.GPIO8)
-                    .build();
-                if audio::init_codec(bus).await {
-                    audio::start(spawner, tx, amp);
-                }
+                    .with_dout(peripherals.GPIO8);
+                audio::init_codec(bus)
+                    .await
+                    .then(|| (i2s, audio::init_mics(bus), amp))
             }
-            Err(err) => error!("Audio: I2S0 configuration failed: {err:?}"),
+            Err(err) => {
+                error!("Audio: I2S0 configuration failed: {err:?}");
+                None
+            }
         }
     } else {
         error!("Audio: disabled because I2C1 is unavailable");
-    }
+        None
+    };
     start_io_tasks(
         i2c,
         peripherals.GPIO2,
@@ -223,6 +230,9 @@ async fn main(spawner: Spawner) -> ! {
                 pixels.write_bytes(0, FRAMEBUFFER_PIXELS);
                 core::slice::from_raw_parts_mut(pixels, FRAMEBUFFER_PIXELS)
             };
+            if let Some((i2s, mics, amp)) = audio {
+                audio::start(spawner, i2s, mics, amp);
+            }
             if let Err(err) = run_slint(&mut display, framebuffer, bytes).await {
                 error!("Slint: startup failed: {err}");
             }
@@ -555,6 +565,7 @@ fn drain_button_events(ui: &Phase3) {
             Key::Pwr => ui.set_pwr_count(ui.get_pwr_count().saturating_add(1)),
         }
         let volume = tone::adjust(ui.get_volume() as u8, matches!(key, Key::Pwr));
+        audio::set_volume(volume);
         ui.set_volume(i32::from(volume));
     }
 }
@@ -570,6 +581,14 @@ async fn run_slint(
     let ui = Phase3::new()?;
     ui.set_volume(i32::from(tone::INITIAL));
     ui.on_play(|level| audio::request(level as u8));
+    ui.on_mic_press(audio::press);
+    ui.on_mic_end(|released| {
+        if released {
+            audio::release();
+        } else {
+            audio::cancel();
+        }
+    });
     window.set_size(PhysicalSize::new(
         u32::from(FRAME_WIDTH),
         u32::from(FRAME_HEIGHT),
@@ -582,8 +601,12 @@ async fn run_slint(
     let mut next_heartbeat = Instant::now();
     loop {
         slint::platform::update_timers_and_animations();
-        drain_touch_events(&ui);
         drain_button_events(&ui);
+        drain_touch_events(&ui);
+        let mic_state = audio::mic_status();
+        if ui.get_mic_state() != mic_state {
+            ui.set_mic_state(mic_state);
+        }
         drain_imu(&ui, &mut disk_position);
         window.draw_if_needed(|renderer| {
             let render_start = Instant::now();

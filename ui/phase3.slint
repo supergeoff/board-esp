@@ -11,7 +11,11 @@ export component Phase3 inherits Window {
     in property <int> boot-count: 0;
     in property <int> pwr-count: 0;
     in property <int> volume;
+    in property <int> mic-state;
+    private property <bool> mic-gesture;
     callback play(int);
+    callback mic-press() -> bool;
+    callback mic-end(bool);
 
     Text {
         x: 63px;
@@ -34,10 +38,10 @@ export component Phase3 inherits Window {
     }
 
     Rectangle {
-        x: 153px;
-        y: 300px;
-        width: 160px;
-        height: 72px;
+        x: 65px;
+        y: 306px;
+        width: 128px;
+        height: 66px;
         border-radius: 16px;
         background: target.pressed ? #146b5a : #274563;
 
@@ -49,6 +53,38 @@ export component Phase3 inherits Window {
         }
         target := TouchArea {
             clicked => { root.play(root.volume); }
+        }
+    }
+
+    Rectangle {
+        x: 205px;
+        y: 306px;
+        width: 196px;
+        height: 66px;
+        border-radius: 16px;
+        background: root.mic-state == 2 ? #146b5a : #274563;
+
+        Text {
+            text: root.mic-state == 0 ? "Micros indisponibles"
+                : root.mic-state == 1 ? "Maintenir pour parler"
+                : root.mic-state == 2 ? "Enregistrement"
+                : root.mic-state == 3 ? "Relâcher pour écouter"
+                : root.mic-state == 4 ? "Écoute micro A" : "Écoute micro B";
+            color: #ffffff;
+            font-size: 16px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        TouchArea {
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                    root.mic-gesture = root.mic-press();
+                } else if (root.mic-gesture && (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel)) {
+                    root.mic-gesture = false;
+                    root.mic-end(event.kind == PointerEventKind.up);
+                }
+            }
         }
     }
 
