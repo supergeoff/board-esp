@@ -39,16 +39,22 @@ pub fn adjust(level: u8, up: bool) -> u8 {
         level.saturating_sub(1).min(4)
     }
 }
+
 pub fn sample(frame: usize, level: u8) -> i16 {
-    let peak = [0, 512, 1024, 2048, 4096][level.min(4) as usize];
-    const HALF: i32 = SAMPLE_RATE as i32 / 2;
+    if level == 0 {
+        return 0;
+    }
+    let peak = 512 << (level.min(4) - 1);
+    let half = SAMPLE_RATE as i32 / 2;
     const RAMP: i32 = 36;
     let phase = ((frame as u32 * 441) % SAMPLE_RATE) as i32;
-    let triangle = 2 * (phase - HALF).abs() - HALF;
+    let triangle = 2 * (phase - half).abs() - half;
     let envelope = frame
         .min((FRAMES - 1).saturating_sub(frame))
         .min(RAMP as usize) as i32;
-    (peak * triangle * envelope / (HALF * RAMP)) as i16
+    // Scale after division to keep the intermediate product in i32.
+    let sample = peak * triangle * envelope / (half * RAMP);
+    (2 * sample) as i16
 }
 
 #[cfg(test)]
@@ -131,11 +137,11 @@ mod tests {
     #[test]
     fn wave_has_defined_levels_and_silent_edges() {
         assert!((0..FRAMES).all(|i| sample(i, 0) == 0));
-        for (level, peak) in [(1, 512), (2, 1024), (3, 2048), (4, 4096)] {
+        for (level, peak) in [(1, 1024), (2, 2048), (3, 4096), (4, 8192)] {
             assert_eq!(sample(0, level), 0);
             assert_eq!(sample(FRAMES - 1, level), 0);
             let max = (0..FRAMES).map(|i| sample(i, level).abs()).max().unwrap();
-            assert!((peak - 2..=peak).contains(&max));
+            assert!((peak - 4..=peak).contains(&max));
             assert!(sample(25, level).abs() < sample(73, level).abs());
             assert!((1..FRAMES).any(|i| sample(i, level) < 0));
         }

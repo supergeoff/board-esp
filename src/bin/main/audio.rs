@@ -1,39 +1,112 @@
-use core::sync::atomic::{AtomicBool, Ordering};
+use alloc::vec::Vec;
+use core::{
+    cell::Cell,
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
+};
 
 use embassy_executor::Spawner;
+use embassy_futures::select::{Either, select};
 use embassy_sync::{
-    blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, signal::Signal,
+    blocking_mutex::{Mutex, raw::CriticalSectionRawMutex},
+    channel::Channel,
+    signal::Signal,
 };
 use embassy_time::{Duration, Instant, Timer, with_deadline, with_timeout};
+use es7210::{CodecConfig, Es7210, I2sBits, I2sFormat, MicBias, MicGain};
 use es8311::{ClockConfig, Es8311, Resolution};
 use esp_hal::{
-    Blocking, delay::Delay, dma::DmaTxBuf, dma_tx_buffer, gpio::Output, i2c::master::I2c,
-    i2s::master::I2sTx, system::Cpu,
+    Async, Blocking,
+    delay::Delay,
+    dma::{DmaLoopBuf, DmaRxStreamBuf, DmaTxBuf, DmaTxBuffer, DmaTxStreamBuf},
+    dma_loop_buffer, dma_rx_stream_buffer, dma_tx_buffer, dma_tx_stream_buffer,
+    gpio::Output,
+    i2c::master::I2c,
+    i2s::master::{I2s, I2sRx, I2sRxDmaTransfer, I2sTx, I2sTxDmaTransfer},
+    system::Cpu,
 };
 use esp_rtos::{
     embassy::Executor,
     thread::{Stack, ThreadSpawner},
 };
-use log::error;
+use log::{error, info};
 use static_cell::{ConstStaticCell, StaticCell};
 
-use crate::{axp2101, tone};
+use crate::{
+    axp2101,
+    mic::{self, Event, State},
+    tone,
+};
 
 pub use tone::SAMPLE_RATE;
-const TONE_BYTES: usize = tone::FRAMES * 4;
+const TONE_BYTES: usize = tone::FRAMES * mic::FRAME_BYTES;
+const MCLK_RATIO: u32 = 256;
+const DMA_CHUNK: usize = 1024;
+// Keep 256 ms of DMA headroom at 16 kHz stereo while the display shares this core.
+const STREAM_BYTES: usize = DMA_CHUNK * 16;
+const MAX_CAPTURE: usize = mic::max_bytes(SAMPLE_RATE);
+const STALL: Duration = Duration::from_millis(150);
+type Tx = I2sTx<'static, Async>;
+type Rx = I2sRx<'static, Async>;
 static AUDIO_STACK: ConstStaticCell<Stack<4096>> = ConstStaticCell::new(Stack::new());
 static AUDIO_EXECUTOR: StaticCell<Executor> = StaticCell::new();
 static PLAY: Channel<CriticalSectionRawMutex, tone::PlaybackRequest, 1> = Channel::new();
 static DMA_START: Signal<CriticalSectionRawMutex, Option<Instant>> = Signal::new();
+static VOLUME: AtomicU8 = AtomicU8::new(tone::INITIAL);
+
+// A brief mute cancels the entire current playback, even between two audio polls.
+static MUTED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_volume(level: u8) {
+    if level == 0 {
+        MUTED.store(true, Ordering::Relaxed);
+    }
+    VOLUME.store(level, Ordering::Relaxed);
+}
+
+fn volume() -> u8 {
+    if MUTED.load(Ordering::Relaxed) {
+        return 0;
+    }
+    VOLUME.load(Ordering::Relaxed)
+}
+
+// I2S0 uses DMA_CH1. HAL wait_for_available_async reports even a normal TotalEof as an error.
+fn tx_failed() -> bool {
+    esp_hal::peripherals::DMA::regs()
+        .ch(1)
+        .out_int()
+        .raw()
+        .read()
+        .out_dscr_err()
+        .bit_is_set()
+}
+
+fn rx_failed() -> bool {
+    let flags = esp_hal::peripherals::DMA::regs()
+        .ch(1)
+        .in_int()
+        .raw()
+        .read();
+    flags.in_err_eof().bit_is_set()
+        || flags.in_dscr_err().bit_is_set()
+        || flags.in_dscr_empty().bit_is_set()
+}
+
 static READY: AtomicBool = AtomicBool::new(false);
 
 pub fn request(level: u8) {
-    if level == 0 || !READY.load(Ordering::Relaxed) {
-        return;
-    }
-    let request = tone::PlaybackRequest::new(level, Instant::now().as_micros());
-    if PLAY.try_send(request).is_err() {
-        error!("Audio: playback queue full");
+    if level == 0 {
+        info!("Audio: tone rejected: muted");
+    } else if !READY.load(Ordering::Relaxed) {
+        info!("Audio: tone rejected: not ready");
+    } else if !mic_idle() {
+        info!("Audio: tone rejected: mic busy");
+    } else {
+        let request = tone::PlaybackRequest::new(level, Instant::now().as_micros());
+        match PLAY.try_send(request) {
+            Ok(()) => info!("Audio: tone queued level={level}/4"),
+            Err(_) => error!("Audio: tone rejected: queue full"),
+        }
     }
 }
 
@@ -61,7 +134,7 @@ pub async fn init_codec(i2c: &mut I2c<'static, Blocking>) -> bool {
         mclk_inverted: false,
         sclk_inverted: false,
         mclk_from_mclk_pin: true,
-        mclk_frequency: SAMPLE_RATE * 256,
+        mclk_frequency: SAMPLE_RATE * MCLK_RATIO,
         sample_frequency: SAMPLE_RATE,
     };
     let result = codec
@@ -72,15 +145,15 @@ pub async fn init_codec(i2c: &mut I2c<'static, Blocking>) -> bool {
             Resolution::Bits16,
             &mut Delay::new(),
         )
-        // The driver's 75% maps to DAC register 0xBF (0 dB).
-        .and_then(|()| codec.volume_set(i2c, 75, None));
+        // The driver maps 80% to DAC register 0xCB (+6 dB).
+        .and_then(|()| codec.volume_set(i2c, 80, None));
     if let Err(err) = &result {
         error!("ES8311: initialization failed: {err:?}");
     }
     result.is_ok()
 }
 
-pub fn start(spawner: Spawner, tx: I2sTx<'static, Blocking>, amp: Output<'static>) {
+pub fn start(spawner: Spawner, i2s: I2s<'static, Blocking>, mics: bool, amp: Output<'static>) {
     let buffer = match dma_tx_buffer!(TONE_BYTES) {
         Ok(buffer) => buffer,
         Err(err) => {
@@ -101,8 +174,11 @@ pub fn start(spawner: Spawner, tx: I2sTx<'static, Blocking>, amp: Output<'static
             .with_pinned_to(Cpu::current())
             .with_priority(0)
             .spawn(move || {
+                let i2s = i2s.into_async();
+                let tx = i2s.i2s_tx.build();
+                let input = mics.then(|| MicInput::new(i2s.i2s_rx.build())).flatten();
                 AUDIO_EXECUTOR.init_with(Executor::new).run(|spawner| {
-                    match playback(tx, buffer, amp) {
+                    match playback(tx, buffer, amp, input) {
                         Ok(task) => {
                             spawner.spawn(task);
                             READY.store(true, Ordering::Relaxed);
@@ -131,64 +207,494 @@ async fn watch_dma_start() {
     }
 }
 
-#[embassy_executor::task]
-async fn playback(
-    mut tx: I2sTx<'static, Blocking>,
-    mut buffer: DmaTxBuf,
-    mut amp: Output<'static>,
-) {
-    loop {
-        let request = PLAY.receive().await;
-        if !request.is_fresh(Instant::now().as_micros()) {
-            continue;
+static MIC_STATE: Mutex<CriticalSectionRawMutex, Cell<(Option<State>, bool)>> =
+    Mutex::new(Cell::new((None, false)));
+static MIC_START: Signal<CriticalSectionRawMutex, Instant> = Signal::new();
+static MIC_END: Signal<CriticalSectionRawMutex, bool> = Signal::new();
+
+fn mic_idle() -> bool {
+    MIC_STATE.lock(|cell| matches!(cell.get().0, None | Some(State::Idle)))
+}
+
+fn publish(state: State) {
+    MIC_STATE.lock(|cell| cell.set((Some(state), false)));
+}
+
+pub fn mic_status() -> i32 {
+    MIC_STATE.lock(|cell| cell.get().0.map_or(0, |state| state as i32 + 1))
+}
+
+pub fn press() -> bool {
+    let start = MIC_STATE.lock(|cell| {
+        if cell.get() != (Some(State::Idle), false) {
+            return false;
         }
-        for (frame, slots) in buffer.as_mut_slice().chunks_exact_mut(4).enumerate() {
-            let [low, high] = tone::sample(frame, request.level).to_le_bytes();
-            slots.copy_from_slice(&[low, high, low, high]);
+        cell.set((Some(State::Idle.next(Event::Press)), false));
+        true
+    });
+    if start {
+        MIC_END.reset();
+        MIC_START.signal(Instant::now());
+    }
+    start
+}
+
+pub fn release() {
+    MUTED.store(false, Ordering::Relaxed);
+    MIC_END.signal(volume() != 0);
+}
+
+pub fn cancel() {
+    MIC_END.signal(false);
+}
+
+pub fn init_mics(bus: &mut I2c<'static, Blocking>) -> bool {
+    let codec = Es7210::new(0x40);
+    let config = CodecConfig {
+        sample_rate_hz: SAMPLE_RATE,
+        mclk_ratio: MCLK_RATIO,
+        i2s_format: I2sFormat::I2S,
+        bit_width: I2sBits::Bits16,
+        mic_bias: MicBias::V2_55,
+        mic_gain: MicGain::Gain18dB,
+        tdm_enable: false,
+    };
+    // The generic driver powers all four PGAs. Apply the BSP stereo selection before restart.
+    let gain = config.mic_gain as u8;
+    let result = codec.config_codec(bus, &config).and_then(|()| {
+        mic::activate_pair(gain, |pair| bus.write(0x40u8, &pair)).map_err(es7210::Error::I2c)?;
+        codec.enable(bus)
+    });
+    match result {
+        Ok(()) => true,
+        Err(err) => {
+            error!("ES7210: initialization failed: {err:?}");
+            false
         }
-        if !request.is_fresh(Instant::now().as_micros()) {
-            continue;
+    }
+}
+
+struct MicInput {
+    rx: Option<(Rx, DmaRxStreamBuf)>,
+    silence: Option<DmaLoopBuf>,
+    clip: Option<DmaTxStreamBuf>,
+    samples: Vec<u8>,
+}
+
+impl MicInput {
+    fn new(rx: Rx) -> Option<Self> {
+        // The global heap on this board is backed by PSRAM; DMA uses internal buffers.
+        let mut samples = Vec::new();
+        if samples.try_reserve_exact(MAX_CAPTURE).is_err() {
+            error!("ES7210: insufficient PSRAM for recording");
+            return None;
         }
-        DMA_START.signal(Some(Instant::from_micros(request.deadline_micros())));
-        let started = tx.write(buffer);
-        DMA_START.signal(None);
-        let enable_amp = request.allows_amp(Instant::now().as_micros(), started.is_ok());
-        let transfer = match started {
-            Ok(transfer) if enable_amp => transfer,
-            Ok(transfer) => {
-                error!("Audio: DMA started after the deadline; discarding playback");
-                (tx, buffer) = transfer.stop();
-                continue;
-            }
-            Err((err, output, data)) => {
-                amp.set_low();
-                error!("Audio: DMA start failed: {err:?}");
-                (tx, buffer) = (output, data);
-                continue;
+        samples.resize(MAX_CAPTURE, 0);
+        Some(Self {
+            rx: Some((rx, dma_rx_stream_buffer!(STREAM_BYTES, DMA_CHUNK))),
+            silence: Some(dma_loop_buffer!(DMA_CHUNK)),
+            clip: Some(dma_tx_stream_buffer!(STREAM_BYTES, DMA_CHUNK)),
+            samples,
+        })
+    }
+
+    async fn capture(
+        &mut self,
+        tx: Tx,
+        deadline: Instant,
+    ) -> (Tx, Result<(usize, Option<bool>), ()>) {
+        if let Some(released) = MIC_END.try_take() {
+            return (tx, Ok((0, Some(released))));
+        }
+        if Instant::now() >= deadline {
+            return (tx, Ok((0, None)));
+        }
+        // Provide BCLK and LRCK before the HAL synchronously updates RX.
+        let silence = self
+            .silence
+            .take()
+            .expect("audio task owns silent TX buffer");
+        DMA_START.signal(Some(Instant::now() + STALL));
+        let clocks = match tx.write(silence) {
+            Ok(transfer) => transfer,
+            Err((err, tx, silence)) => {
+                DMA_START.signal(None);
+                self.silence = Some(silence);
+                error!("ES7210: clock start failed: {err:?}");
+                return (tx, Err(()));
             }
         };
-        amp.set_high();
-        // HAL wait_async spins for I2S idle after DMA EOF, so poll idle with a timer instead.
-        let drained = with_timeout(Duration::from_millis(250), async {
-            loop {
-                Timer::after_millis(1).await;
-                if transfer.is_done() {
-                    break;
-                }
+        let (rx, data) = self.rx.take().expect("audio task owns RX");
+        let started = rx.read(data);
+        DMA_START.signal(None);
+        let result = match started {
+            Ok(mut input) => {
+                let result = Self::record(&mut input, &clocks, &mut self.samples, deadline).await;
+                self.rx = Some(input.stop());
+                result
             }
-        })
-        .await;
-        amp.set_low();
-        if drained.is_err() {
-            error!("Audio: I2S transfer timed out");
-            (tx, buffer) = transfer.stop();
-        } else {
-            // is_done guarantees that wait does not block; it still reports descriptor errors.
-            let (result, output, data) = transfer.wait();
-            (tx, buffer) = (output, data);
-            if let Err(err) = result {
-                error!("Audio: DMA transfer failed: {err:?}");
+            Err((err, rx, data)) => {
+                self.rx = Some((rx, data));
+                error!("ES7210: RX start failed: {err:?}");
+                Err(())
+            }
+        };
+        let (tx, silence) = clocks.stop();
+        self.silence = Some(silence);
+        // A release can win select() while a DMA fault is still pending.
+        if rx_failed() || tx_failed() {
+            error!("ES7210: discarded capture after DMA fault");
+            return (tx, Err(()));
+        }
+        (tx, result)
+    }
+
+    async fn record(
+        input: &mut I2sRxDmaTransfer<'static, Async, DmaRxStreamBuf>,
+        clocks: &I2sTxDmaTransfer<'static, Async, DmaLoopBuf>,
+        samples: &mut [u8],
+        deadline: Instant,
+    ) -> Result<(usize, Option<bool>), ()> {
+        let mut count = 0;
+        let mut progress = Instant::now();
+        loop {
+            if let Some(released) = MIC_END.try_take() {
+                break Ok((count, Some(released)));
+            }
+            let now = Instant::now();
+            if now >= deadline || count == samples.len() {
+                break Ok((count, None));
+            }
+            if now >= progress + STALL || tx_failed() || (count != 0 && clocks.is_done()) {
+                error!("ES7210: capture stalled");
+                break Err(());
+            }
+            let available = input.available_bytes().min(samples.len() - count);
+            let aligned = available - available % mic::FRAME_BYTES;
+            if aligned != 0 {
+                count += input.pop(&mut samples[count..count + aligned]);
+                progress = now;
+                continue;
+            }
+            let until = deadline.min(progress + STALL);
+            if let Some(released) = Self::wait_for_input(input, until).await? {
+                break Ok((count, Some(released)));
             }
         }
     }
+
+    async fn wait_for_input(
+        input: &mut I2sRxDmaTransfer<'static, Async, DmaRxStreamBuf>,
+        until: Instant,
+    ) -> Result<Option<bool>, ()> {
+        match select(
+            MIC_END.wait(),
+            with_deadline(until, input.wait_for_available_async()),
+        )
+        .await
+        {
+            Either::First(released) => return Ok(Some(released)),
+            Either::Second(Ok(Err(err))) => {
+                error!("ES7210: RX DMA failed: {err:?}");
+                return Err(());
+            }
+            Either::Second(Ok(Ok(()))) => Timer::after_millis(1).await,
+            Either::Second(Err(_)) => {}
+        }
+        Ok(None)
+    }
+
+    async fn run(&mut self, tx: Tx, amp: &mut Output<'static>, pressed: Instant) -> Tx {
+        amp.set_low();
+        let deadline = pressed + Duration::from_secs(u64::from(mic::MAX_SECONDS));
+        let (mut tx, result) = self.capture(tx, deadline).await;
+        let Ok((len, end)) = result else {
+            publish(State::Recording.next(Event::Fault));
+            return tx;
+        };
+        let mut state = State::Recording;
+        let released = match end {
+            Some(released) => released,
+            None => {
+                state = state.next(Event::Limit);
+                publish(state);
+                MIC_END.wait().await
+            }
+        };
+        state = state.end(released, len, volume());
+        if state == State::PlayingA {
+            let [a, b] = mic::peaks(&self.samples[..len]);
+            info!("ES7210: PCM peaks before playback: A={a}/32768 B={b}/32768");
+            info!(
+                "ES7210: {} stereo frames, replaying A then B",
+                len / mic::FRAME_BYTES
+            );
+        }
+        while matches!(state, State::PlayingA | State::PlayingB) {
+            publish(state);
+            let channel = if state == State::PlayingA {
+                mic::Channel::A
+            } else {
+                mic::Channel::B
+            };
+            let buffer = self.clip.take().expect("audio task owns clip TX buffer");
+            let (output, data, finished) =
+                play_clip(tx, buffer, amp, &self.samples[..len], channel, volume()).await;
+            tx = output;
+            self.clip = Some(data);
+            state = state.next(if finished {
+                Event::Finished
+            } else {
+                Event::Fault
+            });
+        }
+        publish(state);
+        tx
+    }
+}
+
+async fn play_clip(
+    tx: Tx,
+    mut buffer: DmaTxStreamBuf,
+    amp: &mut Output<'static>,
+    input: &[u8],
+    channel: mic::Channel,
+    level: u8,
+) -> (Tx, DmaTxStreamBuf, bool) {
+    let padded_len = input.len().next_multiple_of(DMA_CHUNK).max(2 * DMA_CHUNK);
+    let pos = buffer.push_with(|out| mic::fill_clip(input, out, 0, padded_len, channel, level));
+    let started = Instant::now();
+    let mut transfer = match tx.write(buffer) {
+        Ok(transfer) => transfer,
+        Err((err, tx, buffer)) => {
+            error!("Audio: clip DMA failed to start: {err:?}");
+            // Failed starts bypass HAL stop(), so explicitly clear the prefill cursor.
+            return (tx, DmaTxStreamBuf::from_view(buffer.into_view()), false);
+        }
+    };
+    if Instant::now() >= started + STALL || volume() == 0 || tx_failed() {
+        if volume() != 0 {
+            error!("Audio: clip DMA late or failed before playback");
+        }
+        let (tx, buffer) = transfer.stop();
+        return (tx, buffer, false);
+    }
+    amp.set_high();
+    let result = stream_clip(&mut transfer, input, channel, level, pos, padded_len).await;
+    amp.set_low();
+    let elapsed = (Instant::now() - started).as_millis();
+    let (max_poll, max_refill) = match result {
+        Ok(gaps) => gaps,
+        Err((reason, queued)) => {
+            let (tx, buffer) = transfer.stop();
+            if volume() != 0 {
+                error!(
+                    "Audio: clip {channel:?} stopped: {reason}; queued={queued}/{padded_len} bytes, elapsed={elapsed} ms"
+                );
+            }
+            return (tx, buffer, false);
+        }
+    };
+    let (result, tx, buffer) = transfer.wait();
+    match result {
+        Ok(()) => info!(
+            "Audio: clip {channel:?} complete; elapsed={elapsed} ms, max_poll={} ms, max_refill={} ms",
+            max_poll.as_millis(),
+            max_refill.as_millis()
+        ),
+        Err(err) => error!("Audio: clip {channel:?} DMA failed: {err:?}"),
+    }
+    (tx, buffer, result.is_ok())
+}
+
+async fn stream_clip(
+    transfer: &mut I2sTxDmaTransfer<'static, Async, DmaTxStreamBuf>,
+    input: &[u8],
+    channel: mic::Channel,
+    level: u8,
+    mut pos: usize,
+    padded_len: usize,
+) -> Result<(Duration, Duration), (&'static str, usize)> {
+    let mut progress = Instant::now();
+    let mut previous_poll = progress;
+    let mut max_poll = Duration::default();
+    let mut max_refill = Duration::default();
+    // After the last refill, allow the queued audio to drain within the clip deadline.
+    let deadline = progress
+        + Duration::from_micros(
+            padded_len as u64 * 1_000_000 / u64::from(SAMPLE_RATE) / mic::FRAME_BYTES as u64,
+        )
+        + STALL;
+    loop {
+        Timer::after_millis(1).await;
+        if volume() == 0 {
+            return Err(("muted", pos));
+        }
+        if tx_failed() {
+            return Err(("descriptor error", pos));
+        }
+        if transfer.is_done() {
+            return if pos == padded_len {
+                Ok((max_poll, max_refill))
+            } else {
+                Err(("early completion", pos))
+            };
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(("clip deadline", pos));
+        }
+        if pos == padded_len {
+            continue;
+        }
+        max_poll = max_poll.max(now - previous_poll);
+        previous_poll = now;
+        // If DMA returned every descriptor, appending cannot restart the stopped chain.
+        if transfer.available_bytes() == STREAM_BYTES {
+            return Err(("DMA drained", pos));
+        }
+        // A late wakeup can still refill a live chain. Only time out on no progress.
+        let written =
+            transfer.push_with(|out| mic::fill_clip(input, out, pos, padded_len, channel, level));
+        if written != 0 {
+            max_refill = max_refill.max(now - progress);
+            pos += written;
+            progress = now;
+        } else if now >= progress + STALL {
+            return Err(("refill timeout", pos));
+        }
+    }
+}
+
+#[embassy_executor::task]
+async fn playback(
+    mut tx: Tx,
+    mut tone_buffer: DmaTxBuf,
+    mut amp: Output<'static>,
+    mut input: Option<MicInput>,
+) {
+    if input.is_some() {
+        publish(State::Idle);
+    }
+    loop {
+        match select(MIC_START.wait(), PLAY.receive()).await {
+            Either::First(pressed) => {
+                if let Some(mic) = input.as_mut() {
+                    tx = mic.run(tx, &mut amp, pressed).await;
+                }
+            }
+            Either::Second(request) => {
+                let can_play = MIC_STATE.lock(|cell| {
+                    let (state, _) = cell.get();
+                    if !matches!(state, None | Some(State::Idle)) {
+                        return false;
+                    }
+                    cell.set((state, true));
+                    true
+                });
+                if can_play {
+                    (tx, tone_buffer) = play_tone(tx, tone_buffer, &mut amp, request).await;
+                    MIC_STATE.lock(|cell| cell.set((cell.get().0, false)));
+                } else {
+                    info!("Audio: tone rejected: mic busy at dequeue");
+                }
+            }
+        }
+    }
+}
+
+async fn play_tone(
+    tx: Tx,
+    mut buffer: DmaTxBuf,
+    amp: &mut Output<'static>,
+    request: tone::PlaybackRequest,
+) -> (Tx, DmaTxBuf) {
+    MUTED.store(false, Ordering::Relaxed);
+    if !request.is_fresh(Instant::now().as_micros()) {
+        info!("Audio: tone expired before fill");
+        return (tx, buffer);
+    }
+    for (frame, slots) in buffer.as_mut_slice().chunks_exact_mut(4).enumerate() {
+        let [low, high] = tone::sample(frame, request.level).to_le_bytes();
+        slots.copy_from_slice(&[low, high, low, high]);
+    }
+    if !request.is_fresh(Instant::now().as_micros()) {
+        info!("Audio: tone expired before TX");
+        return (tx, buffer);
+    }
+    DMA_START.signal(Some(Instant::from_micros(request.deadline_micros())));
+    let started = tx.write(buffer);
+    DMA_START.signal(None);
+    let enable_amp = request.allows_amp(Instant::now().as_micros(), started.is_ok());
+    let transfer = match started {
+        Ok(transfer) => transfer,
+        Err((err, output, data)) => {
+            amp.set_low();
+            error!("Audio: tone TX start failed: {err:?}");
+            return (output, data);
+        }
+    };
+    let reason = if !enable_amp {
+        "late start"
+    } else if volume() == 0 {
+        "muted"
+    } else if tx_failed() {
+        "descriptor error"
+    } else {
+        return drain_tone(transfer, amp).await;
+    };
+    let stopped = transfer.stop();
+    error!(
+        "Audio: tone TX rejected: {reason}; GPIO46 latch={}",
+        amp.is_set_high()
+    );
+    stopped
+}
+
+async fn drain_tone(
+    transfer: I2sTxDmaTransfer<'static, Async, DmaTxBuf>,
+    amp: &mut Output<'static>,
+) -> (Tx, DmaTxBuf) {
+    let started = Instant::now();
+    amp.set_high();
+    // Read the output latch, not the pin voltage. Defer serial output until the amp is off.
+    let during = amp.is_set_high();
+    // HAL wait_async spins for I2S idle after DMA EOF, so poll idle with a timer instead.
+    let drained = with_timeout(Duration::from_millis(250), async {
+        loop {
+            Timer::after_millis(1).await;
+            if volume() == 0 {
+                break Err("muted");
+            }
+            if tx_failed() {
+                break Err("descriptor error");
+            }
+            if transfer.is_done() {
+                break Ok(());
+            }
+        }
+    })
+    .await;
+    amp.set_low();
+    let after = amp.is_set_high();
+    let elapsed = (Instant::now() - started).as_millis();
+    let trace = || {
+        info!(
+            "Audio: tone TX started; GPIO46 latch during={during} after={after}; elapsed={elapsed} ms"
+        );
+    };
+    if let Err(reason) = drained.unwrap_or(Err("timeout")) {
+        let stopped = transfer.stop();
+        trace();
+        error!("Audio: tone TX stopped: {reason}");
+        return stopped;
+    }
+    // is_done guarantees that wait does not block; it still reports descriptor errors.
+    let (result, tx, buffer) = transfer.wait();
+    trace();
+    match result {
+        Ok(()) => info!("Audio: tone TX complete"),
+        Err(err) => error!("Audio: tone TX wait failed: {err:?}"),
+    }
+    (tx, buffer)
 }
