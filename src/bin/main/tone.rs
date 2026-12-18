@@ -1,5 +1,6 @@
 pub const INITIAL: u8 = 1;
-pub const FRAMES: usize = 4500;
+pub const SAMPLE_RATE: u32 = 16_000;
+pub const FRAMES: usize = (SAMPLE_RATE * 204 / 1000) as usize;
 
 pub struct PlaybackRequest {
     pub level: u8,
@@ -40,10 +41,14 @@ pub fn adjust(level: u8, up: bool) -> u8 {
 }
 pub fn sample(frame: usize, level: u8) -> i16 {
     let peak = [0, 512, 1024, 2048, 4096][level.min(4) as usize];
-    let phase = (frame % 50) as i32;
-    let triangle = 2 * (phase - 25).abs() - 25;
-    let envelope = frame.min((FRAMES - 1).saturating_sub(frame)).min(50) as i32;
-    (peak * triangle * envelope / 1250) as i16
+    const HALF: i32 = SAMPLE_RATE as i32 / 2;
+    const RAMP: i32 = 36;
+    let phase = ((frame as u32 * 441) % SAMPLE_RATE) as i32;
+    let triangle = 2 * (phase - HALF).abs() - HALF;
+    let envelope = frame
+        .min((FRAMES - 1).saturating_sub(frame))
+        .min(RAMP as usize) as i32;
+    (peak * triangle * envelope / (HALF * RAMP)) as i16
 }
 
 #[cfg(test)]
@@ -115,26 +120,24 @@ mod tests {
     }
 
     #[test]
-    fn wave() {
+    fn tone_at_16k() {
+        assert_eq!(FRAMES, 3264);
+        let cycles = (1..FRAMES)
+            .filter(|&i| sample(i - 1, 4) <= 0 && sample(i, 4) > 0)
+            .count();
+        assert!((89..=91).contains(&cycles));
+    }
+
+    #[test]
+    fn wave_has_defined_levels_and_silent_edges() {
         assert!((0..FRAMES).all(|i| sample(i, 0) == 0));
         for (level, peak) in [(1, 512), (2, 1024), (3, 2048), (4, 4096)] {
             assert_eq!(sample(0, level), 0);
             assert_eq!(sample(FRAMES - 1, level), 0);
-            let center = 50..FRAMES - 100;
-            assert_eq!((100..150).filter(|&i| sample(i, level) == peak).count(), 1);
-            assert!(center.clone().any(|i| sample(i, level) > 0));
-            assert!(center.clone().any(|i| sample(i, level) < 0));
-            assert!(
-                center
-                    .clone()
-                    .all(|i| sample(i, level) == sample(i + 50, level))
-            );
-            assert_eq!(
-                (0..FRAMES).map(|i| sample(i, level).abs()).max(),
-                Some(peak)
-            );
-            assert!(sample(25, level).abs() < sample(75, level).abs());
-            assert!(sample(FRAMES - 25, level).abs() < sample(FRAMES - 75, level).abs());
+            let max = (0..FRAMES).map(|i| sample(i, level).abs()).max().unwrap();
+            assert!((peak - 2..=peak).contains(&max));
+            assert!(sample(25, level).abs() < sample(73, level).abs());
+            assert!((1..FRAMES).any(|i| sample(i, level) < 0));
         }
     }
 }

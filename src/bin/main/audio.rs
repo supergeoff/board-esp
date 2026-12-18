@@ -19,7 +19,7 @@ use static_cell::{ConstStaticCell, StaticCell};
 
 use crate::{axp2101, tone};
 
-pub const SAMPLE_RATE: u32 = 22_050;
+pub use tone::SAMPLE_RATE;
 const TONE_BYTES: usize = tone::FRAMES * 4;
 static AUDIO_STACK: ConstStaticCell<Stack<4096>> = ConstStaticCell::new(Stack::new());
 static AUDIO_EXECUTOR: StaticCell<Executor> = StaticCell::new();
