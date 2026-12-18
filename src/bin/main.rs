@@ -18,7 +18,7 @@ use embassy_futures::join::join;
 use embassy_sync::{
     blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, mutex::Mutex, signal::Signal,
 };
-use embassy_time::{Delay, Instant, Timer};
+use embassy_time::{Delay, Instant, Ticker, Timer};
 use esp_backtrace as _;
 use esp_hal::{
     Blocking,
@@ -26,6 +26,7 @@ use esp_hal::{
     dma_rx_buffer, dma_tx_buffer,
     gpio::{Input, InputConfig, Level, Output, OutputConfig},
     i2c::master::{Config as I2cConfig, I2c, SoftwareTimeout},
+    i2s::master::{I2s, TdmConfig},
     peripherals::{GPIO0, GPIO1, GPIO2, GPIO3, GPIO11},
     psram::{Psram, PsramConfig, PsramMode, SpiRamFreq},
     spi::{
@@ -42,6 +43,11 @@ use esp_rtos::{
     thread::{Stack, ThreadSpawner},
 };
 use log::{error, info};
+use qmi8658::{
+    DeviceAddress, Qmi8658Async,
+    config::{AccelConfig, GyroConfig},
+    registers::{AccelOdr, AccelRange, GyroRange, LpfMode, Odr, WHO_AM_I_VALUE},
+};
 use slint::{
     ComponentHandle, LogicalPosition, PhysicalSize, Window,
     platform::{
@@ -52,6 +58,8 @@ use slint::{
 
 use static_cell::{ConstStaticCell, StaticCell};
 
+#[path = "main/audio.rs"]
+mod audio;
 #[path = "../axp2101.rs"]
 mod axp2101;
 #[path = "main/board_bus.rs"]
@@ -62,6 +70,10 @@ mod button;
 mod frame_stats;
 #[path = "main/framebuffer.rs"]
 mod framebuffer;
+#[path = "main/tilt.rs"]
+mod tilt;
+#[path = "main/tone.rs"]
+mod tone;
 #[path = "main/touch.rs"]
 mod touch;
 
@@ -81,6 +93,13 @@ const TOUCH_QUEUE_DEPTH: usize = 8;
 static TOUCH_EVENTS: Channel<CriticalSectionRawMutex, touch::Event, TOUCH_QUEUE_DEPTH> =
     Channel::new();
 static TOUCH_READS: AtomicU32 = AtomicU32::new(0);
+
+struct TiltSample {
+    accel_g: [f32; 2],
+    bias_g: [f32; 2],
+}
+
+static TILT: Signal<CriticalSectionRawMutex, TiltSample> = Signal::new();
 
 #[derive(Clone, Copy, Debug)]
 enum Key {
@@ -104,10 +123,11 @@ impl Platform for DisplayPlatform {
 }
 
 #[esp_rtos::main]
-async fn main(_spawner: Spawner) -> ! {
+async fn main(spawner: Spawner) -> ! {
     esp_println::logger::init_logger_from_env();
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
+    let amp = Output::new(peripherals.GPIO46, Level::Low, OutputConfig::default());
     info!("Waveshare Rust: starting PSRAM detection");
     // Finish cache/PSRAM setup before starting any worker or scheduler interrupts.
     let psram = Psram::new(
@@ -135,12 +155,33 @@ async fn main(_spawner: Spawner) -> ! {
         i2c.with_sda(peripherals.GPIO15)
             .with_scl(peripherals.GPIO14)
     });
-    let i2c = i2c
+    let mut i2c = i2c
         .map_err(|err| {
             error!("AXP2101: I2C configuration failed: {err:?}");
             error!("CST92xx: disabled because I2C1 is unavailable");
         })
         .ok();
+    if let Some(bus) = i2c.as_mut() {
+        let config =
+            TdmConfig::new_tdm_philips().with_sample_rate(Rate::from_hz(audio::SAMPLE_RATE));
+        match I2s::new(peripherals.I2S0, peripherals.DMA_CH1, config) {
+            Ok(i2s) => {
+                let tx = i2s
+                    .with_mclk(peripherals.GPIO16)
+                    .i2s_tx
+                    .with_bclk(peripherals.GPIO9)
+                    .with_ws(peripherals.GPIO45)
+                    .with_dout(peripherals.GPIO8)
+                    .build();
+                if audio::init_codec(bus).await {
+                    audio::start(spawner, tx, amp);
+                }
+            }
+            Err(err) => error!("Audio: I2S0 configuration failed: {err:?}"),
+        }
+    } else {
+        error!("Audio: disabled because I2C1 is unavailable");
+    }
     start_io_tasks(
         i2c,
         peripherals.GPIO2,
@@ -217,6 +258,10 @@ fn start_io_tasks(
                             Ok(token) => spawner.spawn(token),
                             Err(err) => error!("AXP2101: task allocation failed: {err}"),
                         }
+                        match poll_imu(I2cDevice::new(bus)) {
+                            Ok(token) => spawner.spawn(token),
+                            Err(err) => error!("QMI8658: task allocation failed: {err}"),
+                        }
                         let reset = Output::new(reset, Level::High, OutputConfig::default());
                         let irq = Input::new(irq, InputConfig::default());
                         match read_touch(I2cDevice::new(bus), reset, irq) {
@@ -260,6 +305,86 @@ async fn watch_button(mut pin: Input<'static>, key: Key) {
             info!("Button {key:?}: {transition:?}, high={high}");
             if transition == Transition::Press {
                 BUTTON_EVENTS.send(key).await;
+            }
+        }
+    }
+}
+
+async fn imu_address(device: &mut Device) -> Option<DeviceAddress> {
+    // init() resets the device, so check its identity before writing anything.
+    for address in [DeviceAddress::Primary, DeviceAddress::Secondary] {
+        let mut probe = Qmi8658Async::new_i2c(&mut *device, address, Delay);
+        if let Ok(id) = probe.device_id().await
+            && id.who_am_i == WHO_AM_I_VALUE
+        {
+            return Some(address);
+        }
+    }
+    None
+}
+
+#[embassy_executor::task]
+async fn poll_imu(mut device: Device) {
+    Timer::after_millis(15).await;
+    let Some(address) = imu_address(&mut device).await else {
+        error!("QMI8658: no matching device at 0x6A or 0x6B");
+        return;
+    };
+    let mut imu = Qmi8658Async::new_i2c(device, address, Delay);
+    let config = qmi8658::config::Config::new()
+        .with_accel(
+            AccelConfig::new(AccelRange::G8, AccelOdr::SixDof(Odr::Hz448))
+                .with_lpf(LpfMode::Pct3_63),
+        )
+        .with_gyro(GyroConfig::new(GyroRange::Dps512, Odr::Hz448));
+    if let Err(err) = imu.init(config).await {
+        error!("QMI8658: init failed: {err:?}");
+        return;
+    }
+    info!("QMI8658: addr=0x{:02X}, keep board level", address.as_u8());
+    Timer::after_millis(160).await;
+    let mut calibration = tilt::LevelCalibration::default();
+    let mut ticks = Ticker::every(embassy_time::Duration::from_millis(10));
+    for _ in 0..200 {
+        ticks.next().await;
+        if imu
+            .data_ready()
+            .await
+            .is_ok_and(|status| status.accel_ready)
+            && let Ok(sample) = imu.read_sample().await
+        {
+            let [x, y, _] = sample.accel_g;
+            calibration.observe([x, y]);
+        }
+    }
+    let Some(bias_g) = calibration.bias_g() else {
+        error!("QMI8658: no calibration samples");
+        return;
+    };
+    info!("QMI8658: calibrated, bias_g={bias_g:?}");
+    let mut ticks = Ticker::every(embassy_time::Duration::from_millis(33));
+    let mut next_log = Instant::now();
+    loop {
+        ticks.next().await;
+        if !imu
+            .data_ready()
+            .await
+            .is_ok_and(|status| status.accel_ready)
+        {
+            continue;
+        }
+        if let Ok(sample) = imu.read_sample().await {
+            let [x, y, _] = sample.accel_g;
+            TILT.signal(TiltSample {
+                accel_g: [x, y],
+                bias_g,
+            });
+            if Instant::now() >= next_log {
+                info!(
+                    "QMI8658: accel_g={:?} gyro_dps={:?}",
+                    sample.accel_g, sample.gyro_dps
+                );
+                next_log = Instant::now() + embassy_time::Duration::from_millis(500);
             }
         }
     }
@@ -412,6 +537,14 @@ fn drain_touch_events(ui: &Phase3) {
     }
 }
 
+fn drain_imu(ui: &Phase3, position: &mut [f32; 2]) {
+    if let Some(sample) = TILT.try_take() {
+        *position = tilt::disk_step(*position, sample.accel_g, sample.bias_g);
+        ui.set_disk_x(position[0]);
+        ui.set_disk_y(position[1]);
+    }
+}
+
 fn drain_button_events(ui: &Phase3) {
     for _ in 0..BUTTON_QUEUE_DEPTH {
         let Ok(key) = BUTTON_EVENTS.try_receive() else {
@@ -421,6 +554,8 @@ fn drain_button_events(ui: &Phase3) {
             Key::Boot => ui.set_boot_count(ui.get_boot_count().saturating_add(1)),
             Key::Pwr => ui.set_pwr_count(ui.get_pwr_count().saturating_add(1)),
         }
+        let volume = tone::adjust(ui.get_volume() as u8, matches!(key, Key::Pwr));
+        ui.set_volume(i32::from(volume));
     }
 }
 
@@ -433,12 +568,15 @@ async fn run_slint(
     slint::platform::set_platform(Box::new(DisplayPlatform(window.clone())))
         .map_err(|err| err.to_string())?;
     let ui = Phase3::new()?;
+    ui.set_volume(i32::from(tone::INITIAL));
+    ui.on_play(|level| audio::request(level as u8));
     window.set_size(PhysicalSize::new(
         u32::from(FRAME_WIDTH),
         u32::from(FRAME_HEIGHT),
     ));
     ui.show()?;
 
+    let mut disk_position = [0.0; 2];
     let mut stats = FrameStats::default();
     let mut window_start: Option<Instant> = None;
     let mut next_heartbeat = Instant::now();
@@ -446,6 +584,7 @@ async fn run_slint(
         slint::platform::update_timers_and_animations();
         drain_touch_events(&ui);
         drain_button_events(&ui);
+        drain_imu(&ui, &mut disk_position);
         window.draw_if_needed(|renderer| {
             let render_start = Instant::now();
             renderer.render(framebuffer, usize::from(FRAME_WIDTH));
