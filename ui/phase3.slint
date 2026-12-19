@@ -28,6 +28,7 @@ component WifiButton inherits Rectangle {
 
 component WifiKey inherits Rectangle {
     in property <string> caption;
+    in property <length> caption-size: 15px;
     callback clicked();
 
     border-radius: 6px;
@@ -36,7 +37,7 @@ component WifiKey inherits Rectangle {
     Text {
         text: root.caption;
         color: #ffffff;
-        font-size: 15px;
+        font-size: root.caption-size;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
@@ -443,13 +444,80 @@ export component Phase3 inherits Window {
                 clicked => { root.key(symbol); }
             }
 
-            for symbol[i] in ["!", "?", ":", ";", ",", ".", "%", "=", "~", "'"] : WifiKey {
+            for symbol[i] in ["!", "?", ":", ";", ",", ".", "%", "=", "~"] : WifiKey {
                 x: 70px + i * 33px;
                 y: 256px;
                 width: 30px;
                 height: 40px;
                 caption: symbol;
                 clicked => { root.key(symbol); }
+            }
+
+            WifiKey {
+                x: 367px;
+                y: 256px;
+                width: 30px;
+                height: 40px;
+                caption: "#+=";
+                caption-size: 13px;
+                clicked => { root.page = 3; }
+            }
+
+            WifiKey {
+                x: 78px;
+                y: 300px;
+                width: 60px;
+                height: 40px;
+                caption: "ABC";
+                clicked => { root.page = 0; }
+            }
+
+            WifiKey {
+                x: 141px;
+                y: 300px;
+                width: 180px;
+                height: 40px;
+                caption: "espace";
+                clicked => { root.key(" "); }
+            }
+
+            WifiKey {
+                x: 324px;
+                y: 300px;
+                width: 64px;
+                height: 40px;
+                caption: "Effacer";
+                clicked => { root.erase(); }
+            }
+        }
+
+        if root.page == 3 : Rectangle {
+            for symbol[i] in ["$", "\"", "^", "[", "]", "{", "}", "<", ">", "\\"] : WifiKey {
+                x: 70px + i * 33px;
+                y: 168px;
+                width: 30px;
+                height: 40px;
+                caption: symbol;
+                clicked => { root.key(symbol); }
+            }
+
+            for symbol[i] in ["|", "`"] : WifiKey {
+                x: 70px + i * 33px;
+                y: 212px;
+                width: 30px;
+                height: 40px;
+                caption: symbol;
+                clicked => { root.key(symbol); }
+            }
+
+            WifiKey {
+                x: 367px;
+                y: 212px;
+                width: 30px;
+                height: 40px;
+                caption: "123";
+                caption-size: 13px;
+                clicked => { root.page = 2; }
             }
 
             WifiKey {
