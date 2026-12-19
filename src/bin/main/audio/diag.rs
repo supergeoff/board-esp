@@ -183,6 +183,25 @@ impl Trace {
     }
 }
 
+/// Counters of the Slint loop and the touch reader, as a snapshot or as the change over one take.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Activity {
+    pub touch: u32,
+    pub renders: u32,
+    pub transfers: u32,
+}
+
+impl Activity {
+    /// The change from `start` to `self`. The counters wrap, so the change wraps too.
+    pub fn since(self, start: Activity) -> Activity {
+        Activity {
+            touch: self.touch.wrapping_sub(start.touch),
+            renders: self.renders.wrapping_sub(start.renders),
+            transfers: self.transfers.wrapping_sub(start.transfers),
+        }
+    }
+}
+
 /// What one take contributes to the campaign summary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tally {
@@ -190,6 +209,7 @@ pub struct Tally {
     pub rx_empty: bool,
     pub max_poll_us: u64,
     pub min_free: Option<usize>,
+    pub activity: Activity,
 }
 
 /// Totals of one configuration over a campaign.
@@ -201,6 +221,9 @@ pub struct Row {
     pub other: u32,
     pub max_poll_us: u64,
     pub min_free: Option<usize>,
+    pub min_touch: Option<u32>,
+    pub min_renders: Option<u32>,
+    pub min_transfers: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -224,11 +247,19 @@ impl Summary {
             (Some(known), Some(new)) => Some(known.min(new)),
             (known, new) => known.or(new),
         };
+        row.min_touch = Some(least(row.min_touch, tally.activity.touch));
+        row.min_renders = Some(least(row.min_renders, tally.activity.renders));
+        row.min_transfers = Some(least(row.min_transfers, tally.activity.transfers));
     }
 
     pub fn row(&self, config: Config) -> Row {
         self.rows[config.index()]
     }
+}
+
+/// The smaller of the values seen so far and a new one.
+fn least<T: Ord + Copy>(known: Option<T>, new: T) -> T {
+    known.map_or(new, |known| known.min(new))
 }
 
 /// Prints a value, or `-` when the measurement never happened.
@@ -253,7 +284,95 @@ mod tests {
             rx_empty,
             max_poll_us,
             min_free,
+            activity: Activity::default(),
         }
+    }
+
+    fn tally_with(activity: Activity) -> Tally {
+        Tally {
+            activity,
+            ..tally(true, false, 0, None)
+        }
+    }
+
+    #[test]
+    fn activity_since_is_the_change_of_each_counter() {
+        let start = Activity {
+            touch: 1,
+            renders: 2,
+            transfers: 3,
+        };
+        let end = Activity {
+            touch: 4,
+            renders: 7,
+            transfers: 9,
+        };
+        assert_eq!(
+            end.since(start),
+            Activity {
+                touch: 3,
+                renders: 5,
+                transfers: 6,
+            }
+        );
+    }
+
+    #[test]
+    fn activity_since_wraps_with_the_counters() {
+        let start = Activity {
+            touch: u32::MAX - 1,
+            renders: 0,
+            transfers: u32::MAX,
+        };
+        let end = Activity {
+            touch: 2,
+            renders: 5,
+            transfers: 1,
+        };
+        assert_eq!(
+            end.since(start),
+            Activity {
+                touch: 4,
+                renders: 5,
+                transfers: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn summary_keeps_the_least_activity_of_each_configuration() {
+        let mut summary = Summary::default();
+        summary.record(
+            Config::C1,
+            tally_with(Activity {
+                touch: 3,
+                renders: 2,
+                transfers: 1,
+            }),
+        );
+        summary.record(
+            Config::C1,
+            tally_with(Activity {
+                touch: 0,
+                renders: 5,
+                transfers: 4,
+            }),
+        );
+        let row = summary.row(Config::C1);
+        assert_eq!(
+            (row.min_touch, row.min_renders, row.min_transfers),
+            (Some(0), Some(2), Some(1))
+        );
+        assert_eq!(summary.row(Config::C2).min_touch, None);
+    }
+
+    #[test]
+    fn summary_reports_zero_activity_as_a_value() {
+        // C3 neither renders nor transfers, so its minimums are zero rather than missing.
+        let mut summary = Summary::default();
+        summary.record(Config::C3, tally_with(Activity::default()));
+        assert_eq!(summary.row(Config::C3).min_renders, Some(0));
+        assert_eq!(summary.row(Config::C3).min_transfers, Some(0));
     }
 
     #[test]

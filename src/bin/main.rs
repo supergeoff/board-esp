@@ -483,6 +483,8 @@ async fn read_touch(device: Device, reset: Output<'static>, mut irq: Input<'stat
             };
             if let Some(event) = event {
                 info!("CST92xx: {event:?}");
+                #[cfg(feature = "nlms")]
+                nlms::TOUCH_EVENT_LOGS.fetch_add(1, Ordering::Relaxed);
                 TOUCH_EVENTS.send(event).await;
             }
             // An IRQ storm must not keep taking the bus or keep Slint from running.
@@ -590,6 +592,8 @@ fn resend_frame(display: &mut Co5300<'_>, framebuffer: &[Rgb565Pixel]) {
         return;
     }
     display.wait();
+    #[cfg(feature = "nlms")]
+    nlms::TRANSFERS.fetch_add(1, Ordering::Relaxed);
 }
 
 async fn run_slint(
@@ -644,6 +648,8 @@ async fn run_slint(
                 let render_start = Instant::now();
                 renderer.render(framebuffer, usize::from(FRAME_WIDTH));
                 #[cfg(feature = "nlms")]
+                nlms::RENDERS.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "nlms")]
                 if !mode.transfers() {
                     return;
                 }
@@ -660,6 +666,8 @@ async fn run_slint(
                     return;
                 }
                 display.wait();
+                #[cfg(feature = "nlms")]
+                nlms::TRANSFERS.fetch_add(1, Ordering::Relaxed);
                 let completed = Instant::now();
                 if let Some(start) = window_start {
                     stats.record(

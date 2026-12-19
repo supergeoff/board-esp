@@ -6,6 +6,7 @@ use super::{
 use crate::nlms;
 use core::sync::atomic::Ordering;
 use embassy_time::Duration;
+use esp_hal::i2s::master::Error as I2sError;
 
 #[path = "diag.rs"]
 mod diag;
@@ -95,6 +96,10 @@ struct Attempt {
     trace: diag::Trace,
     outcome: Outcome,
     flags: Flags,
+    // Counter changes over the take, set by `take_once` once `capture_take` returns.
+    activity: diag::Activity,
+    // The error that refused the TX or RX start. Logged with the take, after the log level is back.
+    start_error: Option<I2sError>,
 }
 
 impl Attempt {
@@ -104,7 +109,17 @@ impl Attempt {
             rx_empty: self.flags.rx[2],
             max_poll_us: self.trace.max_poll_us(),
             min_free: self.trace.min_free(),
+            activity: self.activity,
         }
+    }
+}
+
+// The counters of the Slint loop and the touch reader. A take logs the change between two reads.
+fn counters() -> diag::Activity {
+    diag::Activity {
+        touch: nlms::TOUCH_EVENT_LOGS.load(Ordering::Relaxed),
+        renders: nlms::RENDERS.load(Ordering::Relaxed),
+        transfers: nlms::TRANSFERS.load(Ordering::Relaxed),
     }
 }
 
@@ -145,7 +160,7 @@ pub(super) async fn run(
     for config in diag::Config::ALL {
         let row = summary.row(config);
         info!(
-            "DIAG summary cfg={} ok={}/{} rx_empty={} other_faults={} max_poll_us={} min_free={}",
+            "DIAG summary cfg={} ok={}/{} rx_empty={} other_faults={} max_poll_us={} min_free={} min_touch={} min_renders={} min_transfers={}",
             config.name(),
             row.ok,
             diag::ROUNDS,
@@ -153,6 +168,9 @@ pub(super) async fn run(
             row.other,
             row.max_poll_us,
             diag::Opt(row.min_free),
+            diag::Opt(row.min_touch),
+            diag::Opt(row.min_renders),
+            diag::Opt(row.min_transfers),
         );
     }
     match aborted {
@@ -189,7 +207,9 @@ async fn take_once(
         log::set_max_level(log::LevelFilter::Off);
         previous
     });
-    let (tx, attempt) = capture_take(mic, tx, amp, level, epoch, config).await;
+    let before = counters();
+    let (tx, mut attempt) = capture_take(mic, tx, amp, level, epoch, config).await;
+    attempt.activity = counters().since(before);
     // Both are restored on every path, once the amplifier is off and both DMA links have parked.
     nlms::DISPLAY_MODE.store(nlms::DisplayMode::Normal as u8, Ordering::Relaxed);
     if let Some(previous) = quiet_log {
@@ -217,6 +237,8 @@ async fn capture_take(
             trace,
             outcome: Outcome::Aborted("muted"),
             flags: Flags::NONE,
+            activity: diag::Activity::default(),
+            start_error: None,
         };
         return (tx, attempt);
     }
@@ -243,6 +265,8 @@ async fn capture_take(
                 trace,
                 outcome: Outcome::Aborted("TX start failed"),
                 flags: Flags::NONE,
+                activity: diag::Activity::default(),
+                start_error: Some(err),
             };
             return (tx, attempt);
         }
@@ -250,6 +274,7 @@ async fn capture_take(
     let (rx, buffer) = mic.rx.take().expect("audio task owns RX buffer");
     let started = rx.read(buffer);
     DMA_START.signal(None);
+    let mut start_error = None;
     let result = match started {
         Ok(mut input) => {
             let result = match start_amp(&mut input, &clocks, amp, &request, epoch).await {
@@ -266,6 +291,7 @@ async fn capture_take(
         Err((err, rx, buffer)) => {
             restore_rx(mic, rx, buffer);
             error!("NLMS: RX start failed: {err:?}");
+            start_error = Some(err);
             Err(CaptureError::Abort("RX start failed"))
         }
     };
@@ -300,6 +326,8 @@ async fn capture_take(
             trace,
             outcome,
             flags,
+            activity: diag::Activity::default(),
+            start_error,
         },
     )
 }
@@ -426,6 +454,18 @@ async fn record(
     }
 }
 
+// The start error of a take, shown as its Debug text. esp-hal's error type has no Display.
+struct StartError(Option<I2sError>);
+
+impl core::fmt::Display for StartError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            Some(err) => write!(f, "{err:?}"),
+            None => f.write_str("-"),
+        }
+    }
+}
+
 fn log_take(number: usize, attempt: &Attempt) {
     let trace = &attempt.trace;
     let flags = attempt.flags;
@@ -434,7 +474,7 @@ fn log_take(number: usize, attempt: &Attempt) {
         Outcome::Rejected(reason) | Outcome::Aborted(reason) => ("fault", reason),
     };
     info!(
-        "DIAG take={number}/{} cfg={} ring={} result={result} tx_desc={} tx_done={} rx_eof={} rx_desc={} rx_empty={} copied={} gap_us={} fault_at_us={} polls={} max_poll_us={}@{} max_read_us={} min_free={} free_at_fault={} reason={reason}",
+        "DIAG take={number}/{} cfg={} ring={} result={result} tx_desc={} tx_done={} rx_eof={} rx_desc={} rx_empty={} copied={} gap_us={} fault_at_us={} polls={} max_poll_us={}@{} max_read_us={} min_free={} free_at_fault={} touch={} renders={} transfers={} start_error={} reason={reason}",
         diag::TAKES,
         attempt.config.name(),
         trace.ring_bytes(),
@@ -452,6 +492,10 @@ fn log_take(number: usize, attempt: &Attempt) {
         trace.max_read_us(),
         diag::Opt(trace.min_free()),
         diag::Opt(trace.free_at_fault()),
+        attempt.activity.touch,
+        attempt.activity.renders,
+        attempt.activity.transfers,
+        StartError(attempt.start_error),
     );
 }
 

@@ -10,6 +10,14 @@ pub static DISPLAY_MODE: AtomicU8 = AtomicU8::new(DisplayMode::Normal as u8);
 pub static DIAG_PROGRESS: AtomicU32 = AtomicU32::new(0);
 pub const DIAG_DONE: u32 = 100;
 pub const DIAG_ABORTED: u32 = 101;
+// Activity counters. They only count and never reset. The campaign reads them before and after
+// each take, so the take line shows the change, whatever the log level.
+/// Frames rendered by the Slint loop.
+pub static RENDERS: AtomicU32 = AtomicU32::new(0);
+/// Frames sent to the display over QSPI, by the Slint loop or by `resend_frame`.
+pub static TRANSFERS: AtomicU32 = AtomicU32::new(0);
+/// CST92xx events the touch reader logs, counted at the same call as the `info!` line.
+pub static TOUCH_EVENT_LOGS: AtomicU32 = AtomicU32::new(0);
 
 /// The work the Slint loop does in one pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
