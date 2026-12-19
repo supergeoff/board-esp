@@ -22,6 +22,15 @@ pub(super) fn enable_reference(
     Ok(())
 }
 
+// HAL stop() requests a halt but does not wait for the GDMA descriptor engines.
+fn dma_idle() -> (bool, bool) {
+    let channel = esp_hal::peripherals::DMA::regs().ch(1);
+    (
+        channel.in_link().read().inlink_park().bit_is_set(),
+        channel.out_link().read().outlink_park().bit_is_set(),
+    )
+}
+
 enum CaptureError {
     Other(&'static str),
     Dma {
@@ -84,13 +93,10 @@ pub(super) async fn run(
     };
     let (tx, pattern) = clocks.stop();
     mic.silence = Some(pattern);
-    // Check DMA flags again after both peripherals have stopped.
-    let result = result.and_then(|()| {
-        if rx_failed() || tx_failed() {
-            return Err(CaptureError::Other("DMA fault after stop"));
-        }
-        with_unmuted(epoch, || ()).ok_or(CaptureError::Other("muted"))
-    });
+    let result = match result {
+        Ok(()) => confirm_stop(epoch).await,
+        err => err,
+    };
     match result {
         Ok(()) => report(&mic.samples, request.level),
         Err(CaptureError::Other(reason)) => error!("NLMS: capture discarded: {reason}"),
@@ -106,6 +112,24 @@ pub(super) async fn run(
         ),
     }
     tx
+}
+
+async fn confirm_stop(epoch: u32) -> Result<(), CaptureError> {
+    let deadline = Instant::now() + STALL;
+    loop {
+        let idle = dma_idle();
+        if Instant::now() >= deadline {
+            return Err(CaptureError::Other("DMA stop timeout"));
+        }
+        if idle == (true, true) {
+            break;
+        }
+        Timer::after_millis(2).await;
+    }
+    if rx_failed() || tx_failed() {
+        return Err(CaptureError::Other("DMA fault after stop"));
+    }
+    with_unmuted(epoch, || ()).ok_or(CaptureError::Other("muted"))
 }
 
 async fn start_amp(
@@ -256,7 +280,7 @@ fn report(data: &[u8], level: u8) {
         }
     }
     info!(
-        "NLMS: paired filters blocks={} mean={} us max={} us >=10000 us={}",
+        "NLMS: paired filters blocks={} mean={} us max={} us >=10000 us={} (includes TX regeneration)",
         timing.blocks,
         timing.total_us / timing.blocks as u64,
         timing.max_us,
