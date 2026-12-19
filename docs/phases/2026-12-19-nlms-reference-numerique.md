@@ -15,3 +15,7 @@ La carte mesure l’énergie brute et résiduelle sur la seconde moitié, conser
 ## Validation après arrêt
 
 Les commandes d’arrêt ne prouvent pas à elles seules que les deux moteurs de descripteurs sont au repos. Pour une prise complète, après coupure de l’ampli et arrêt RX puis TX, la carte vérifie `INLINK_PARK` et `OUTLINK_PARK` du canal 1, sans attente si les deux valent déjà 1. Elle rejette une prise dont l’arrêt n’est pas confirmé avant `STALL` (150 ms), puis vérifie les défauts RX/TX et le mute avant toute analyse si l’arrêt est confirmé. Un rejet antérieur conserve son diagnostic. Le temps par bloc comprend la régénération du motif.
+
+## Diagnostic de la première moitié
+
+La prise du 19 décembre avec 5cf2a97 a été rejetée par `WeakReference`, alors que le journal ne montrait que les corrélations de la seconde moitié. Le rapport doit donc donner, pour chaque micro et sur les 320 premières ms, le niveau RMS hors composante continue en unités PCM, la corrélation signée r, le retard modulo 256, le nombre d’échantillons écrêtés et le motif d’exclusion éventuel (niveau sous le plancher, écrêtage ou |r| inférieur à 0,6). Ces lignes sortent même quand le recalage échoue, toujours après la coupure de l’ampli et l’arrêt confirmé des transferts. Les seuils, les gains et la règle de choix du micro restent inchangés, afin que la prochaine prise isole la cause du rejet. Le firmware normal ne change pas et le flash exige un accord distinct.

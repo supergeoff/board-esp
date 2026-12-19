@@ -246,6 +246,7 @@ fn report(data: &[u8], level: u8) {
             slot.lag,
         );
     }
+    log_first_half(&report.first_half);
     if let Some(a) = report.alignment {
         info!(
             "NLMS: digital TX level={level}/4 first half mic={} lag={} offset={} samples (mod 256)",
@@ -286,4 +287,16 @@ fn report(data: &[u8], level: u8) {
         timing.max_us,
         timing.overruns,
     );
+}
+
+// Logged even when alignment fails, so a rejected take still shows why.
+// Kept after `report`: the nlms-sim extract stops at `fn report(`.
+fn log_first_half(checks: &[nlms::MicCheck; 2]) {
+    for (name, check) in ['A', 'B'].into_iter().zip(checks) {
+        let r = libm::sqrtf(check.correlation.abs()).copysign(check.correlation);
+        info!(
+            "NLMS: first half mic {name} ac_rms={:.1} r={:.3} lag={} clipped={} status={:?}",
+            check.ac_rms, r, check.lag, check.clipped, check.status,
+        );
+    }
 }
