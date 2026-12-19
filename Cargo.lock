@@ -439,6 +439,7 @@ dependencies = [
  "esp-hal-co5300",
  "esp-println",
  "esp-rtos",
+ "libm",
  "log",
  "qmi8658",
  "slint",

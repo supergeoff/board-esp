@@ -1,6 +1,7 @@
 pub const MAX_SECONDS: u32 = 5;
 pub const FRAME_BYTES: usize = 4;
 
+#[cfg(any(test, not(feature = "nlms")))]
 pub const fn max_bytes(rate: u32) -> usize {
     rate as usize * MAX_SECONDS as usize * FRAME_BYTES
 }

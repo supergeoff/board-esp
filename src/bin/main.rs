@@ -72,6 +72,9 @@ mod frame_stats;
 mod framebuffer;
 #[path = "main/mic.rs"]
 mod mic;
+#[cfg(feature = "nlms")]
+#[path = "main/nlms.rs"]
+mod nlms;
 #[path = "main/tilt.rs"]
 mod tilt;
 #[path = "main/tone.rs"]
@@ -167,6 +170,8 @@ async fn main(spawner: Spawner) -> ! {
         let config = TdmConfig::new_tdm_philips()
             .with_sample_rate(Rate::from_hz(audio::SAMPLE_RATE))
             .with_signal_loopback(true);
+        #[cfg(feature = "nlms")]
+        let config = config.with_channels(esp_hal::i2s::master::Channels::new(4, 0b1111, None));
         match I2s::new(peripherals.I2S0, peripherals.DMA_CH1, config) {
             Ok(i2s) => {
                 let mut i2s = i2s.with_mclk(peripherals.GPIO16);
@@ -580,6 +585,7 @@ async fn run_slint(
         .map_err(|err| err.to_string())?;
     let ui = Phase3::new()?;
     ui.set_volume(i32::from(tone::INITIAL));
+    ui.set_nlms_mode(cfg!(feature = "nlms"));
     ui.on_play(|level| audio::request(level as u8));
     ui.on_mic_press(audio::press);
     ui.on_mic_end(|released| {

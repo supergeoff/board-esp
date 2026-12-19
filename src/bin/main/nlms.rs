@@ -15,6 +15,11 @@ pub fn probe(index: usize, level: u8) -> i16 {
     sample * i16::from(level.min(4)) / 4
 }
 
+pub fn probe_frame(index: usize, level: u8) -> [u8; FRAME_BYTES] {
+    let [lo, hi] = probe(index, level).to_le_bytes();
+    [lo, hi, lo, hi, lo, hi, lo, hi]
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Fault {
     Truncated,
@@ -220,6 +225,27 @@ mod test {
             }
         }
         data
+    }
+
+    #[test]
+    fn pcm_duplicates_sample_in_all_four_slots() {
+        assert_eq!(probe_frame(18, 0), [0; 8]);
+        let frame = probe_frame(18, 4);
+        let expected = probe(18, 4).to_le_bytes();
+        assert_ne!(expected, [0, 0]);
+        assert_eq!(
+            frame,
+            [
+                expected[0],
+                expected[1],
+                expected[0],
+                expected[1],
+                expected[0],
+                expected[1],
+                expected[0],
+                expected[1]
+            ]
+        );
     }
 
     #[test]
