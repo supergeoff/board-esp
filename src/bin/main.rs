@@ -860,15 +860,18 @@ impl WifiScreen {
     }
 
     /// « Retour » on the list, « Annuler » on the password screen. Nothing on the main screen.
+    /// « Annuler » works during an attempt too: the attempt is no longer followed here, and the
+    /// status line shows its outcome.
     fn cancel(&mut self) {
         match self.screen {
             Screen::List => self.screen = Screen::Main,
-            Screen::Password if self.attempt.is_none() => {
+            Screen::Password => {
                 self.entry.clear();
                 self.shown = false;
-                self.screen = Screen::List;
+                self.attempt = None;
+                self.screen = Screen::Main;
             }
-            Screen::Main | Screen::Password => return,
+            Screen::Main => return,
         }
         self.error = "";
         self.dirty = true;

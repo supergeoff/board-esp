@@ -46,6 +46,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const DHCP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longest wait for the whole time request.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest wait for a scan or a disconnect. Their completion event can be lost, so each call
+/// carries its own limit.
+const RADIO_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Sockets of the network stack: DHCP, DNS and the TCP connection of the time request.
 const SOCKETS: usize = 3;
 
@@ -421,17 +424,17 @@ impl Control {
 
     async fn drop_link(&mut self) {
         if self.link {
-            if let Err(err) = self.controller.disconnect_async().await {
-                debug!("Wi-Fi: disconnect: {err:?}");
-            }
+            disconnect(&mut self.controller).await;
             self.link = false;
         }
     }
 
     async fn scan(&mut self) {
         let started = Instant::now();
-        match self.controller.scan_async(&ScanConfig::default()).await {
-            Ok(access_points) => {
+        let config = ScanConfig::default();
+        // A scan that does not return in time ends with no result, as a failed scan does.
+        match with_timeout(RADIO_CALL_TIMEOUT, self.controller.scan_async(&config)).await {
+            Ok(Ok(access_points)) => {
                 info!(
                     "Wi-Fi: scan in {} ms, {} access points",
                     started.elapsed().as_millis(),
@@ -439,8 +442,12 @@ impl Control {
                 );
                 publish_scan(&access_points);
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 warn!("Wi-Fi: scan failed: {err:?}");
+                publish_scan(&[]);
+            }
+            Err(_) => {
+                warn!("Wi-Fi: scan did not finish within 10 s");
                 publish_scan(&[]);
             }
         }
@@ -482,7 +489,7 @@ async fn join(
     };
     let ssid = core::str::from_utf8(credentials.ssid()).unwrap_or("(SSID not UTF-8)");
     if *link {
-        let _ = controller.disconnect_async().await;
+        disconnect(controller).await;
         *link = false;
     }
     if let Err(err) = controller.set_config(&RadioConfig::Station(station)) {
@@ -494,7 +501,7 @@ async fn join(
     match with_timeout(CONNECT_TIMEOUT, controller.connect_async()).await {
         Err(_) => {
             warn!("Wi-Fi: no association within 30 s");
-            let _ = controller.disconnect_async().await;
+            disconnect(controller).await;
             Event::DhcpFailed
         }
         Ok(Err(ConnectionError::Failed(info))) => {
@@ -517,12 +524,22 @@ async fn join(
                 }
                 Err(_) => {
                     warn!("Wi-Fi: no DHCP address within 30 s");
-                    let _ = controller.disconnect_async().await;
+                    disconnect(controller).await;
                     *link = false;
                     Event::DhcpFailed
                 }
             }
         }
+    }
+}
+
+/// Drops the association. A disconnect that does not return within `RADIO_CALL_TIMEOUT` is only
+/// logged: the caller treats the link as dropped either way.
+async fn disconnect(controller: &mut WifiController<'static>) {
+    match with_timeout(RADIO_CALL_TIMEOUT, controller.disconnect_async()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => debug!("Wi-Fi: disconnect: {err:?}"),
+        Err(_) => warn!("Wi-Fi: disconnect did not finish within 10 s"),
     }
 }
 
