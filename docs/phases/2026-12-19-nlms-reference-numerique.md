@@ -1,0 +1,13 @@
+# Phase 10 : mesurer le NLMS avec la référence numérique
+
+## But et approches
+
+L’essai précédent a rejeté la voie 3 sur les prises complètes. On pourrait essayer la voie 2, dont la corrélation est meilleure, mais elle fait partie des deux voies à mesurer. Le choix retenu est de reconstituer sur la carte les échantillons PCM effectivement envoyés au haut-parleur, au niveau figé pour la prise. Le motif de 256 échantillons est déterministe, donc une seconde copie de la capture n’est pas nécessaire.
+
+## Protocole
+
+Le bouton « Jouer » et le firmware optionnel `--features nlms` restent inchangés. Le format est le TDM 4 créneaux à 16 bits et 16 kHz, avec une prise de 640 ms. Il n’y a aucun changement des gains, délais, tampons ou indicateurs DMA, et le firmware normal conserve son comportement. L’ampli et les transferts s’arrêtent avant toute analyse. Une prise rejetée ne produit aucun rapport d’atténuation ou de durée.
+
+Le recalage utilise la première moitié de la prise. Parmi les deux micros non écrêtés qui dépassent le plancher AC, la carte retient le pic de corrélation absolue le plus fort. Si aucun ne satisfait le critère de cohérence existant (`|r| ≥ 0,6`), elle signale qu’elle ne sait pas recaler le motif. En cas d’égalité, A prime. Le filtre utilise un décalage commun, modulo 256, de 16 échantillons avant le pic pour couvrir des trajets légèrement plus courts, avec 64 coefficients par micro. Les quatre créneaux gardent leurs statistiques de diagnostic ; le créneau 3 ne commande plus le filtre.
+
+La carte mesure l’énergie brute et résiduelle sur la seconde moitié, conserve les gardes contre le silence et l’écrêtage et journalise la durée des deux filtres réunis, par bloc de 160 échantillons. Le journal identifie la référence numérique et le décalage retenu. Le montage teste l’atténuation du motif et le coût du filtre ; il ne valide ni le temps réel ni la préservation de la voix. Le flash exige un accord distinct.
