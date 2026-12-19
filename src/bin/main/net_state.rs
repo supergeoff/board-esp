@@ -41,9 +41,6 @@ pub enum Event {
     Boot { saved: bool },
     /// The screen sent a command.
     Command(Kind),
-    /// The screen asked for a network whose security mode cannot be joined. The phase does not
-    /// change, so a retry or refresh timer that is already armed still fires.
-    Unsupported,
     /// Association and DHCP finished: the link has an address.
     IpUp,
     /// The access point refused the connection because of the password.
@@ -131,7 +128,6 @@ impl Phase {
                 Some(Effect::Connect { screen: true }),
             ),
             Event::Command(Kind::Forget) => (Phase::Unconfigured, Some(Effect::Erase)),
-            Event::Unsupported => (self, None),
             Event::IpUp => match self {
                 Phase::Connecting { screen: true, .. } => (Phase::Fetching, Some(Effect::Save)),
                 Phase::Connecting { screen: false, .. } => {
@@ -434,30 +430,16 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_keeps_phase() {
-        // A refused network changes no phase, so `set_phase` keeps the timer already armed.
+    fn timers_keep_their_step() {
+        // A timer leads to the next step of the phase it was armed in.
         let waiting = Phase::Failed {
             failure: Failure::Dhcp,
             saved: true,
         };
-        assert_eq!(waiting.next(Event::Unsupported), (waiting, None));
-        assert_eq!(Phase::Ready.next(Event::Unsupported), (Phase::Ready, None));
         let time = Phase::Failed {
             failure: Failure::Time,
             saved: true,
         };
-        assert_eq!(time.next(Event::Unsupported), (time, None));
-        let attempt = Phase::Connecting {
-            screen: true,
-            saved: true,
-        };
-        assert_eq!(attempt.next(Event::Unsupported), (attempt, None));
-        assert_eq!(
-            Phase::Unconfigured.next(Event::Unsupported),
-            (Phase::Unconfigured, None)
-        );
-
-        // The timers armed before the refusal still lead to their next step.
         assert_eq!(
             waiting.next(Event::Timer),
             (

@@ -301,13 +301,8 @@ impl Control {
             Command::Scan => self.dispatch(Event::Command(Kind::Scan)).await,
             Command::Forget => self.dispatch(Event::Command(Kind::Forget)).await,
             Command::Connect(credentials, auth) => {
-                if matches!(auth, Auth::Wpa3 | Auth::Unsupported) {
-                    warn!("Wi-Fi: {auth:?} networks cannot be joined");
-                    self.dispatch(Event::Unsupported).await;
-                } else {
-                    self.pending = Some((credentials, auth));
-                    self.dispatch(Event::Command(Kind::Connect)).await;
-                }
+                self.pending = Some((credentials, auth));
+                self.dispatch(Event::Command(Kind::Connect)).await;
             }
         }
     }
