@@ -1,5 +1,6 @@
 pub const INITIAL: u8 = 1;
 pub const SAMPLE_RATE: u32 = 16_000;
+#[cfg(any(test, not(feature = "nlms")))]
 pub const FRAMES: usize = (SAMPLE_RATE * 204 / 1000) as usize;
 
 pub struct PlaybackRequest {
@@ -40,6 +41,7 @@ pub fn adjust(level: u8, up: bool) -> u8 {
     }
 }
 
+#[cfg(any(test, not(feature = "nlms")))]
 pub fn sample(frame: usize, level: u8) -> i16 {
     if level == 0 {
         return 0;

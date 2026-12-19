@@ -72,6 +72,9 @@ mod frame_stats;
 mod framebuffer;
 #[path = "main/mic.rs"]
 mod mic;
+#[cfg(feature = "nlms")]
+#[path = "main/nlms.rs"]
+mod nlms;
 #[path = "main/tilt.rs"]
 mod tilt;
 #[path = "main/tone.rs"]
@@ -167,6 +170,8 @@ async fn main(spawner: Spawner) -> ! {
         let config = TdmConfig::new_tdm_philips()
             .with_sample_rate(Rate::from_hz(audio::SAMPLE_RATE))
             .with_signal_loopback(true);
+        #[cfg(feature = "nlms")]
+        let config = config.with_channels(esp_hal::i2s::master::Channels::new(4, 0b1111, None));
         match I2s::new(peripherals.I2S0, peripherals.DMA_CH1, config) {
             Ok(i2s) => {
                 let mut i2s = i2s.with_mclk(peripherals.GPIO16);
@@ -478,6 +483,8 @@ async fn read_touch(device: Device, reset: Output<'static>, mut irq: Input<'stat
             };
             if let Some(event) = event {
                 info!("CST92xx: {event:?}");
+                #[cfg(feature = "nlms")]
+                nlms::TOUCH_EVENT_LOGS.fetch_add(1, Ordering::Relaxed);
                 TOUCH_EVENTS.send(event).await;
             }
             // An IRQ storm must not keep taking the bus or keep Slint from running.
@@ -570,6 +577,25 @@ fn drain_button_events(ui: &Phase3) {
     }
 }
 
+// C4 of the diagnostic campaign: sends the framebuffer as it is, without rendering it.
+#[cfg(feature = "nlms")]
+fn resend_frame(display: &mut Co5300<'_>, framebuffer: &[Rgb565Pixel]) {
+    let result = display.write_pixels(
+        0,
+        0,
+        FRAME_WIDTH,
+        FRAME_HEIGHT,
+        framebuffer.iter().map(|pixel| pixel.0),
+    );
+    if let Err(err) = result {
+        error!("CO5300: frame transfer failed: {err:?}");
+        return;
+    }
+    display.wait();
+    #[cfg(feature = "nlms")]
+    nlms::TRANSFERS.fetch_add(1, Ordering::Relaxed);
+}
+
 async fn run_slint(
     display: &mut Co5300<'_>,
     framebuffer: &mut [Rgb565Pixel],
@@ -580,6 +606,7 @@ async fn run_slint(
         .map_err(|err| err.to_string())?;
     let ui = Phase3::new()?;
     ui.set_volume(i32::from(tone::INITIAL));
+    ui.set_nlms_mode(cfg!(feature = "nlms"));
     ui.on_play(|level| audio::request(level as u8));
     ui.on_mic_press(audio::press);
     ui.on_mic_end(|released| {
@@ -608,45 +635,68 @@ async fn run_slint(
             ui.set_mic_state(mic_state);
         }
         drain_imu(&ui, &mut disk_position);
-        window.draw_if_needed(|renderer| {
-            let render_start = Instant::now();
-            renderer.render(framebuffer, usize::from(FRAME_WIDTH));
-            let transfer_start = Instant::now();
-            let result = display.write_pixels(
-                0,
-                0,
-                FRAME_WIDTH,
-                FRAME_HEIGHT,
-                framebuffer.iter().map(|pixel| pixel.0),
-            );
-            if let Err(err) = result {
-                error!("CO5300: frame transfer failed: {err:?}");
-                return;
-            }
-            display.wait();
-            let completed = Instant::now();
-            if let Some(start) = window_start {
-                stats.record(
-                    (transfer_start - render_start).as_micros(),
-                    (completed - transfer_start).as_micros(),
-                );
-                if let Some(report) = stats.take_if_ready((completed - start).as_micros()) {
-                    window_start = Some(completed);
-                    let target_status = if report.meets_fps_target() {
-                        "met"
-                    } else {
-                        "not met"
-                    };
-                    info!(
-                        "Slint: {:.2} FPS (20 FPS target: {target_status}), mean render={} us, mean transfer={} us",
-                        report.fps, report.mean_render_us, report.mean_transfer_us
-                    );
+        #[cfg(feature = "nlms")]
+        ui.set_diag_progress(nlms::DIAG_PROGRESS.load(Ordering::Relaxed) as i32);
+        #[cfg(feature = "nlms")]
+        let mode = nlms::DisplayMode::from_code(nlms::DISPLAY_MODE.load(Ordering::Relaxed));
+        #[cfg(feature = "nlms")]
+        let draw = mode.renders();
+        #[cfg(not(feature = "nlms"))]
+        let draw = true;
+        if draw {
+            window.draw_if_needed(|renderer| {
+                let render_start = Instant::now();
+                renderer.render(framebuffer, usize::from(FRAME_WIDTH));
+                #[cfg(feature = "nlms")]
+                nlms::RENDERS.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "nlms")]
+                if !mode.transfers() {
+                    return;
                 }
-            } else {
-                window_start = Some(completed);
-                info!("CO5300: first Slint frame sent ({FRAME_WIDTH}x{FRAME_HEIGHT})");
-            }
-        });
+                let transfer_start = Instant::now();
+                let result = display.write_pixels(
+                    0,
+                    0,
+                    FRAME_WIDTH,
+                    FRAME_HEIGHT,
+                    framebuffer.iter().map(|pixel| pixel.0),
+                );
+                if let Err(err) = result {
+                    error!("CO5300: frame transfer failed: {err:?}");
+                    return;
+                }
+                display.wait();
+                #[cfg(feature = "nlms")]
+                nlms::TRANSFERS.fetch_add(1, Ordering::Relaxed);
+                let completed = Instant::now();
+                if let Some(start) = window_start {
+                    stats.record(
+                        (transfer_start - render_start).as_micros(),
+                        (completed - transfer_start).as_micros(),
+                    );
+                    if let Some(report) = stats.take_if_ready((completed - start).as_micros()) {
+                        window_start = Some(completed);
+                        let target_status = if report.meets_fps_target() {
+                            "met"
+                        } else {
+                            "not met"
+                        };
+                        info!(
+                            "Slint: {:.2} FPS (20 FPS target: {target_status}), mean render={} us, mean transfer={} us",
+                            report.fps, report.mean_render_us, report.mean_transfer_us
+                        );
+                    }
+                } else {
+                    window_start = Some(completed);
+                    info!("CO5300: first Slint frame sent ({FRAME_WIDTH}x{FRAME_HEIGHT})");
+                }
+            });
+        }
+        #[cfg(feature = "nlms")]
+        if !draw && mode.transfers() {
+            // A C4 take sends the last frame again, without rendering it.
+            resend_frame(display, framebuffer);
+        }
         let now = Instant::now();
         if now >= next_heartbeat {
             let reads = TOUCH_READS.load(Ordering::Relaxed);

@@ -11,14 +11,16 @@ use embassy_sync::{
     channel::Channel,
     signal::Signal,
 };
-use embassy_time::{Duration, Instant, Timer, with_deadline, with_timeout};
+#[cfg(not(feature = "nlms"))]
+use embassy_time::with_timeout;
+use embassy_time::{Duration, Instant, Timer, with_deadline};
 use es7210::{CodecConfig, Es7210, I2sBits, I2sFormat, MicBias, MicGain};
 use es8311::{ClockConfig, Es8311, Resolution};
 use esp_hal::{
     Async, Blocking,
     delay::Delay,
-    dma::{DmaLoopBuf, DmaRxStreamBuf, DmaTxBuf, DmaTxBuffer, DmaTxStreamBuf},
-    dma_loop_buffer, dma_rx_stream_buffer, dma_tx_buffer, dma_tx_stream_buffer,
+    dma::{DmaLoopBuf, DmaRxStreamBuf, DmaTxBuffer, DmaTxStreamBuf},
+    dma_loop_buffer, dma_rx_stream_buffer, dma_tx_stream_buffer,
     gpio::Output,
     i2c::master::I2c,
     i2s::master::{I2s, I2sRx, I2sRxDmaTransfer, I2sTx, I2sTxDmaTransfer},
@@ -37,25 +39,51 @@ use crate::{
     tone,
 };
 
+#[cfg(feature = "nlms")]
+#[path = "audio/experiment.rs"]
+mod experiment;
+
 pub use tone::SAMPLE_RATE;
+#[cfg(not(feature = "nlms"))]
 const TONE_BYTES: usize = tone::FRAMES * mic::FRAME_BYTES;
+#[cfg(not(feature = "nlms"))]
+use esp_hal::{dma::DmaTxBuf, dma_tx_buffer};
+#[cfg(not(feature = "nlms"))]
+type ToneBuffer = DmaTxBuf;
+#[cfg(feature = "nlms")]
+type ToneBuffer = ();
 const MCLK_RATIO: u32 = 256;
 const DMA_CHUNK: usize = 1024;
-// Keep 256 ms of DMA headroom at 16 kHz stereo while the display shares this core.
+// At 16 kHz this covers 256 ms in stereo or 128 ms in the four-slot experiment.
 const STREAM_BYTES: usize = DMA_CHUNK * 16;
+#[cfg(not(feature = "nlms"))]
 const MAX_CAPTURE: usize = mic::max_bytes(SAMPLE_RATE);
+#[cfg(feature = "nlms")]
+const MAX_CAPTURE: usize = experiment::CAPTURE_BYTES;
 const STALL: Duration = Duration::from_millis(150);
 type Tx = I2sTx<'static, Async>;
 type Rx = I2sRx<'static, Async>;
-static AUDIO_STACK: ConstStaticCell<Stack<4096>> = ConstStaticCell::new(Stack::new());
+// The experiment inspects four folded waveforms before it runs the filter.
+const AUDIO_STACK_BYTES: usize = if cfg!(feature = "nlms") {
+    16 * 1024
+} else {
+    4096
+};
+static AUDIO_STACK: ConstStaticCell<Stack<AUDIO_STACK_BYTES>> = ConstStaticCell::new(Stack::new());
 static AUDIO_EXECUTOR: StaticCell<Executor> = StaticCell::new();
-static PLAY: Channel<CriticalSectionRawMutex, tone::PlaybackRequest, 1> = Channel::new();
+const AUDIO_PRIORITY: usize = 1;
+#[cfg(not(feature = "nlms"))]
+type QueuedPlayback = tone::PlaybackRequest;
+#[cfg(feature = "nlms")]
+type QueuedPlayback = (tone::PlaybackRequest, u32);
+static PLAY: Channel<CriticalSectionRawMutex, QueuedPlayback, 1> = Channel::new();
 static DMA_START: Signal<CriticalSectionRawMutex, Option<Instant>> = Signal::new();
 static VOLUME: AtomicU8 = AtomicU8::new(tone::INITIAL);
 
 // A brief mute cancels the entire current playback, even between two audio polls.
 static MUTED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(not(feature = "nlms"))]
 pub fn set_volume(level: u8) {
     if level == 0 {
         MUTED.store(true, Ordering::Relaxed);
@@ -70,6 +98,35 @@ fn volume() -> u8 {
     VOLUME.load(Ordering::Relaxed)
 }
 
+// The optional mode serializes volume changes with amplifier activation.
+#[cfg(feature = "nlms")]
+static MUTE_EPOCH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+#[cfg(feature = "nlms")]
+pub fn set_volume(level: u8) {
+    MIC_STATE.lock(|_| {
+        if level == 0 {
+            MUTE_EPOCH.fetch_add(1, Ordering::Relaxed);
+        }
+        VOLUME.store(level, Ordering::Relaxed);
+    });
+}
+
+#[cfg(feature = "nlms")]
+fn measurement_request(request: tone::PlaybackRequest) -> Option<QueuedPlayback> {
+    MIC_STATE.lock(|_| {
+        (VOLUME.load(Ordering::Relaxed) != 0).then(|| (request, MUTE_EPOCH.load(Ordering::Relaxed)))
+    })
+}
+
+#[cfg(feature = "nlms")]
+fn with_unmuted<T>(epoch: u32, action: impl FnOnce() -> T) -> Option<T> {
+    MIC_STATE.lock(|_| {
+        (VOLUME.load(Ordering::Relaxed) != 0 && MUTE_EPOCH.load(Ordering::Relaxed) == epoch)
+            .then(action)
+    })
+}
+
 // I2S0 uses DMA_CH1. HAL wait_for_available_async reports even a normal TotalEof as an error.
 fn tx_failed() -> bool {
     esp_hal::peripherals::DMA::regs()
@@ -82,19 +139,30 @@ fn tx_failed() -> bool {
 }
 
 fn rx_failed() -> bool {
+    rx_faults().contains(&true)
+}
+
+fn rx_faults() -> [bool; 3] {
     let flags = esp_hal::peripherals::DMA::regs()
         .ch(1)
         .in_int()
         .raw()
         .read();
-    flags.in_err_eof().bit_is_set()
-        || flags.in_dscr_err().bit_is_set()
-        || flags.in_dscr_empty().bit_is_set()
+    [
+        flags.in_err_eof().bit_is_set(),
+        flags.in_dscr_err().bit_is_set(),
+        flags.in_dscr_empty().bit_is_set(),
+    ]
 }
 
 static READY: AtomicBool = AtomicBool::new(false);
 
 pub fn request(level: u8) {
+    #[cfg(feature = "nlms")]
+    if crate::nlms::CAMPAIGN_RUNNING.load(Ordering::Relaxed) {
+        info!("NLMS: request ignored: diagnostic campaign running");
+        return;
+    }
     if level == 0 {
         info!("Audio: tone rejected: muted");
     } else if !READY.load(Ordering::Relaxed) {
@@ -103,6 +171,11 @@ pub fn request(level: u8) {
         info!("Audio: tone rejected: mic busy");
     } else {
         let request = tone::PlaybackRequest::new(level, Instant::now().as_micros());
+        #[cfg(feature = "nlms")]
+        let Some(request) = measurement_request(request) else {
+            info!("NLMS: request rejected: muted");
+            return;
+        };
         match PLAY.try_send(request) {
             Ok(()) => info!("Audio: tone queued level={level}/4"),
             Err(_) => error!("Audio: tone rejected: queue full"),
@@ -154,6 +227,7 @@ pub async fn init_codec(i2c: &mut I2c<'static, Blocking>) -> bool {
 }
 
 pub fn start(spawner: Spawner, i2s: I2s<'static, Blocking>, mics: bool, amp: Output<'static>) {
+    #[cfg(not(feature = "nlms"))]
     let buffer = match dma_tx_buffer!(TONE_BYTES) {
         Ok(buffer) => buffer,
         Err(err) => {
@@ -161,6 +235,8 @@ pub fn start(spawner: Spawner, i2s: I2s<'static, Blocking>, mics: bool, amp: Out
             return;
         }
     };
+    #[cfg(feature = "nlms")]
+    let buffer = ();
     match watch_dma_start() {
         Ok(task) => spawner.spawn(task),
         Err(err) => {
@@ -168,20 +244,23 @@ pub fn start(spawner: Spawner, i2s: I2s<'static, Blocking>, mics: bool, amp: Out
             return;
         }
     }
-    // Match Slint's RTOS priority so the scheduler can preempt a stalled HAL FIFO poll.
+    // The audio thread runs above Slint (priority 0), so its DMA rings are serviced while Slint
+    // renders or transfers a frame. It yields at every timer and DMA await. Trade-off: a HAL
+    // busy-wait that never ends would now freeze the screen.
     drop(
         ThreadSpawner::from_static(AUDIO_STACK.take())
             .with_pinned_to(Cpu::current())
-            .with_priority(0)
+            .with_priority(AUDIO_PRIORITY)
             .spawn(move || {
                 let i2s = i2s.into_async();
                 let tx = i2s.i2s_tx.build();
                 let input = mics.then(|| MicInput::new(i2s.i2s_rx.build())).flatten();
+                let ready = !cfg!(feature = "nlms") || input.is_some();
                 AUDIO_EXECUTOR.init_with(Executor::new).run(|spawner| {
                     match playback(tx, buffer, amp, input) {
                         Ok(task) => {
                             spawner.spawn(task);
-                            READY.store(true, Ordering::Relaxed);
+                            READY.store(ready, Ordering::Relaxed);
                         }
                         Err(err) => error!("Audio: task allocation failed: {err}"),
                     }
@@ -225,6 +304,9 @@ pub fn mic_status() -> i32 {
 }
 
 pub fn press() -> bool {
+    if cfg!(feature = "nlms") {
+        return false;
+    }
     let start = MIC_STATE.lock(|cell| {
         if cell.get() != (Some(State::Idle), false) {
             return false;
@@ -257,12 +339,14 @@ pub fn init_mics(bus: &mut I2c<'static, Blocking>) -> bool {
         bit_width: I2sBits::Bits16,
         mic_bias: MicBias::V2_55,
         mic_gain: MicGain::Gain18dB,
-        tdm_enable: false,
+        tdm_enable: cfg!(feature = "nlms"),
     };
     // The generic driver powers all four PGAs. Apply the BSP stereo selection before restart.
     let gain = config.mic_gain as u8;
     let result = codec.config_codec(bus, &config).and_then(|()| {
         mic::activate_pair(gain, |pair| bus.write(0x40u8, &pair)).map_err(es7210::Error::I2c)?;
+        #[cfg(feature = "nlms")]
+        experiment::enable_reference(bus).map_err(es7210::Error::I2c)?;
         codec.enable(bus)
     });
     match result {
@@ -292,7 +376,10 @@ impl MicInput {
         samples.resize(MAX_CAPTURE, 0);
         Some(Self {
             rx: Some((rx, dma_rx_stream_buffer!(STREAM_BYTES, DMA_CHUNK))),
+            #[cfg(not(feature = "nlms"))]
             silence: Some(dma_loop_buffer!(DMA_CHUNK)),
+            #[cfg(feature = "nlms")]
+            silence: Some(dma_loop_buffer!(experiment::PROBE_BYTES)),
             clip: Some(dma_tx_stream_buffer!(STREAM_BYTES, DMA_CHUNK)),
             samples,
         })
@@ -569,10 +656,14 @@ async fn stream_clip(
 #[embassy_executor::task]
 async fn playback(
     mut tx: Tx,
-    mut tone_buffer: DmaTxBuf,
+    buffer: ToneBuffer,
     mut amp: Output<'static>,
     mut input: Option<MicInput>,
 ) {
+    #[cfg(not(feature = "nlms"))]
+    let mut tone_buffer = buffer;
+    #[cfg(feature = "nlms")]
+    let () = buffer;
     if input.is_some() {
         publish(State::Idle);
     }
@@ -593,7 +684,14 @@ async fn playback(
                     true
                 });
                 if can_play {
-                    (tx, tone_buffer) = play_tone(tx, tone_buffer, &mut amp, request).await;
+                    #[cfg(not(feature = "nlms"))]
+                    {
+                        (tx, tone_buffer) = play_tone(tx, tone_buffer, &mut amp, request).await;
+                    }
+                    #[cfg(feature = "nlms")]
+                    if let Some(mic) = input.as_mut() {
+                        tx = experiment::run(mic, tx, &mut amp, request).await;
+                    }
                     MIC_STATE.lock(|cell| cell.set((cell.get().0, false)));
                 } else {
                     info!("Audio: tone rejected: mic busy at dequeue");
@@ -603,6 +701,7 @@ async fn playback(
     }
 }
 
+#[cfg(not(feature = "nlms"))]
 async fn play_tone(
     tx: Tx,
     mut buffer: DmaTxBuf,
@@ -651,6 +750,7 @@ async fn play_tone(
     stopped
 }
 
+#[cfg(not(feature = "nlms"))]
 async fn drain_tone(
     transfer: I2sTxDmaTransfer<'static, Async, DmaTxBuf>,
     amp: &mut Output<'static>,
