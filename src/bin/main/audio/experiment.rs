@@ -1,7 +1,7 @@
 use super::{
     Async, Blocking, DMA_START, DmaLoopBuf, DmaRxStreamBuf, I2c, I2sRxDmaTransfer,
-    I2sTxDmaTransfer, Instant, MicGain, MicInput, Ordering, Output, STALL, Timer, Tx, VOLUME,
-    error, info, rx_failed, tone::PlaybackRequest, tx_failed, volume,
+    I2sTxDmaTransfer, Instant, MicGain, MicInput, Output, QueuedPlayback, STALL, Timer, Tx, error,
+    info, rx_failed, tone::PlaybackRequest, tx_failed, with_unmuted,
 };
 use crate::nlms;
 use embassy_time::Duration;
@@ -26,15 +26,13 @@ pub(super) async fn run(
     mic: &mut MicInput,
     tx: Tx,
     amp: &mut Output<'static>,
-    request: PlaybackRequest,
+    (request, epoch): QueuedPlayback,
 ) -> Tx {
     amp.set_low();
-    if !request.is_fresh(Instant::now().as_micros()) || VOLUME.load(Ordering::Relaxed) == 0 {
+    if !request.is_fresh(Instant::now().as_micros()) || with_unmuted(epoch, || ()).is_none() {
         info!("NLMS: skipped expired or muted request");
         return tx;
     }
-    // VOLUME is authoritative for rearming; a mute during capture stays latched.
-    super::MUTED.store(false, Ordering::Relaxed);
     let (descriptors, mut pattern) = mic
         .silence
         .take()
@@ -59,15 +57,9 @@ pub(super) async fn run(
     DMA_START.signal(None);
     let result = match started {
         Ok(mut input) => {
-            let result = if request.allows_amp(Instant::now().as_micros(), true)
-                && volume() != 0
-                && !tx_failed()
-                && !rx_failed()
-            {
-                amp.set_high();
-                record(&mut input, &clocks, &mut mic.samples).await
-            } else {
-                Err("start rejected")
+            let result = match start_amp(&mut input, &clocks, amp, &request, epoch).await {
+                Ok(()) => record(&mut input, &clocks, &mut mic.samples, epoch).await,
+                Err(reason) => Err(reason),
             };
             amp.set_low();
             mic.rx = Some(input.stop());
@@ -81,6 +73,13 @@ pub(super) async fn run(
     };
     let (tx, pattern) = clocks.stop();
     mic.silence = Some(pattern);
+    // Check DMA flags again after both peripherals have stopped.
+    let result = result.and_then(|()| {
+        if rx_failed() || tx_failed() {
+            return Err("DMA fault after stop");
+        }
+        with_unmuted(epoch, || ()).ok_or("muted")
+    });
     match result {
         Ok(()) => report(&mic.samples),
         Err(reason) => error!("NLMS: capture discarded: {reason}"),
@@ -88,16 +87,57 @@ pub(super) async fn run(
     tx
 }
 
+async fn start_amp(
+    input: &mut I2sRxDmaTransfer<'static, Async, DmaRxStreamBuf>,
+    clocks: &I2sTxDmaTransfer<'static, Async, DmaLoopBuf>,
+    amp: &mut Output<'static>,
+    request: &PlaybackRequest,
+    epoch: u32,
+) -> Result<(), &'static str> {
+    let deadline = Instant::now() + STALL;
+    let mut first = [0; nlms::FRAME_BYTES];
+    loop {
+        if with_unmuted(epoch, || ()).is_none() {
+            return Err("muted");
+        }
+        if tx_failed() || rx_failed() || clocks.is_done() {
+            return Err("DMA fault before first RX frame");
+        }
+        if !request.is_fresh(Instant::now().as_micros()) || Instant::now() >= deadline {
+            return Err("no RX frame before start deadline");
+        }
+        if input.available_bytes() >= first.len() {
+            if input.pop(&mut first) != first.len() {
+                return Err("incomplete first RX frame");
+            }
+            return with_unmuted(epoch, || {
+                if !request.allows_amp(Instant::now().as_micros(), true)
+                    || tx_failed()
+                    || rx_failed()
+                    || clocks.is_done()
+                {
+                    return Err("start rejected");
+                }
+                amp.set_high();
+                Ok(())
+            })
+            .ok_or("muted")?;
+        }
+        Timer::after_millis(2).await;
+    }
+}
+
 async fn record(
     input: &mut I2sRxDmaTransfer<'static, Async, DmaRxStreamBuf>,
     clocks: &I2sTxDmaTransfer<'static, Async, DmaLoopBuf>,
     samples: &mut [u8],
+    epoch: u32,
 ) -> Result<(), &'static str> {
     let deadline = Instant::now() + Duration::from_millis(640) + STALL;
     let mut progress = Instant::now();
     let mut count = 0;
     loop {
-        if volume() == 0 {
+        if with_unmuted(epoch, || ()).is_none() {
             return Err("muted");
         }
         if tx_failed() || rx_failed() || clocks.is_done() {
@@ -113,7 +153,10 @@ async fn record(
         let available = input.available_bytes().min(samples.len() - count);
         let aligned = available - available % nlms::FRAME_BYTES;
         if aligned != 0 {
-            count += input.pop(&mut samples[count..count + aligned]);
+            if input.pop(&mut samples[count..count + aligned]) != aligned {
+                return Err("incomplete RX read");
+            }
+            count += aligned;
             progress = now;
         } else if now >= progress + STALL {
             return Err("RX stalled");
@@ -138,7 +181,7 @@ fn report(data: &[u8]) {
     for (index, slot) in report.slots.iter().enumerate() {
         let r = libm::sqrtf(slot.correlation.abs()).copysign(slot.correlation);
         info!(
-            "NLMS: slot {} peak={}/32768 clipped={} r={:.3} lag={} samples (mod 256)",
+            "NLMS: slot {} peak={}/32768 clipped={} r(second half)={:.3} lag={} samples (mod 256)",
             index + 1,
             slot.peak,
             slot.clipped,
@@ -155,7 +198,14 @@ fn report(data: &[u8]) {
     };
     for (name, energy) in ['A', 'B'].into_iter().zip(mics) {
         if let Some(energy) = energy {
-            let attenuation = 10.0 * libm::log10f(energy.raw / energy.residual);
+            let Some(ratio) = energy.attenuation_ratio() else {
+                info!(
+                    "NLMS: mic {name} attenuation unavailable; raw={} residual={}",
+                    energy.raw, energy.residual
+                );
+                continue;
+            };
+            let attenuation = 10.0 * libm::log10f(ratio);
             info!(
                 "NLMS: mic {name} attenuation={attenuation:.2} dB raw={} residual={}",
                 energy.raw, energy.residual

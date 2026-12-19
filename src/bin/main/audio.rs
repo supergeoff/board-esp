@@ -54,7 +54,7 @@ type ToneBuffer = DmaTxBuf;
 type ToneBuffer = ();
 const MCLK_RATIO: u32 = 256;
 const DMA_CHUNK: usize = 1024;
-// Keep 256 ms of DMA headroom at 16 kHz stereo while the display shares this core.
+// At 16 kHz this covers 256 ms in stereo or 128 ms in the four-slot experiment.
 const STREAM_BYTES: usize = DMA_CHUNK * 16;
 #[cfg(not(feature = "nlms"))]
 const MAX_CAPTURE: usize = mic::max_bytes(SAMPLE_RATE);
@@ -71,13 +71,18 @@ const AUDIO_STACK_BYTES: usize = if cfg!(feature = "nlms") {
 };
 static AUDIO_STACK: ConstStaticCell<Stack<AUDIO_STACK_BYTES>> = ConstStaticCell::new(Stack::new());
 static AUDIO_EXECUTOR: StaticCell<Executor> = StaticCell::new();
-static PLAY: Channel<CriticalSectionRawMutex, tone::PlaybackRequest, 1> = Channel::new();
+#[cfg(not(feature = "nlms"))]
+type QueuedPlayback = tone::PlaybackRequest;
+#[cfg(feature = "nlms")]
+type QueuedPlayback = (tone::PlaybackRequest, u32);
+static PLAY: Channel<CriticalSectionRawMutex, QueuedPlayback, 1> = Channel::new();
 static DMA_START: Signal<CriticalSectionRawMutex, Option<Instant>> = Signal::new();
 static VOLUME: AtomicU8 = AtomicU8::new(tone::INITIAL);
 
 // A brief mute cancels the entire current playback, even between two audio polls.
 static MUTED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(not(feature = "nlms"))]
 pub fn set_volume(level: u8) {
     if level == 0 {
         MUTED.store(true, Ordering::Relaxed);
@@ -90,6 +95,35 @@ fn volume() -> u8 {
         return 0;
     }
     VOLUME.load(Ordering::Relaxed)
+}
+
+// The optional mode serializes volume changes with amplifier activation.
+#[cfg(feature = "nlms")]
+static MUTE_EPOCH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+#[cfg(feature = "nlms")]
+pub fn set_volume(level: u8) {
+    MIC_STATE.lock(|_| {
+        if level == 0 {
+            MUTE_EPOCH.fetch_add(1, Ordering::Relaxed);
+        }
+        VOLUME.store(level, Ordering::Relaxed);
+    });
+}
+
+#[cfg(feature = "nlms")]
+fn measurement_request(request: tone::PlaybackRequest) -> Option<QueuedPlayback> {
+    MIC_STATE.lock(|_| {
+        (VOLUME.load(Ordering::Relaxed) != 0).then(|| (request, MUTE_EPOCH.load(Ordering::Relaxed)))
+    })
+}
+
+#[cfg(feature = "nlms")]
+fn with_unmuted<T>(epoch: u32, action: impl FnOnce() -> T) -> Option<T> {
+    MIC_STATE.lock(|_| {
+        (VOLUME.load(Ordering::Relaxed) != 0 && MUTE_EPOCH.load(Ordering::Relaxed) == epoch)
+            .then(action)
+    })
 }
 
 // I2S0 uses DMA_CH1. HAL wait_for_available_async reports even a normal TotalEof as an error.
@@ -125,6 +159,11 @@ pub fn request(level: u8) {
         info!("Audio: tone rejected: mic busy");
     } else {
         let request = tone::PlaybackRequest::new(level, Instant::now().as_micros());
+        #[cfg(feature = "nlms")]
+        let Some(request) = measurement_request(request) else {
+            info!("NLMS: request rejected: muted");
+            return;
+        };
         match PLAY.try_send(request) {
             Ok(()) => info!("Audio: tone queued level={level}/4"),
             Err(_) => error!("Audio: tone rejected: queue full"),
