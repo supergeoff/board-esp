@@ -584,7 +584,10 @@ fn publish_scan(access_points: &[AccessPointInfo]) {
 fn auth_of(method: Option<AuthenticationMethod>) -> Auth {
     match method {
         Some(AuthenticationMethod::None) => Auth::Open,
-        Some(AuthenticationMethod::Wpa2Personal) => Auth::Wpa2,
+        // WPA/WPA2 mixed access points also accept WPA2, so they are joined as WPA2.
+        Some(AuthenticationMethod::Wpa2Personal | AuthenticationMethod::WpaWpa2Personal) => {
+            Auth::Wpa2
+        }
         Some(AuthenticationMethod::Wpa2Wpa3Personal) => Auth::Wpa2Wpa3,
         Some(AuthenticationMethod::Wpa3Personal) => Auth::Wpa3,
         _ => Auth::Unsupported,
