@@ -6,4 +6,3 @@
 - Les fiches HTML du Drive illustrent une phase terminée, sans points ouverts.
 - La mémoire garde les décisions et le matériel, jamais l'avancement.
 - Le dossier de travail reste dans `G:/Mon Drive/Electronic/Waveshare/board-esp`. Les données Git actives sont sur le disque local, dans `~/dev/board-esp.git`. GitHub est la copie de référence.
-- La branche `phase-8-imu` reste indépendante tant que sa phase n'est pas validée sur la carte.
