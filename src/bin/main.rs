@@ -659,8 +659,9 @@ const UNSUPPORTED: &str = "Réseau non pris en charge";
 const AUTH_REFUSED: &str = "Mot de passe refusé";
 const DHCP_FAILED: &str = "Échec de connexion";
 const RADIO_FAILED: &str = "Wi-Fi indisponible";
-/// Characters of the password shown in the field: the last ones typed.
-const FIELD_CHARS: usize = 20;
+/// Characters of the password shown in the field: the last ones typed. The field is 202 px wide,
+/// and the widest printable ASCII glyph (W) is 19.7 px in 20 px Inter: 10 fit, 14 would elide.
+const FIELD_CHARS: usize = 10;
 /// Wait before the screen trusts a failure it reads without having seen `Connecting`. An attempt
 /// that fails at once can end between two frames, so the screen may never read `Connecting`.
 const SETTLE: embassy_time::Duration = embassy_time::Duration::from_secs(1);
@@ -980,7 +981,7 @@ impl WifiScreen {
         if self.shown {
             SharedString::from(core::str::from_utf8(visible).unwrap_or(""))
         } else {
-            SharedString::from("•".repeat(visible.len()).as_str())
+            SharedString::from("●".repeat(visible.len()).as_str())
         }
     }
 }

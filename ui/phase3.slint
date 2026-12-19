@@ -89,6 +89,13 @@ export component Phase3 inherits Window {
     callback cancel();
     callback forget();
 
+    // Embeds the « ê » of the Rust text « Requête HTTPS ». Slint embeds only the characters of
+    // string literals, and this text is shown by the status line, not by a literal.
+    Text {
+        visible: false;
+        text: "ê";
+    }
+
     changed screen => {
         root.page = 0;
     }
