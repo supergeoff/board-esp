@@ -1,6 +1,6 @@
 # Plan du POC : ESP32-S3-Touch-AMOLED-1.75C en Rust avec Slint
 
-Ce plan reprend le document Google « Plan POC Rust et Slint ». Kaneo suit l’avancement et le document Findings conserve les mesures. Les descriptions de phases indiquent leurs objectifs, pas leur statut. La phase 7 est reportée après les validations matérielles ; les critères impliquant le simulateur seront vérifiés à ce moment-là.
+Ce plan reprend le document Google « Plan POC Rust et Slint ». Kaneo suit l’avancement et le document Findings conserve les mesures. Les descriptions de phases indiquent leurs objectifs, pas leur statut. La phase 7 est reportée à la fin du POC, avant le bilan de la phase 18 ; les critères impliquant le simulateur seront vérifiés à ce moment-là.
 
 ## 1. Objectifs
 
@@ -102,7 +102,7 @@ Toutes les crates de drivers sont des projets communautaires portés par une seu
 | 4 | Alimentation | Initialiser le bus I2C et l'AXP2101. Lire la batterie et vérifier le rail ALDO1. | Le niveau de batterie lu correspond à celui de l'exemple C. |
 | 5 | Tactile | Relier cst92xx aux événements de pointeur de Slint. | Un bouton Slint réagit au doigt. |
 | 6 | Boutons | Lire BOOT (GPIO 0) et PWR (GPIO 3). | Chaque appui déclenche un événement dans l'interface. |
-| 7 | Simulateur web | Après les validations matérielles, découper le dépôt et ajouter la cible WebAssembly avec un affichage rond de 466 pixels. | La même page fonctionne dans le navigateur à la souris et sur la carte au doigt. |
+| 7 | Simulateur web | À la fin du POC, avant la phase 18, découper le dépôt et ajouter la cible WebAssembly avec un affichage rond de 466 pixels. | La même page fonctionne dans le navigateur à la souris et sur la carte au doigt. |
 
 ### Lot C : capteurs et audio
 
