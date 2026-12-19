@@ -1,3 +1,51 @@
+export struct WifiRow {
+    name: string,
+    bars: int,
+    locked: bool,
+}
+
+component WifiButton inherits Rectangle {
+    in property <string> caption;
+    in property <bool> active: true;
+    callback clicked();
+
+    border-radius: 12px;
+    background: !root.active ? #1b2a40 : touch.pressed ? #146b5a : #274563;
+
+    Text {
+        text: root.caption;
+        color: root.active ? #ffffff : #6d7d92;
+        font-size: 16px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        enabled: root.active;
+        clicked => { root.clicked(); }
+    }
+}
+
+component WifiKey inherits Rectangle {
+    in property <string> caption;
+    callback clicked();
+
+    border-radius: 6px;
+    background: touch.pressed ? #146b5a : #274563;
+
+    Text {
+        text: root.caption;
+        color: #ffffff;
+        font-size: 15px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
 export component Phase3 inherits Window {
     width: 466px;
     height: 466px;
@@ -15,12 +63,59 @@ export component Phase3 inherits Window {
     in property <bool> nlms-mode;
     // Campaign progress, nlms builds only: 1 to 20 for the take, then 100 (done) or 101 (aborted).
     in property <int> diag-progress: 0;
+    // Wi-Fi menu: 0 main screen, 1 network list, 2 password. Set by the Rust side.
+    in property <int> screen: 0;
+    in property <string> status-text;
+    in property <[WifiRow]> networks;
+    in property <string> network-name;
+    in property <string> notice-text;
+    in property <string> error-text;
+    in property <string> password-text;
+    in property <bool> password-shown;
+    in property <bool> connect-enabled;
+    private property <int> page: 0;
     private property <bool> mic-gesture;
     callback play(int);
     callback mic-press() -> bool;
     callback mic-end(bool);
+    callback open-wifi();
+    callback rescan();
+    callback pick(int);
+    callback key(string);
+    callback erase();
+    callback toggle-shown();
+    callback connect();
+    callback cancel();
+    callback forget();
 
-    Text {
+    changed screen => {
+        root.page = 0;
+    }
+
+    if root.screen == 0 : Rectangle {
+        x: 63px;
+        y: 42px;
+        width: 340px;
+        height: 28px;
+
+        Text {
+            width: parent.width;
+            height: parent.height;
+            text: root.status-text;
+            color: #cfe0f5;
+            font-size: 18px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        TouchArea {
+            width: parent.width;
+            height: parent.height;
+            clicked => { root.open-wifi(); }
+        }
+    }
+
+    if root.screen == 0 : Text {
         x: 63px;
         y: 112px;
         width: 340px;
@@ -31,7 +126,7 @@ export component Phase3 inherits Window {
         vertical-alignment: center;
     }
 
-    Rectangle {
+    if root.screen == 0 : Rectangle {
         width: 64px;
         height: 64px;
         border-radius: 32px;
@@ -40,7 +135,7 @@ export component Phase3 inherits Window {
         y: 201px + root.disk-y;
     }
 
-    Rectangle {
+    if root.screen == 0 : Rectangle {
         x: 65px;
         y: 306px;
         width: 128px;
@@ -59,7 +154,7 @@ export component Phase3 inherits Window {
         }
     }
 
-    Rectangle {
+    if root.screen == 0 : Rectangle {
         x: 205px;
         y: 306px;
         width: 196px;
@@ -89,6 +184,319 @@ export component Phase3 inherits Window {
                     root.mic-end(event.kind == PointerEventKind.up);
                 }
             }
+        }
+    }
+
+    // Network list. The rows are the scan result, strongest signal first.
+    if root.screen == 1 : Rectangle {
+        Text {
+            x: 68px;
+            y: 62px;
+            width: 330px;
+            height: 24px;
+            text: "Réseaux Wi-Fi";
+            color: #ffffff;
+            font-size: 18px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        Text {
+            x: 68px;
+            y: 88px;
+            width: 330px;
+            height: 18px;
+            text: root.notice-text != "" ? root.notice-text : root.error-text;
+            color: root.error-text != "" ? #ffb4a0 : #c9d6e8;
+            font-size: 14px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        for row[index] in root.networks : Rectangle {
+            x: 68px;
+            y: 110px + index * 29px;
+            width: 330px;
+            height: 27px;
+            border-radius: 8px;
+            background: row-touch.pressed ? #146b5a : #1b2f4d;
+
+            Text {
+                x: 12px;
+                width: 250px;
+                height: parent.height;
+                text: row.name;
+                color: #ffffff;
+                font-size: 15px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            for level[i] in [0, 1, 2, 3] : Rectangle {
+                x: 276px + i * 6px;
+                y: 20px - self.height;
+                width: 4px;
+                height: 4px + i * 3px;
+                background: row.bars > i ? #ffffff : #3a4f6e;
+            }
+
+            if row.locked : Rectangle {
+                x: 312px;
+                y: 9px;
+                width: 10px;
+                height: 8px;
+                border-radius: 2px;
+                background: #ffffff;
+            }
+
+            if row.locked : Rectangle {
+                x: 314px;
+                y: 4px;
+                width: 6px;
+                height: 7px;
+                border-radius: 3px;
+                border-width: 2px;
+                border-color: #ffffff;
+            }
+
+            row-touch := TouchArea {
+                width: parent.width;
+                height: parent.height;
+                clicked => { root.pick(index); }
+            }
+        }
+
+        WifiButton {
+            x: 68px;
+            y: 350px;
+            width: 104px;
+            height: 34px;
+            caption: "Retour";
+            clicked => { root.cancel(); }
+        }
+
+        WifiButton {
+            x: 178px;
+            y: 350px;
+            width: 118px;
+            height: 34px;
+            caption: "Actualiser";
+            clicked => { root.rescan(); }
+        }
+
+        WifiButton {
+            x: 302px;
+            y: 350px;
+            width: 96px;
+            height: 34px;
+            caption: "Oublier";
+            clicked => { root.forget(); }
+        }
+    }
+
+    // Password screen: masked field, AZERTY keyboard in three pages, then Annuler and Connecter.
+    if root.screen == 2 : Rectangle {
+        Text {
+            x: 68px;
+            y: 66px;
+            width: 330px;
+            height: 28px;
+            text: root.network-name;
+            color: #ffffff;
+            font-size: 18px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        Rectangle {
+            x: 68px;
+            y: 98px;
+            width: 226px;
+            height: 40px;
+            border-radius: 10px;
+            background: #0b1828;
+
+            Text {
+                x: 12px;
+                width: parent.width - 24px;
+                height: parent.height;
+                text: root.password-text;
+                color: #ffffff;
+                font-size: 20px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        WifiButton {
+            x: 302px;
+            y: 98px;
+            width: 96px;
+            height: 40px;
+            caption: root.password-shown ? "Masquer" : "Afficher";
+            clicked => { root.toggle-shown(); }
+        }
+
+        Text {
+            x: 68px;
+            y: 142px;
+            width: 330px;
+            height: 20px;
+            text: root.error-text != "" ? root.error-text : root.notice-text;
+            color: root.error-text != "" ? #ffb4a0 : #c9d6e8;
+            font-size: 14px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        if root.page < 2 : Rectangle {
+            for letter[i] in ["a", "z", "e", "r", "t", "y", "u", "i", "o", "p"] : WifiKey {
+                x: 70px + i * 33px;
+                y: 168px;
+                width: 30px;
+                height: 40px;
+                caption: root.page == 1 ? letter.to-uppercase() : letter;
+                clicked => { root.key(root.page == 1 ? letter.to-uppercase() : letter); }
+            }
+
+            for letter[i] in ["q", "s", "d", "f", "g", "h", "j", "k", "l", "m"] : WifiKey {
+                x: 70px + i * 33px;
+                y: 212px;
+                width: 30px;
+                height: 40px;
+                caption: root.page == 1 ? letter.to-uppercase() : letter;
+                clicked => { root.key(root.page == 1 ? letter.to-uppercase() : letter); }
+            }
+
+            WifiKey {
+                x: 76px;
+                y: 256px;
+                width: 48px;
+                height: 40px;
+                caption: "Maj";
+                clicked => { root.page = root.page == 1 ? 0 : 1; }
+            }
+
+            for letter[i] in ["w", "x", "c", "v", "b", "n"] : WifiKey {
+                x: 127px + i * 33px;
+                y: 256px;
+                width: 30px;
+                height: 40px;
+                caption: root.page == 1 ? letter.to-uppercase() : letter;
+                clicked => { root.key(root.page == 1 ? letter.to-uppercase() : letter); }
+            }
+
+            WifiKey {
+                x: 325px;
+                y: 256px;
+                width: 64px;
+                height: 40px;
+                caption: "Effacer";
+                clicked => { root.erase(); }
+            }
+
+            WifiKey {
+                x: 95px;
+                y: 300px;
+                width: 60px;
+                height: 40px;
+                caption: "123";
+                clicked => { root.page = 2; }
+            }
+
+            WifiKey {
+                x: 158px;
+                y: 300px;
+                width: 180px;
+                height: 40px;
+                caption: "espace";
+                clicked => { root.key(" "); }
+            }
+
+            WifiKey {
+                x: 341px;
+                y: 300px;
+                width: 30px;
+                height: 40px;
+                caption: "'";
+                clicked => { root.key("'"); }
+            }
+        }
+
+        if root.page == 2 : Rectangle {
+            for digit[i] in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"] : WifiKey {
+                x: 70px + i * 33px;
+                y: 168px;
+                width: 30px;
+                height: 40px;
+                caption: digit;
+                clicked => { root.key(digit); }
+            }
+
+            for symbol[i] in ["@", "#", "&", "_", "-", "+", "(", ")", "/", "*"] : WifiKey {
+                x: 70px + i * 33px;
+                y: 212px;
+                width: 30px;
+                height: 40px;
+                caption: symbol;
+                clicked => { root.key(symbol); }
+            }
+
+            for symbol[i] in ["!", "?", ":", ";", ",", ".", "%", "=", "~", "'"] : WifiKey {
+                x: 70px + i * 33px;
+                y: 256px;
+                width: 30px;
+                height: 40px;
+                caption: symbol;
+                clicked => { root.key(symbol); }
+            }
+
+            WifiKey {
+                x: 78px;
+                y: 300px;
+                width: 60px;
+                height: 40px;
+                caption: "ABC";
+                clicked => { root.page = 0; }
+            }
+
+            WifiKey {
+                x: 141px;
+                y: 300px;
+                width: 180px;
+                height: 40px;
+                caption: "espace";
+                clicked => { root.key(" "); }
+            }
+
+            WifiKey {
+                x: 324px;
+                y: 300px;
+                width: 64px;
+                height: 40px;
+                caption: "Effacer";
+                clicked => { root.erase(); }
+            }
+        }
+
+        WifiButton {
+            x: 68px;
+            y: 350px;
+            width: 155px;
+            height: 34px;
+            caption: "Annuler";
+            clicked => { root.cancel(); }
+        }
+
+        WifiButton {
+            x: 243px;
+            y: 350px;
+            width: 155px;
+            height: 34px;
+            caption: "Connecter";
+            active: root.connect-enabled;
+            clicked => { root.connect(); }
         }
     }
 

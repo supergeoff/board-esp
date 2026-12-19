@@ -4,8 +4,14 @@
 
 extern crate alloc;
 
-use alloc::{boxed::Box, rc::Rc, string::ToString};
+use alloc::{
+    boxed::Box,
+    rc::Rc,
+    string::{String, ToString},
+    vec::Vec,
+};
 use core::{
+    cell::RefCell,
     sync::atomic::{AtomicU32, Ordering},
     time::Duration,
 };
@@ -49,7 +55,7 @@ use qmi8658::{
     registers::{AccelOdr, AccelRange, GyroRange, LpfMode, Odr, WHO_AM_I_VALUE},
 };
 use slint::{
-    ComponentHandle, LogicalPosition, PhysicalSize, Window,
+    ComponentHandle, LogicalPosition, ModelRc, PhysicalSize, SharedString, VecModel, Window,
     platform::{
         Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent,
         software_renderer::{MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel},
@@ -95,8 +101,11 @@ mod tone;
 mod touch;
 
 use button::{Button, Transition};
+use credentials::{Credentials, Entry};
 use frame_stats::FrameStats;
 use framebuffer::{FRAME_HEIGHT, FRAME_WIDTH, FRAMEBUFFER_PIXELS};
+use net::{Command, Failure, Status};
+use networks::{Auth, MAX_NETWORKS, Network};
 
 esp_bootloader_esp_idf::esp_app_desc!();
 slint::include_modules!();
@@ -616,6 +625,371 @@ fn resend_frame(display: &mut Co5300<'_>, framebuffer: &[Rgb565Pixel]) {
     nlms::TRANSFERS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Screens of the Wi-Fi menu, numbered as the `screen` property of `Phase3`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    Main = 0,
+    List = 1,
+    Password = 2,
+}
+
+/// What the status line shows: the Paris time, or a text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Line {
+    Time(u64),
+    Text(&'static str),
+}
+
+impl Line {
+    fn text(self) -> SharedString {
+        match self {
+            Line::Time(unix) => {
+                let hms = clock::paris_hms(unix);
+                SharedString::from(core::str::from_utf8(&hms).unwrap_or("--:--:--"))
+            }
+            Line::Text(text) => SharedString::from(text),
+        }
+    }
+}
+
+const SCANNING: &str = "Recherche…";
+const CONNECTING: &str = "Connexion…";
+const BUSY_TEXT: &str = "Occupé, réessayer";
+const UNSUPPORTED: &str = "Réseau non pris en charge";
+const AUTH_REFUSED: &str = "Mot de passe refusé";
+const DHCP_FAILED: &str = "Échec de connexion";
+const RADIO_FAILED: &str = "Wi-Fi indisponible";
+/// Characters of the password shown in the field: the last ones typed.
+const FIELD_CHARS: usize = 20;
+/// Wait before the screen trusts a failure it reads without having seen `Connecting`. An attempt
+/// that fails at once can end between two frames, so the screen may never read `Connecting`.
+const SETTLE: embassy_time::Duration = embassy_time::Duration::from_secs(1);
+
+/// Text of the status line for a radio status. The Paris time replaces the text once it is known.
+fn status_line(status: Status, now: Option<u64>) -> Line {
+    match status {
+        Status::Unconfigured => Line::Text("Wi-Fi non configuré"),
+        Status::Connecting => Line::Text("Connexion Wi-Fi"),
+        Status::Fetching => Line::Text("Requête HTTPS"),
+        Status::Ready | Status::Failed(Failure::Time) => match now {
+            Some(unix) => Line::Time(unix),
+            None => Line::Text("Heure indisponible"),
+        },
+        Status::Failed(Failure::Radio) => Line::Text(RADIO_FAILED),
+        Status::Failed(Failure::Auth) => Line::Text(AUTH_REFUSED),
+        Status::Failed(Failure::Dhcp) => Line::Text(DHCP_FAILED),
+    }
+}
+
+/// Signal bars of a network, from its RSSI in dBm.
+fn signal_bars(rssi: i8) -> i32 {
+    if rssi >= -55 {
+        4
+    } else if rssi >= -67 {
+        3
+    } else if rssi >= -78 {
+        2
+    } else {
+        1
+    }
+}
+
+/// SSID as text. Bytes that are not UTF-8 show as the replacement character.
+fn ssid_text(network: &Network) -> SharedString {
+    SharedString::from(&*String::from_utf8_lossy(network.ssid()))
+}
+
+/// A connection requested from the password screen.
+#[derive(Clone, Copy)]
+struct Attempt {
+    started: Instant,
+    /// The status `Connecting` has been read at least once, so the statuses after it are its own.
+    connecting: bool,
+}
+
+/// Wi-Fi menu. The callbacks change this state. `update`, called once per frame, takes the radio
+/// results and writes the changes to the Slint properties, so only the loop writes them.
+///
+/// Credentials typed here stay in `entry` until `net::request` takes a copy. Nothing logs them.
+struct WifiScreen {
+    screen: Screen,
+    /// Networks of the last scan. Only the first `count` entries are valid.
+    scanned: [Network; MAX_NETWORKS],
+    count: usize,
+    scanning: bool,
+    /// Network picked for the password screen.
+    chosen: Option<Network>,
+    entry: Entry,
+    shown: bool,
+    /// Error of the last action. It replaces the notice while it is set.
+    error: &'static str,
+    /// Connection requested from the password screen, until its result is known.
+    attempt: Option<Attempt>,
+    /// Set by a change of the fields above, so that `update` writes them once.
+    dirty: bool,
+    line: Option<Line>,
+}
+
+impl WifiScreen {
+    fn new() -> WifiScreen {
+        WifiScreen {
+            screen: Screen::Main,
+            // Placeholder for `take_scan`, which overwrites the first `count` entries.
+            scanned: [Network::new(b"-", 0, Auth::Open).expect("a one-byte SSID is valid");
+                MAX_NETWORKS],
+            count: 0,
+            scanning: false,
+            chosen: None,
+            entry: Entry::new(),
+            shown: false,
+            error: "",
+            attempt: None,
+            dirty: true,
+            line: None,
+        }
+    }
+
+    /// Keys reach the password only while no connection runs.
+    fn typing(&self) -> bool {
+        self.screen == Screen::Password && self.attempt.is_none()
+    }
+
+    /// The status line was tapped.
+    fn open_list(&mut self) {
+        if self.screen == Screen::Main {
+            self.screen = Screen::List;
+            self.scan();
+        }
+    }
+
+    /// The « Actualiser » button.
+    fn rescan(&mut self) {
+        if self.screen == Screen::List {
+            self.scan();
+        }
+    }
+
+    fn scan(&mut self) {
+        self.scanning = net::request(Command::Scan);
+        self.error = if self.scanning { "" } else { BUSY_TEXT };
+        self.dirty = true;
+    }
+
+    /// A tap on a network row. An open network connects at once, a protected one opens the
+    /// password screen, and a network the radio cannot join only shows a message.
+    fn pick(&mut self, index: usize) {
+        if self.screen != Screen::List || index >= self.count {
+            return;
+        }
+        let network = self.scanned[index];
+        self.error = "";
+        match network.auth {
+            Auth::Open => {
+                let accepted = Credentials::new(network.ssid(), b"").is_some_and(|credentials| {
+                    net::request(Command::Connect(credentials, Auth::Open))
+                });
+                if accepted {
+                    // The status line shows the attempt, and its failure too.
+                    self.screen = Screen::Main;
+                } else {
+                    self.error = BUSY_TEXT;
+                }
+            }
+            Auth::Wpa2 | Auth::Wpa2Wpa3 => {
+                self.chosen = Some(network);
+                self.entry.clear();
+                self.shown = false;
+                self.screen = Screen::Password;
+            }
+            Auth::Wpa3 | Auth::Unsupported => self.error = UNSUPPORTED,
+        }
+        self.dirty = true;
+    }
+
+    /// One character of the on-screen keyboard. Only printable ASCII is kept.
+    fn key(&mut self, text: &str) {
+        if !self.typing() {
+            return;
+        }
+        let byte = text.chars().next().and_then(|c| u8::try_from(c).ok());
+        if let Some(byte) = byte
+            && self.entry.push(byte)
+        {
+            self.error = "";
+            self.dirty = true;
+        }
+    }
+
+    fn erase(&mut self) {
+        if self.typing() {
+            self.entry.pop();
+            self.error = "";
+            self.dirty = true;
+        }
+    }
+
+    fn toggle_shown(&mut self) {
+        if self.screen == Screen::Password {
+            self.shown = !self.shown;
+            self.dirty = true;
+        }
+    }
+
+    /// « Connecter ». A refused request keeps the screen and the typed text.
+    fn connect(&mut self) {
+        if !self.typing() || !self.entry.can_connect(true) {
+            return;
+        }
+        let Some(network) = self.chosen else {
+            return;
+        };
+        let Some(credentials) = Credentials::new(network.ssid(), self.entry.as_bytes()) else {
+            return;
+        };
+        if net::request(Command::Connect(credentials, network.auth)) {
+            self.attempt = Some(Attempt {
+                started: Instant::now(),
+                connecting: false,
+            });
+            self.error = "";
+        } else {
+            self.error = BUSY_TEXT;
+        }
+        self.dirty = true;
+    }
+
+    /// « Retour » on the list, « Annuler » on the password screen. Nothing on the main screen.
+    fn cancel(&mut self) {
+        match self.screen {
+            Screen::List => self.screen = Screen::Main,
+            Screen::Password if self.attempt.is_none() => {
+                self.entry.clear();
+                self.shown = false;
+                self.screen = Screen::List;
+            }
+            Screen::Main | Screen::Password => return,
+        }
+        self.error = "";
+        self.dirty = true;
+    }
+
+    /// « Oublier » erases the saved network. The status line then shows « Wi-Fi non configuré ».
+    fn forget(&mut self) {
+        if self.screen == Screen::List {
+            self.error = if net::request(Command::Forget) {
+                ""
+            } else {
+                BUSY_TEXT
+            };
+            self.dirty = true;
+        }
+    }
+
+    /// Called once per frame: takes the scan result, follows the attempt, then writes the changes.
+    fn update(&mut self, ui: &Phase3) {
+        if let Some(count) = net::take_scan(&mut self.scanned) {
+            self.count = count;
+            self.scanning = false;
+            self.dirty = true;
+        }
+        let status = net::status();
+        self.settle(status);
+        let line = status_line(status, https_time::now_unix());
+        if self.line != Some(line) {
+            self.line = Some(line);
+            ui.set_status_text(line.text());
+        }
+        if self.dirty {
+            self.dirty = false;
+            self.write(ui);
+        }
+    }
+
+    /// Follows the attempt from the password screen. Its result is a status read after `Connecting`:
+    /// `Fetching` or `Ready` means the link has an address, and a failure means the attempt failed.
+    /// A failure is also taken once `SETTLE` has passed without `Connecting`.
+    fn settle(&mut self, status: Status) {
+        let Some(attempt) = self.attempt.as_mut() else {
+            return;
+        };
+        if status == Status::Connecting {
+            attempt.connecting = true;
+        }
+        let settled = attempt.connecting || attempt.started.elapsed() >= SETTLE;
+        let outcome = match status {
+            Status::Fetching | Status::Ready | Status::Failed(Failure::Time)
+                if attempt.connecting =>
+            {
+                Ok(())
+            }
+            Status::Failed(Failure::Auth) if settled => Err(AUTH_REFUSED),
+            Status::Failed(Failure::Dhcp) if settled => Err(DHCP_FAILED),
+            Status::Failed(Failure::Radio) if settled => Err(RADIO_FAILED),
+            _ => return,
+        };
+        self.attempt = None;
+        self.dirty = true;
+        match outcome {
+            Ok(()) => {
+                // The typed network is saved now, so the screen closes.
+                self.entry.clear();
+                self.shown = false;
+                self.screen = Screen::Main;
+                self.error = "";
+            }
+            Err(text) => self.error = text,
+        }
+    }
+
+    fn write(&self, ui: &Phase3) {
+        ui.set_screen(self.screen as i32);
+        ui.set_networks(self.rows());
+        ui.set_network_name(self.chosen.as_ref().map(ssid_text).unwrap_or_default());
+        ui.set_notice_text(self.notice().into());
+        ui.set_error_text(self.error.into());
+        ui.set_password_text(self.password_text());
+        ui.set_password_shown(self.shown);
+        ui.set_connect_enabled(self.entry.can_connect(true));
+    }
+
+    fn rows(&self) -> ModelRc<WifiRow> {
+        let rows: Vec<WifiRow> = self.scanned[..self.count]
+            .iter()
+            .map(|network| WifiRow {
+                name: ssid_text(network),
+                bars: signal_bars(network.rssi),
+                locked: network.auth != Auth::Open,
+            })
+            .collect();
+        ModelRc::new(VecModel::from(rows))
+    }
+
+    /// Notice under the title: the scan or the connection in progress.
+    fn notice(&self) -> &'static str {
+        match self.screen {
+            Screen::List if self.scanning => SCANNING,
+            Screen::Password if self.attempt.is_some() => CONNECTING,
+            _ => "",
+        }
+    }
+
+    /// The last characters typed, as dots unless the password is shown.
+    fn password_text(&self) -> SharedString {
+        let typed = self.entry.as_bytes();
+        let visible = &typed[typed.len().saturating_sub(FIELD_CHARS)..];
+        if self.shown {
+            SharedString::from(core::str::from_utf8(visible).unwrap_or(""))
+        } else {
+            SharedString::from("•".repeat(visible.len()).as_str())
+        }
+    }
+}
+
+/// Builds the Wi-Fi menu on its own, so that the value is not a local of the async `run_slint`.
+fn new_wifi_screen() -> Rc<RefCell<WifiScreen>> {
+    Rc::new(RefCell::new(WifiScreen::new()))
+}
+
 async fn run_slint(
     display: &mut Co5300<'_>,
     framebuffer: &mut [Rgb565Pixel],
@@ -636,6 +1010,25 @@ async fn run_slint(
             audio::cancel();
         }
     });
+    let wifi = new_wifi_screen();
+    let state = wifi.clone();
+    ui.on_open_wifi(move || state.borrow_mut().open_list());
+    let state = wifi.clone();
+    ui.on_rescan(move || state.borrow_mut().rescan());
+    let state = wifi.clone();
+    ui.on_pick(move |index| state.borrow_mut().pick(index as usize));
+    let state = wifi.clone();
+    ui.on_key(move |text| state.borrow_mut().key(&text));
+    let state = wifi.clone();
+    ui.on_erase(move || state.borrow_mut().erase());
+    let state = wifi.clone();
+    ui.on_toggle_shown(move || state.borrow_mut().toggle_shown());
+    let state = wifi.clone();
+    ui.on_connect(move || state.borrow_mut().connect());
+    let state = wifi.clone();
+    ui.on_cancel(move || state.borrow_mut().cancel());
+    let state = wifi.clone();
+    ui.on_forget(move || state.borrow_mut().forget());
     window.set_size(PhysicalSize::new(
         u32::from(FRAME_WIDTH),
         u32::from(FRAME_HEIGHT),
@@ -650,6 +1043,7 @@ async fn run_slint(
         slint::platform::update_timers_and_animations();
         drain_button_events(&ui);
         drain_touch_events(&ui);
+        wifi.borrow_mut().update(&ui);
         let mic_state = audio::mic_status();
         if ui.get_mic_state() != mic_state {
             ui.set_mic_state(mic_state);
