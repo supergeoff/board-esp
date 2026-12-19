@@ -26,7 +26,7 @@ const TCP_BUFFER_BYTES: usize = 4096;
 /// Room for the certificate messages of the server, the root included.
 const CERTIFICATE_BYTES: usize = 4096;
 /// Headers and body together. The body holds the `ts=` line, after the headers.
-const RESPONSE_BYTES: usize = 2048;
+const RESPONSE_BYTES: usize = 4096;
 
 /// Pinned roots, tried in order. The second one only runs when the first one rejects the chain.
 const ANCHORS: [(&str, &[u8]); 2] = [
