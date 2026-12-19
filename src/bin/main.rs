@@ -66,6 +66,8 @@ mod axp2101;
 mod board_bus;
 #[path = "main/button.rs"]
 mod button;
+#[path = "main/credentials.rs"]
+mod credentials;
 #[path = "main/frame_stats.rs"]
 mod frame_stats;
 #[path = "main/framebuffer.rs"]
@@ -75,6 +77,8 @@ mod mic;
 #[cfg(feature = "nlms")]
 #[path = "main/nlms.rs"]
 mod nlms;
+#[path = "main/store.rs"]
+mod store;
 #[path = "main/tilt.rs"]
 mod tilt;
 #[path = "main/tone.rs"]
@@ -235,6 +239,12 @@ async fn main(spawner: Spawner) -> ! {
                 pixels.write_bytes(0, FRAMEBUFFER_PIXELS);
                 core::slice::from_raw_parts_mut(pixels, FRAMEBUFFER_PIXELS)
             };
+            // esp-alloc allocates from the first region with room, in insertion order. The
+            // internal regions come after the PSRAM region, so Slint keeps using PSRAM and the
+            // internal RAM stays free for the radio.
+            esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 64 * 1024);
+            esp_alloc::heap_allocator!(size: 36 * 1024);
+            info!("Heap: {}", esp_alloc::HEAP.stats());
             if let Some((i2s, mics, amp)) = audio {
                 audio::start(spawner, i2s, mics, amp);
             }
