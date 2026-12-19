@@ -13,6 +13,8 @@ export component Phase3 inherits Window {
     in property <int> volume;
     in property <int> mic-state;
     in property <bool> nlms-mode;
+    // Campaign progress, nlms builds only: 1 to 20 for the take, then 100 (done) or 101 (aborted).
+    in property <int> diag-progress: 0;
     private property <bool> mic-gesture;
     callback play(int);
     callback mic-press() -> bool;
@@ -66,7 +68,7 @@ export component Phase3 inherits Window {
         background: root.mic-state == 2 ? #146b5a : #274563;
 
         Text {
-            text: root.nlms-mode ? (root.mic-state == 0 ? "Essai indisponible" : "Essai d’écho")
+            text: root.nlms-mode ? (root.diag-progress == 100 ? "Diag fini" : root.diag-progress == 101 ? "Diag interrompu" : root.diag-progress > 0 ? "Diag \{root.diag-progress}/20" : root.mic-state == 0 ? "Essai indisponible" : "Essai d’écho")
                 : root.mic-state == 0 ? "Micros indisponibles"
                 : root.mic-state == 1 ? "Maintenir pour parler"
                 : root.mic-state == 2 ? "Enregistrement"

@@ -1,3 +1,15 @@
+use core::sync::atomic::{AtomicBool, AtomicU32};
+
+// Campaign state shared with audio.rs and main.rs. Only the nlms build compiles this module.
+/// True from the accepted « Jouer » request until the campaign ends.
+pub static CAMPAIGN_RUNNING: AtomicBool = AtomicBool::new(false);
+/// Set while a C3 take runs: main.rs skips Slint drawing and its QSPI transfer.
+pub static SLINT_PAUSED: AtomicBool = AtomicBool::new(false);
+/// Screen progress: 1 to 20 while a take runs, then DIAG_DONE or DIAG_ABORTED.
+pub static DIAG_PROGRESS: AtomicU32 = AtomicU32::new(0);
+pub const DIAG_DONE: u32 = 100;
+pub const DIAG_ABORTED: u32 = 101;
+
 pub const FRAME_BYTES: usize = 8;
 pub const PROBE_FRAMES: usize = 256;
 pub const CAPTURE_FRAMES: usize = 160 * 64;

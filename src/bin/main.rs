@@ -614,6 +614,15 @@ async fn run_slint(
             ui.set_mic_state(mic_state);
         }
         drain_imu(&ui, &mut disk_position);
+        #[cfg(feature = "nlms")]
+        {
+            ui.set_diag_progress(nlms::DIAG_PROGRESS.load(Ordering::Relaxed) as i32);
+            if nlms::SLINT_PAUSED.load(Ordering::Relaxed) {
+                // A C3 take runs: skip drawing and its QSPI transfer, but keep handling events.
+                Timer::after_millis(5).await;
+                continue;
+            }
+        }
         window.draw_if_needed(|renderer| {
             let render_start = Instant::now();
             renderer.render(framebuffer, usize::from(FRAME_WIDTH));

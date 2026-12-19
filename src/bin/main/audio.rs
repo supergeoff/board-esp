@@ -157,6 +157,11 @@ fn rx_faults() -> [bool; 3] {
 static READY: AtomicBool = AtomicBool::new(false);
 
 pub fn request(level: u8) {
+    #[cfg(feature = "nlms")]
+    if crate::nlms::CAMPAIGN_RUNNING.load(Ordering::Relaxed) {
+        info!("NLMS: request ignored: diagnostic campaign running");
+        return;
+    }
     if level == 0 {
         info!("Audio: tone rejected: muted");
     } else if !READY.load(Ordering::Relaxed) {
