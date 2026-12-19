@@ -1,7 +1,7 @@
 use super::{
     Async, Blocking, DMA_START, DmaLoopBuf, DmaRxStreamBuf, I2c, I2sRxDmaTransfer,
     I2sTxDmaTransfer, Instant, MicGain, MicInput, Output, QueuedPlayback, STALL, Timer, Tx, error,
-    info, rx_failed, tone::PlaybackRequest, tx_failed, with_unmuted,
+    info, rx_failed, rx_faults, tone::PlaybackRequest, tx_failed, with_unmuted,
 };
 use crate::nlms;
 use embassy_time::Duration;
@@ -20,6 +20,17 @@ pub(super) fn enable_reference(
         bus.write(0x40u8, &pair)?;
     }
     Ok(())
+}
+
+enum CaptureError {
+    Other(&'static str),
+    Dma {
+        tx_desc: bool,
+        tx_done: bool,
+        rx: [bool; 3],
+        copied: usize,
+        gap_us: u64,
+    },
 }
 
 pub(super) async fn run(
@@ -59,7 +70,7 @@ pub(super) async fn run(
         Ok(mut input) => {
             let result = match start_amp(&mut input, &clocks, amp, &request, epoch).await {
                 Ok(()) => record(&mut input, &clocks, &mut mic.samples, epoch).await,
-                Err(reason) => Err(reason),
+                Err(reason) => Err(CaptureError::Other(reason)),
             };
             amp.set_low();
             mic.rx = Some(input.stop());
@@ -68,7 +79,7 @@ pub(super) async fn run(
         Err((err, rx, buffer)) => {
             mic.rx = Some((rx, buffer));
             error!("NLMS: RX start failed: {err:?}");
-            Err("RX start failed")
+            Err(CaptureError::Other("RX start failed"))
         }
     };
     let (tx, pattern) = clocks.stop();
@@ -76,13 +87,23 @@ pub(super) async fn run(
     // Check DMA flags again after both peripherals have stopped.
     let result = result.and_then(|()| {
         if rx_failed() || tx_failed() {
-            return Err("DMA fault after stop");
+            return Err(CaptureError::Other("DMA fault after stop"));
         }
-        with_unmuted(epoch, || ()).ok_or("muted")
+        with_unmuted(epoch, || ()).ok_or(CaptureError::Other("muted"))
     });
     match result {
         Ok(()) => report(&mic.samples),
-        Err(reason) => error!("NLMS: capture discarded: {reason}"),
+        Err(CaptureError::Other(reason)) => error!("NLMS: capture discarded: {reason}"),
+        Err(CaptureError::Dma {
+            tx_desc,
+            tx_done,
+            rx: [rx_eof, rx_desc, rx_empty],
+            copied,
+            gap_us,
+        }) => error!(
+            "NLMS: capture discarded: DMA fault; tx_desc={tx_desc} tx_done={tx_done} \
+             rx_eof={rx_eof} rx_desc={rx_desc} rx_empty={rx_empty} copied={copied} gap_us={gap_us}"
+        ),
     }
     tx
 }
@@ -132,20 +153,30 @@ async fn record(
     clocks: &I2sTxDmaTransfer<'static, Async, DmaLoopBuf>,
     samples: &mut [u8],
     epoch: u32,
-) -> Result<(), &'static str> {
+) -> Result<(), CaptureError> {
     let deadline = Instant::now() + Duration::from_millis(640) + STALL;
     let mut progress = Instant::now();
+    let mut last_read = progress;
     let mut count = 0;
     loop {
         if with_unmuted(epoch, || ()).is_none() {
-            return Err("muted");
+            return Err(CaptureError::Other("muted"));
         }
-        if tx_failed() || rx_failed() || clocks.is_done() {
-            return Err("DMA fault");
+        let tx_desc = tx_failed();
+        let rx = rx_faults();
+        let tx_done = clocks.is_done();
+        if tx_desc || rx.contains(&true) || tx_done {
+            return Err(CaptureError::Dma {
+                tx_desc,
+                tx_done,
+                rx,
+                copied: count,
+                gap_us: (Instant::now() - last_read).as_micros(),
+            });
         }
         let now = Instant::now();
         if now >= deadline {
-            return Err("capture deadline");
+            return Err(CaptureError::Other("capture deadline"));
         }
         if count == samples.len() {
             return Ok(());
@@ -154,12 +185,14 @@ async fn record(
         let aligned = available - available % nlms::FRAME_BYTES;
         if aligned != 0 {
             if input.pop(&mut samples[count..count + aligned]) != aligned {
-                return Err("incomplete RX read");
+                return Err(CaptureError::Other("incomplete RX read"));
             }
             count += aligned;
+            // Keep the stall deadline independent of the copy duration.
             progress = now;
+            last_read = Instant::now();
         } else if now >= progress + STALL {
-            return Err("RX stalled");
+            return Err(CaptureError::Other("RX stalled"));
         } else {
             Timer::after_millis(2).await;
         }

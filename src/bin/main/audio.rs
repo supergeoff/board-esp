@@ -138,14 +138,20 @@ fn tx_failed() -> bool {
 }
 
 fn rx_failed() -> bool {
+    rx_faults().contains(&true)
+}
+
+fn rx_faults() -> [bool; 3] {
     let flags = esp_hal::peripherals::DMA::regs()
         .ch(1)
         .in_int()
         .raw()
         .read();
-    flags.in_err_eof().bit_is_set()
-        || flags.in_dscr_err().bit_is_set()
-        || flags.in_dscr_empty().bit_is_set()
+    [
+        flags.in_err_eof().bit_is_set(),
+        flags.in_dscr_err().bit_is_set(),
+        flags.in_dscr_empty().bit_is_set(),
+    ]
 }
 
 static READY: AtomicBool = AtomicBool::new(false);
