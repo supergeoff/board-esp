@@ -1,0 +1,592 @@
+//! Wi-Fi radio: joins the saved network, runs the screen's commands and keeps the clock in sync.
+//!
+//! The tasks run in the main executor (priority 0), next to Slint. The screen reads `status` and
+//! `take_scan` without waiting, and sends `request`. The transitions live in `net_state.rs`.
+
+#[path = "net_state.rs"]
+mod state;
+
+use alloc::vec::Vec;
+use core::{
+    cell::Cell,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+use embassy_executor::Spawner;
+use embassy_futures::select::{Either3, select3};
+use embassy_net::{Config as NetConfig, DhcpConfig, Runner, Stack, StackResources};
+use embassy_sync::{
+    blocking_mutex::{Mutex, raw::CriticalSectionRawMutex},
+    channel::Channel,
+};
+use embassy_time::{Duration, Instant, Timer, with_timeout};
+use esp_hal::{
+    peripherals::{FLASH, WIFI},
+    rng::Trng,
+};
+use esp_radio::wifi::{
+    AuthenticationMethod, AuthenticationMethodConfig, Config as RadioConfig, ConnectionError,
+    ControllerConfig, DisconnectReason, Interface, Password, Ssid, WifiController,
+    scan::{AccessPointInfo, ScanConfig},
+    sta::StationConfig,
+};
+use log::{debug, error, info, warn};
+use static_cell::StaticCell;
+
+use state::{Effect, Event, Kind, Phase};
+pub use state::{Failure, Status};
+
+use crate::credentials::Credentials;
+use crate::https_time;
+use crate::networks::{Auth, MAX_NETWORKS, Network, rank};
+use crate::store::Store;
+
+/// Longest wait for the association, and for the DHCP address after it.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const DHCP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest wait for the whole time request.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Sockets of the network stack: DHCP, DNS and the TCP connection of the time request.
+const SOCKETS: usize = 3;
+
+/// Request from the screen. A `Connect` carries the typed credentials, which reach the flash
+/// only after the link has an address.
+pub enum Command {
+    Scan,
+    Connect(Credentials, Auth),
+    Forget,
+}
+
+/// Result of the last scan: the networks by signal, and how many are valid.
+#[derive(Clone, Copy)]
+struct ScanResult {
+    networks: [Option<Network>; MAX_NETWORKS],
+    count: usize,
+}
+
+/// Status line for the screen. It starts as `Connecting`, since the board reads its record and joins.
+static STATUS: Mutex<CriticalSectionRawMutex, Cell<Status>> =
+    Mutex::new(Cell::new(Status::Connecting));
+/// True from the moment a command is accepted until the control task has finished it.
+static BUSY: Mutex<CriticalSectionRawMutex, Cell<bool>> = Mutex::new(Cell::new(false));
+/// Set once the control task runs. Before that, `request` refuses every command.
+static RUNNING: AtomicBool = AtomicBool::new(false);
+static COMMANDS: Channel<CriticalSectionRawMutex, Command, 1> = Channel::new();
+static SCAN: Mutex<CriticalSectionRawMutex, Cell<Option<ScanResult>>> = Mutex::new(Cell::new(None));
+static RESOURCES: StaticCell<StackResources<SOCKETS>> = StaticCell::new();
+
+/// Asks the control task to run `command`. Returns `false` and changes nothing when a command is
+/// already queued or running, when an attempt is in progress, or when the radio is not running.
+pub fn request(command: Command) -> bool {
+    if !RUNNING.load(Ordering::Relaxed) {
+        return false;
+    }
+    let accepted = BUSY.lock(|busy| {
+        if busy.get() || status() == Status::Connecting {
+            return false;
+        }
+        busy.set(true);
+        true
+    });
+    if !accepted {
+        return false;
+    }
+    if COMMANDS.try_send(command).is_ok() {
+        return true;
+    }
+    BUSY.lock(|busy| busy.set(false));
+    false
+}
+
+/// Status line for the screen, read without waiting.
+pub fn status() -> Status {
+    STATUS.lock(|status| status.get())
+}
+
+/// Returns the last scan once, with its networks in `out` and their count. `None` when no new scan
+/// finished since the last call.
+pub fn take_scan(out: &mut [Network; MAX_NETWORKS]) -> Option<usize> {
+    let result = SCAN.lock(|cell| cell.replace(None))?;
+    for (slot, entry) in out
+        .iter_mut()
+        .zip(result.networks.iter())
+        .take(result.count)
+    {
+        if let Some(network) = entry {
+            *slot = *network;
+        }
+    }
+    Some(result.count)
+}
+
+/// Starts the radio and its two tasks in `spawner`, the main executor. A failure is logged and
+/// leaves `Failed(Radio)`: the screen, the touch and the audio keep running.
+pub fn start(spawner: Spawner, wifi: WIFI<'static>, flash: FLASH<'static>) {
+    let Some(store) = Store::new(flash) else {
+        return fail_radio();
+    };
+    // The controller starts the radio. The random source is only usable after that.
+    let controller = match WifiController::new(wifi, ControllerConfig::default()) {
+        Ok(controller) => controller,
+        Err(err) => {
+            error!("Wi-Fi: controller unavailable: {err:?}");
+            return fail_radio();
+        }
+    };
+    let Some(interface) = Interface::try_station() else {
+        error!("Wi-Fi: station interface already taken");
+        return fail_radio();
+    };
+    let trng = match Trng::try_new() {
+        Ok(trng) => trng,
+        Err(err) => {
+            error!("Wi-Fi: random source unavailable: {err:?}");
+            return fail_radio();
+        }
+    };
+    let Some(resources) = RESOURCES.try_init(StackResources::new()) else {
+        error!("Wi-Fi: network resources already taken");
+        return fail_radio();
+    };
+    let seed = (u64::from(trng.random()) << 32) | u64::from(trng.random());
+    let (stack, runner) = embassy_net::new(
+        interface,
+        NetConfig::dhcpv4(DhcpConfig::default()),
+        resources,
+        seed,
+    );
+    match network_task(runner) {
+        Ok(token) => spawner.spawn(token),
+        Err(err) => {
+            error!("Wi-Fi: network task allocation failed: {err}");
+            return fail_radio();
+        }
+    }
+    match control_task(controller, stack, store, trng) {
+        Ok(token) => spawner.spawn(token),
+        Err(err) => {
+            error!("Wi-Fi: control task allocation failed: {err}");
+            fail_radio()
+        }
+    }
+}
+
+fn fail_radio() {
+    set_status(Status::Failed(Failure::Radio));
+}
+
+fn set_status(status: Status) {
+    STATUS.lock(|cell| cell.set(status));
+}
+
+#[embassy_executor::task]
+async fn network_task(mut runner: Runner<'static, Interface>) {
+    runner.run().await
+}
+
+#[embassy_executor::task]
+async fn control_task(
+    controller: WifiController<'static>,
+    stack: Stack<'static>,
+    store: Store,
+    trng: Trng,
+) {
+    RUNNING.store(true, Ordering::Relaxed);
+    let mut control = Control {
+        controller,
+        stack,
+        store,
+        trng,
+        phase: Phase::Unconfigured,
+        link: false,
+        deadline: None,
+        pending: None,
+        saved: None,
+        heap_logged: false,
+    };
+    control.run().await
+}
+
+/// What wakes the control task while it waits.
+enum Trigger {
+    Command(Command),
+    LinkLost,
+    Timer,
+}
+
+/// State of the control task. Only that task touches the radio, the flash and the time.
+struct Control {
+    controller: WifiController<'static>,
+    stack: Stack<'static>,
+    store: Store,
+    trng: Trng,
+    phase: Phase,
+    /// The radio is associated. Set by `join`, cleared when the link drops.
+    link: bool,
+    /// When the next timer event is due. Cleared each time the phase changes.
+    deadline: Option<Instant>,
+    /// Typed credentials: joined first, then written to the flash once the link has an address.
+    pending: Option<(Credentials, Auth)>,
+    /// The saved record, kept in RAM so that a retry needs no flash read.
+    saved: Option<Credentials>,
+    heap_logged: bool,
+}
+
+impl Control {
+    async fn run(&mut self) {
+        self.saved = self.store.load().await;
+        let saved = self.saved.is_some();
+        info!(
+            "Wi-Fi: saved network {}",
+            if saved { "found" } else { "absent" }
+        );
+        self.dispatch(Event::Boot { saved }).await;
+        loop {
+            match self.wait().await {
+                Trigger::Command(command) => {
+                    self.command(command).await;
+                    BUSY.lock(|busy| busy.set(false));
+                }
+                Trigger::LinkLost => {
+                    self.link = false;
+                    self.dispatch(Event::Lost).await;
+                }
+                Trigger::Timer => {
+                    self.deadline = None;
+                    self.dispatch(Event::Timer).await;
+                }
+            }
+        }
+    }
+
+    /// Waits for a command, a link drop or the timer, whichever comes first.
+    async fn wait(&self) -> Trigger {
+        let link = self.link;
+        let controller = &self.controller;
+        let deadline = self.deadline;
+        let lost = async {
+            if link {
+                let _ = controller.wait_for_disconnect_async().await;
+            } else {
+                core::future::pending::<()>().await;
+            }
+        };
+        let timer = async {
+            match deadline {
+                Some(at) => Timer::at(at).await,
+                None => core::future::pending::<()>().await,
+            }
+        };
+        match select3(COMMANDS.receive(), lost, timer).await {
+            Either3::First(command) => Trigger::Command(command),
+            Either3::Second(()) => Trigger::LinkLost,
+            Either3::Third(()) => Trigger::Timer,
+        }
+    }
+
+    async fn command(&mut self, command: Command) {
+        match command {
+            Command::Scan => self.dispatch(Event::Command(Kind::Scan)).await,
+            Command::Forget => self.dispatch(Event::Command(Kind::Forget)).await,
+            Command::Connect(credentials, auth) => {
+                if matches!(auth, Auth::Wpa3 | Auth::Unsupported) {
+                    warn!("Wi-Fi: {auth:?} networks cannot be joined");
+                    self.dispatch(Event::Unsupported).await;
+                } else {
+                    self.pending = Some((credentials, auth));
+                    self.dispatch(Event::Command(Kind::Connect)).await;
+                }
+            }
+        }
+    }
+
+    /// Applies an event, then the effects it produces, until an effect produces no event.
+    async fn dispatch(&mut self, event: Event) {
+        let mut event = event;
+        loop {
+            let (phase, effect) = self.phase.next(event);
+            self.set_phase(phase);
+            let Some(effect) = effect else {
+                return;
+            };
+            match self.run_effect(effect).await {
+                Some(next) => event = next,
+                None => return,
+            }
+        }
+    }
+
+    fn set_phase(&mut self, phase: Phase) {
+        if phase != self.phase {
+            self.deadline = None;
+        }
+        self.phase = phase;
+        set_status(phase.status());
+        debug!("Wi-Fi: phase {phase:?}");
+    }
+
+    /// Runs one effect. Returns the event that its result produces, if any.
+    async fn run_effect(&mut self, effect: Effect) -> Option<Event> {
+        match effect {
+            Effect::Scan => {
+                self.scan().await;
+                None
+            }
+            Effect::Connect { screen } => Some(self.connect(screen).await),
+            Effect::Save => {
+                self.save().await;
+                Some(Event::Saved)
+            }
+            Effect::Erase => {
+                if !self.store.forget().await {
+                    warn!("Wi-Fi: the saved record stays in flash");
+                }
+                self.saved = None;
+                Some(Event::Erased)
+            }
+            Effect::Disconnect => {
+                self.drop_link().await;
+                None
+            }
+            Effect::FetchTime => Some(self.fetch_time().await),
+            Effect::RetryIn(seconds) | Effect::RefreshIn(seconds) => {
+                self.deadline = Some(Instant::now() + Duration::from_secs(u64::from(seconds)));
+                None
+            }
+        }
+    }
+
+    async fn connect(&mut self, screen: bool) -> Event {
+        let event = if screen {
+            let Some((credentials, auth)) = self.pending.take() else {
+                error!("Wi-Fi: no typed network to join");
+                return Event::RadioFailed;
+            };
+            let event = join(
+                &mut self.controller,
+                self.stack,
+                &mut self.link,
+                &credentials,
+                auth,
+            )
+            .await;
+            if event == Event::IpUp {
+                // Kept until `save` writes it to the flash.
+                self.pending = Some((credentials, auth));
+            }
+            event
+        } else {
+            let Some(credentials) = self.saved.as_ref() else {
+                error!("Wi-Fi: no saved network to join");
+                return Event::RadioFailed;
+            };
+            join(
+                &mut self.controller,
+                self.stack,
+                &mut self.link,
+                credentials,
+                auth_of_saved(credentials),
+            )
+            .await
+        };
+        if event == Event::IpUp && !self.heap_logged {
+            self.heap_logged = true;
+            info!(
+                "Heap after the first connection: {}",
+                esp_alloc::HEAP.stats()
+            );
+        }
+        event
+    }
+
+    /// Writes the typed credentials, which have just got an address, and keeps them in RAM.
+    async fn save(&mut self) {
+        let Some((credentials, _)) = self.pending.take() else {
+            return;
+        };
+        if !self.store.save(&credentials).await {
+            warn!("Wi-Fi: the network works, but it was not saved in flash");
+        }
+        self.saved = Some(credentials);
+    }
+
+    async fn drop_link(&mut self) {
+        if self.link {
+            if let Err(err) = self.controller.disconnect_async().await {
+                debug!("Wi-Fi: disconnect: {err:?}");
+            }
+            self.link = false;
+        }
+    }
+
+    async fn scan(&mut self) {
+        let started = Instant::now();
+        match self.controller.scan_async(&ScanConfig::default()).await {
+            Ok(access_points) => {
+                info!(
+                    "Wi-Fi: scan in {} ms, {} access points",
+                    started.elapsed().as_millis(),
+                    access_points.len()
+                );
+                publish_scan(&access_points);
+            }
+            Err(err) => {
+                warn!("Wi-Fi: scan failed: {err:?}");
+                publish_scan(&[]);
+            }
+        }
+    }
+
+    async fn fetch_time(&mut self) -> Event {
+        // The DNS query has no timeout of its own, so the whole request has one.
+        let request = https_time::fetch_unix(self.stack, &mut self.trng);
+        match with_timeout(REQUEST_TIMEOUT, request).await {
+            Ok(Ok(unix)) => {
+                https_time::set_clock(unix);
+                info!("HTTPS: clock set");
+                Event::TimeOk
+            }
+            Ok(Err(err)) => {
+                warn!("HTTPS: time request failed: {err:?}");
+                Event::TimeFailed
+            }
+            Err(_) => {
+                warn!("HTTPS: no answer within 30 s");
+                Event::TimeFailed
+            }
+        }
+    }
+}
+
+/// Associates with the network and waits for its address. Returns the event that tells the
+/// state machine how it went. The link flag follows the radio.
+async fn join(
+    controller: &mut WifiController<'static>,
+    stack: Stack<'static>,
+    link: &mut bool,
+    credentials: &Credentials,
+    auth: Auth,
+) -> Event {
+    let Some(station) = station_config(credentials, auth) else {
+        warn!("Wi-Fi: the password does not fit {auth:?}");
+        return Event::AuthFailed;
+    };
+    let ssid = core::str::from_utf8(credentials.ssid()).unwrap_or("(SSID not UTF-8)");
+    if *link {
+        let _ = controller.disconnect_async().await;
+        *link = false;
+    }
+    if let Err(err) = controller.set_config(&RadioConfig::Station(station)) {
+        error!("Wi-Fi: configuration refused: {err:?}");
+        return Event::RadioFailed;
+    }
+    info!("Wi-Fi: joining {ssid}");
+    let started = Instant::now();
+    match with_timeout(CONNECT_TIMEOUT, controller.connect_async()).await {
+        Err(_) => {
+            warn!("Wi-Fi: no association within 30 s");
+            let _ = controller.disconnect_async().await;
+            Event::DhcpFailed
+        }
+        Ok(Err(ConnectionError::Failed(info))) => {
+            warn!("Wi-Fi: association failed: {:?}", info.reason);
+            failure_event(info.reason)
+        }
+        Ok(Err(err)) => {
+            // `ConnectionError::WifiError`, or a variant added by a later esp-radio.
+            error!("Wi-Fi: association error: {err:?}");
+            Event::RadioFailed
+        }
+        Ok(Ok(_)) => {
+            *link = true;
+            info!("Wi-Fi: associated in {} ms", started.elapsed().as_millis());
+            let dhcp = Instant::now();
+            match with_timeout(DHCP_TIMEOUT, stack.wait_config_up()).await {
+                Ok(()) => {
+                    info!("Wi-Fi: DHCP address in {} ms", dhcp.elapsed().as_millis());
+                    Event::IpUp
+                }
+                Err(_) => {
+                    warn!("Wi-Fi: no DHCP address within 30 s");
+                    let _ = controller.disconnect_async().await;
+                    *link = false;
+                    Event::DhcpFailed
+                }
+            }
+        }
+    }
+}
+
+/// Station configuration for a network. Open networks take an empty password, and WPA2 takes
+/// 8 to 63 characters. WPA3 has no configuration in esp-radio, so it gives `None`.
+fn station_config(credentials: &Credentials, auth: Auth) -> Option<StationConfig> {
+    let ssid = Ssid::try_from(credentials.ssid()).ok()?;
+    let password = credentials.password();
+    let authentication = match auth {
+        Auth::Open if password.is_empty() => AuthenticationMethodConfig::Open,
+        Auth::Wpa2 | Auth::Wpa2Wpa3 if password.len() >= 8 => {
+            AuthenticationMethodConfig::Wpa2Personal(Password::try_from(password).ok()?)
+        }
+        _ => return None,
+    };
+    Some(
+        StationConfig::default()
+            .with_ssid(ssid)
+            .with_authentication(authentication),
+    )
+}
+
+/// A record has no security field: an empty password means an open network, any other means WPA2.
+fn auth_of_saved(credentials: &Credentials) -> Auth {
+    if credentials.password().is_empty() {
+        Auth::Open
+    } else {
+        Auth::Wpa2
+    }
+}
+
+/// Wrong-password reasons give `AuthFailed`. Other reasons, such as a missing access point,
+/// give `DhcpFailed`, the failure for a link that does not come up.
+fn failure_event(reason: DisconnectReason) -> Event {
+    match reason {
+        DisconnectReason::AuthenticationFailed
+        | DisconnectReason::FourWayHandshakeTimeout
+        | DisconnectReason::HandshakeTimeout
+        | DisconnectReason::MicFailure
+        | DisconnectReason::IeIn4wayDiffers
+        | DisconnectReason::_802_1xAuthenticationFailed => Event::AuthFailed,
+        _ => Event::DhcpFailed,
+    }
+}
+
+/// Keeps the networks of a scan, ranked and without duplicates, for `take_scan`.
+fn publish_scan(access_points: &[AccessPointInfo]) {
+    let mut found: Vec<Network> = access_points
+        .iter()
+        .filter_map(|ap| {
+            Network::new(
+                ap.ssid.as_bytes(),
+                ap.signal_strength,
+                auth_of(ap.auth_method),
+            )
+        })
+        .collect();
+    let count = rank(&mut found);
+    let mut networks = [None; MAX_NETWORKS];
+    for (slot, network) in networks.iter_mut().zip(&found[..count]) {
+        *slot = Some(*network);
+    }
+    SCAN.lock(|cell| cell.set(Some(ScanResult { networks, count })));
+}
+
+/// Maps the radio's security mode to the modes the screen knows. Modes that esp-radio cannot
+/// join, such as WPA3 and the enterprise modes, become `Unsupported`.
+fn auth_of(method: Option<AuthenticationMethod>) -> Auth {
+    match method {
+        Some(AuthenticationMethod::None) => Auth::Open,
+        Some(AuthenticationMethod::Wpa2Personal) => Auth::Wpa2,
+        Some(AuthenticationMethod::Wpa2Wpa3Personal) => Auth::Wpa2Wpa3,
+        Some(AuthenticationMethod::Wpa3Personal) => Auth::Wpa3,
+        _ => Auth::Unsupported,
+    }
+}

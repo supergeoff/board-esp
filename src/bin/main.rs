@@ -78,6 +78,10 @@ mod framebuffer;
 mod https_time;
 #[path = "main/mic.rs"]
 mod mic;
+#[path = "main/net.rs"]
+mod net;
+#[path = "main/networks.rs"]
+mod networks;
 #[cfg(feature = "nlms")]
 #[path = "main/nlms.rs"]
 mod nlms;
@@ -252,6 +256,8 @@ async fn main(spawner: Spawner) -> ! {
             if let Some((i2s, mics, amp)) = audio {
                 audio::start(spawner, i2s, mics, amp);
             }
+            // Network tasks run in this executor (priority 0), next to Slint.
+            net::start(spawner, peripherals.WIFI, peripherals.FLASH);
             if let Err(err) = run_slint(&mut display, framebuffer, bytes).await {
                 error!("Slint: startup failed: {err}");
             }
