@@ -575,6 +575,23 @@ fn drain_button_events(ui: &Phase3) {
     }
 }
 
+// C4 of the diagnostic campaign: sends the framebuffer as it is, without rendering it.
+#[cfg(feature = "nlms")]
+fn resend_frame(display: &mut Co5300<'_>, framebuffer: &[Rgb565Pixel]) {
+    let result = display.write_pixels(
+        0,
+        0,
+        FRAME_WIDTH,
+        FRAME_HEIGHT,
+        framebuffer.iter().map(|pixel| pixel.0),
+    );
+    if let Err(err) = result {
+        error!("CO5300: frame transfer failed: {err:?}");
+        return;
+    }
+    display.wait();
+}
+
 async fn run_slint(
     display: &mut Co5300<'_>,
     framebuffer: &mut [Rgb565Pixel],
@@ -615,53 +632,63 @@ async fn run_slint(
         }
         drain_imu(&ui, &mut disk_position);
         #[cfg(feature = "nlms")]
-        {
-            ui.set_diag_progress(nlms::DIAG_PROGRESS.load(Ordering::Relaxed) as i32);
-            if nlms::SLINT_PAUSED.load(Ordering::Relaxed) {
-                // A C3 take runs: skip drawing and its QSPI transfer, but keep handling events.
-                Timer::after_millis(5).await;
-                continue;
-            }
-        }
-        window.draw_if_needed(|renderer| {
-            let render_start = Instant::now();
-            renderer.render(framebuffer, usize::from(FRAME_WIDTH));
-            let transfer_start = Instant::now();
-            let result = display.write_pixels(
-                0,
-                0,
-                FRAME_WIDTH,
-                FRAME_HEIGHT,
-                framebuffer.iter().map(|pixel| pixel.0),
-            );
-            if let Err(err) = result {
-                error!("CO5300: frame transfer failed: {err:?}");
-                return;
-            }
-            display.wait();
-            let completed = Instant::now();
-            if let Some(start) = window_start {
-                stats.record(
-                    (transfer_start - render_start).as_micros(),
-                    (completed - transfer_start).as_micros(),
-                );
-                if let Some(report) = stats.take_if_ready((completed - start).as_micros()) {
-                    window_start = Some(completed);
-                    let target_status = if report.meets_fps_target() {
-                        "met"
-                    } else {
-                        "not met"
-                    };
-                    info!(
-                        "Slint: {:.2} FPS (20 FPS target: {target_status}), mean render={} us, mean transfer={} us",
-                        report.fps, report.mean_render_us, report.mean_transfer_us
-                    );
+        ui.set_diag_progress(nlms::DIAG_PROGRESS.load(Ordering::Relaxed) as i32);
+        #[cfg(feature = "nlms")]
+        let mode = nlms::DisplayMode::from_code(nlms::DISPLAY_MODE.load(Ordering::Relaxed));
+        #[cfg(feature = "nlms")]
+        let draw = mode.renders();
+        #[cfg(not(feature = "nlms"))]
+        let draw = true;
+        if draw {
+            window.draw_if_needed(|renderer| {
+                let render_start = Instant::now();
+                renderer.render(framebuffer, usize::from(FRAME_WIDTH));
+                #[cfg(feature = "nlms")]
+                if !mode.transfers() {
+                    return;
                 }
-            } else {
-                window_start = Some(completed);
-                info!("CO5300: first Slint frame sent ({FRAME_WIDTH}x{FRAME_HEIGHT})");
-            }
-        });
+                let transfer_start = Instant::now();
+                let result = display.write_pixels(
+                    0,
+                    0,
+                    FRAME_WIDTH,
+                    FRAME_HEIGHT,
+                    framebuffer.iter().map(|pixel| pixel.0),
+                );
+                if let Err(err) = result {
+                    error!("CO5300: frame transfer failed: {err:?}");
+                    return;
+                }
+                display.wait();
+                let completed = Instant::now();
+                if let Some(start) = window_start {
+                    stats.record(
+                        (transfer_start - render_start).as_micros(),
+                        (completed - transfer_start).as_micros(),
+                    );
+                    if let Some(report) = stats.take_if_ready((completed - start).as_micros()) {
+                        window_start = Some(completed);
+                        let target_status = if report.meets_fps_target() {
+                            "met"
+                        } else {
+                            "not met"
+                        };
+                        info!(
+                            "Slint: {:.2} FPS (20 FPS target: {target_status}), mean render={} us, mean transfer={} us",
+                            report.fps, report.mean_render_us, report.mean_transfer_us
+                        );
+                    }
+                } else {
+                    window_start = Some(completed);
+                    info!("CO5300: first Slint frame sent ({FRAME_WIDTH}x{FRAME_HEIGHT})");
+                }
+            });
+        }
+        #[cfg(feature = "nlms")]
+        if !draw && mode.transfers() {
+            // A C4 take sends the last frame again, without rendering it.
+            resend_frame(display, framebuffer);
+        }
         let now = Instant::now();
         if now >= next_heartbeat {
             let reads = TOUCH_READS.load(Ordering::Relaxed);

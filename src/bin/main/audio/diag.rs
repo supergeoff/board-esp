@@ -4,7 +4,7 @@
 
 use core::fmt;
 
-pub const CONFIGS: usize = 4;
+pub const CONFIGS: usize = 5;
 pub const TAKES: usize = 20;
 pub const ROUNDS: usize = TAKES / CONFIGS;
 
@@ -14,12 +14,13 @@ pub enum Config {
     C2,
     C3,
     C4,
+    C5,
 }
 
 impl Config {
-    pub const ALL: [Config; CONFIGS] = [Config::C1, Config::C2, Config::C3, Config::C4];
+    pub const ALL: [Config; CONFIGS] = [Config::C1, Config::C2, Config::C3, Config::C4, Config::C5];
 
-    /// Configuration of the zero-based take `take`: C1, C2, C3, C4, then again.
+    /// Configuration of the zero-based take `take`: C1 to C5, then again.
     pub fn of_take(take: usize) -> Config {
         Self::ALL[take % CONFIGS]
     }
@@ -30,6 +31,7 @@ impl Config {
             Config::C2 => 1,
             Config::C3 => 2,
             Config::C4 => 3,
+            Config::C5 => 4,
         }
     }
 
@@ -39,27 +41,23 @@ impl Config {
             Config::C2 => "C2",
             Config::C3 => "C3",
             Config::C4 => "C4",
+            Config::C5 => "C5",
         }
     }
 
-    /// C2 attaches the 64 KiB RX ring instead of the 16 KiB one.
-    pub fn wide_ring(self) -> bool {
-        self == Config::C2
+    /// The Slint loop renders the frame into the framebuffer (C1, C2 and C5).
+    pub fn renders(self) -> bool {
+        matches!(self, Config::C1 | Config::C2 | Config::C5)
     }
 
-    /// C3 keeps the Slint thread from drawing during the take.
-    pub fn pauses_slint(self) -> bool {
-        self == Config::C3
+    /// The Slint loop sends the framebuffer to the screen over QSPI (C1, C4 and C5).
+    pub fn transfers(self) -> bool {
+        matches!(self, Config::C1 | Config::C4 | Config::C5)
     }
 
-    /// C4 transmits zeros instead of the probe pattern.
-    pub fn zero_tx(self) -> bool {
-        self == Config::C4
-    }
-
-    /// Complete takes of C1 to C3 run the NLMS analysis. C4 only logs DMA statistics.
-    pub fn analyzed(self) -> bool {
-        self != Config::C4
+    /// C5 turns the log off for the take and restores the previous level after it.
+    pub fn log_muted(self) -> bool {
+        self == Config::C5
     }
 }
 
@@ -259,26 +257,34 @@ mod tests {
     }
 
     #[test]
-    fn plan_repeats_c1_to_c4_five_times() {
+    fn plan_repeats_c1_to_c5_four_times() {
         let order: Vec<Config> = (0..TAKES).map(Config::of_take).collect();
         assert_eq!(
-            &order[..5],
-            &[Config::C1, Config::C2, Config::C3, Config::C4, Config::C1]
+            &order[..6],
+            &[
+                Config::C1,
+                Config::C2,
+                Config::C3,
+                Config::C4,
+                Config::C5,
+                Config::C1
+            ]
         );
         for config in Config::ALL {
             assert_eq!(order.iter().filter(|&&c| c == config).count(), ROUNDS);
         }
-        assert_eq!(order.last(), Some(&Config::C4));
+        assert_eq!(ROUNDS, 4);
+        assert_eq!(order.last(), Some(&Config::C5));
     }
 
     #[test]
-    fn config_names_and_switches() {
+    fn config_names_and_display_switches() {
         let names: Vec<&str> = Config::ALL.iter().map(|c| c.name()).collect();
-        assert_eq!(names, ["C1", "C2", "C3", "C4"]);
-        assert!(Config::ALL.map(Config::wide_ring) == [false, true, false, false]);
-        assert!(Config::ALL.map(Config::pauses_slint) == [false, false, true, false]);
-        assert!(Config::ALL.map(Config::zero_tx) == [false, false, false, true]);
-        assert!(Config::ALL.map(Config::analyzed) == [true, true, true, false]);
+        assert_eq!(names, ["C1", "C2", "C3", "C4", "C5"]);
+        // C1 and C5 render and transfer, C2 only renders, C3 does neither, C4 only transfers.
+        assert!(Config::ALL.map(Config::renders) == [true, true, false, false, true]);
+        assert!(Config::ALL.map(Config::transfers) == [true, false, false, true, true]);
+        assert!(Config::ALL.map(Config::log_muted) == [false, false, false, false, true]);
     }
 
     #[test]
@@ -407,7 +413,17 @@ mod tests {
 
     #[test]
     fn config_index_numbers_the_summary_rows() {
-        assert_eq!(Config::ALL.map(Config::index), [0, 1, 2, 3]);
+        assert_eq!(Config::ALL.map(Config::index), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn summary_counts_the_fifth_configuration() {
+        let mut summary = Summary::default();
+        summary.record(Config::C5, tally(true, false, 12, Some(8000)));
+        summary.record(Config::C5, tally(false, true, 40, Some(0)));
+        let row = summary.row(Config::C5);
+        assert_eq!((row.takes, row.ok, row.rx_empty), (2, 1, 1));
+        assert_eq!(summary.row(Config::C4), Row::default());
     }
 
     #[test]

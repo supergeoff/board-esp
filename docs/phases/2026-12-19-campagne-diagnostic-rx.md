@@ -29,3 +29,27 @@ Chaque prise écrit une ligne après la coupure de l’ampli et l’arrêt confi
 - Si aucune configuration ne rejette, les rejets dépendent d’une condition que la campagne ne reproduit pas, comme la première prise après un démarrage ou un toucher de l’écran.
 
 La campagne ne valide ni le temps réel ni l’annulation d’écho sur une voix. Le flash exige un accord distinct.
+
+## Deuxième campagne : isoler la boucle d’affichage
+
+La première campagne a montré que la boucle d’affichage bloque la lecture RX jusqu’à 74 ms, et que l’émission simultanée et la taille de l’anneau n’y sont pour rien. La relecture du correctif de priorité a relevé que l’ordonnanceur d’esp-rtos devrait déjà donner la main à une tâche de même priorité qui se réveille. Une pause de plusieurs dizaines de millisecondes suppose donc une section où les interruptions sont masquées. Le suspect principal est le journal : esp-println écrit sur l’USB JTAG dans une section critique. Le réglage C3 ne permettait pas de trancher, parce qu’il supprimait aussi le battement de cœur et les mesures de fluidité de la boucle d’affichage.
+
+La deuxième campagne garde la priorité 1 de la tâche audio et l’anneau de 16 Kio. Un seul appui lance 20 prises, avec cinq réglages alternés quatre fois :
+
+| Config | Rendu Slint | Transfert QSPI | Journal pendant la prise |
+| --- | --- | --- | --- |
+| C1, référence | Oui | Oui | Actif |
+| C2, rendu seul | Oui | Non | Actif |
+| C3, écran figé | Non | Non | Actif, battement de cœur compris |
+| C4, transfert seul | Non, l’image précédente est renvoyée | Oui | Actif |
+| C5, journal coupé | Oui | Oui | Coupé pendant la prise, puis rétabli |
+
+Pendant toute la campagne, supergeoff fait glisser un doigt sur l’écran, hors du bouton, pour forcer les rafraîchissements et les journaux du tactile. L’anneau de 64 Kio et l’émission muette disparaissent, puisque la première campagne a répondu à leur sujet.
+
+La relecture a aussi relevé deux écarts de la première campagne, que celle-ci corrige. D’abord, chaque prise, même rejetée, attend l’arrêt confirmé des deux moteurs DMA avant d’écrire sa ligne et avant la prise suivante ; un arrêt non confirmé interrompt la campagne. Ensuite, une prise qui ne reçoit pas de trame avant l’échéance de démarrage est seulement rejetée, sans arrêter la campagne.
+
+Lecture des résultats :
+
+- Si C1 ne dépasse plus 10 ms, la priorité suffit et l’hypothèse du masquage est écartée.
+- Si C5 reste sous 10 ms alors que C1 dépasse, le journal bloque la carte.
+- Sinon, C2 et C4 désignent le rendu ou le transfert, et C3 sert de témoin avec le journal actif.

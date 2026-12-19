@@ -1,14 +1,58 @@
-use core::sync::atomic::{AtomicBool, AtomicU32};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32};
 
 // Campaign state shared with audio.rs and main.rs. Only the nlms build compiles this module.
 /// True from the accepted « Jouer » request until the campaign ends.
 pub static CAMPAIGN_RUNNING: AtomicBool = AtomicBool::new(false);
-/// Set while a C3 take runs: main.rs skips Slint drawing and its QSPI transfer.
-pub static SLINT_PAUSED: AtomicBool = AtomicBool::new(false);
+/// What the Slint loop does during a take. The campaign sets it for each take and resets it to
+/// `DisplayMode::Normal` on every path. Holds a `DisplayMode` as its `u8` value.
+pub static DISPLAY_MODE: AtomicU8 = AtomicU8::new(DisplayMode::Normal as u8);
 /// Screen progress: 1 to 20 while a take runs, then DIAG_DONE or DIAG_ABORTED.
 pub static DIAG_PROGRESS: AtomicU32 = AtomicU32::new(0);
 pub const DIAG_DONE: u32 = 100;
 pub const DIAG_ABORTED: u32 = 101;
+
+/// The work the Slint loop does in one pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DisplayMode {
+    /// Render the frame, then send it to the screen.
+    Normal = 0,
+    /// Render the frame, but do not send it.
+    RenderOnly = 1,
+    /// Neither render nor send. The loop still handles events and its heartbeat.
+    Frozen = 2,
+    /// Send the framebuffer as it is, without rendering.
+    TransferOnly = 3,
+}
+
+impl DisplayMode {
+    pub const fn from_flags(render: bool, transfer: bool) -> DisplayMode {
+        match (render, transfer) {
+            (true, true) => DisplayMode::Normal,
+            (true, false) => DisplayMode::RenderOnly,
+            (false, false) => DisplayMode::Frozen,
+            (false, true) => DisplayMode::TransferOnly,
+        }
+    }
+
+    /// Reads a stored value. Only the campaign writes it, so any other value means Normal.
+    pub const fn from_code(code: u8) -> DisplayMode {
+        match code {
+            1 => DisplayMode::RenderOnly,
+            2 => DisplayMode::Frozen,
+            3 => DisplayMode::TransferOnly,
+            _ => DisplayMode::Normal,
+        }
+    }
+
+    pub const fn renders(self) -> bool {
+        matches!(self, DisplayMode::Normal | DisplayMode::RenderOnly)
+    }
+
+    pub const fn transfers(self) -> bool {
+        matches!(self, DisplayMode::Normal | DisplayMode::TransferOnly)
+    }
+}
 
 pub const FRAME_BYTES: usize = 8;
 pub const PROBE_FRAMES: usize = 256;
@@ -725,5 +769,41 @@ mod test {
             assert_eq!(report.first_half[0].ac_rms, f32::from(amplitude));
             assert_eq!(report.first_half[0].status, status, "amplitude {amplitude}");
         }
+    }
+
+    #[test]
+    fn display_mode_from_flags_covers_the_four_combinations() {
+        assert_eq!(DisplayMode::from_flags(true, true), DisplayMode::Normal);
+        assert_eq!(
+            DisplayMode::from_flags(true, false),
+            DisplayMode::RenderOnly
+        );
+        assert_eq!(DisplayMode::from_flags(false, false), DisplayMode::Frozen);
+        assert_eq!(
+            DisplayMode::from_flags(false, true),
+            DisplayMode::TransferOnly
+        );
+    }
+
+    #[test]
+    fn display_mode_renders_and_transfers_follow_the_flags() {
+        for (render, transfer) in [(true, true), (true, false), (false, false), (false, true)] {
+            let mode = DisplayMode::from_flags(render, transfer);
+            assert_eq!((mode.renders(), mode.transfers()), (render, transfer));
+        }
+    }
+
+    #[test]
+    fn display_mode_codes_round_trip_and_zero_is_normal() {
+        for mode in [
+            DisplayMode::Normal,
+            DisplayMode::RenderOnly,
+            DisplayMode::Frozen,
+            DisplayMode::TransferOnly,
+        ] {
+            assert_eq!(DisplayMode::from_code(mode as u8), mode);
+        }
+        assert_eq!(DisplayMode::Normal as u8, 0);
+        assert_eq!(DisplayMode::from_code(9), DisplayMode::Normal);
     }
 }

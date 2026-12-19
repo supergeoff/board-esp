@@ -1,13 +1,11 @@
 use super::{
-    Async, Blocking, DMA_CHUNK, DMA_START, DmaLoopBuf, DmaRxStreamBuf, I2c, I2sRxDmaTransfer,
+    Async, Blocking, DMA_START, DmaLoopBuf, DmaRxStreamBuf, I2c, I2sRxDmaTransfer,
     I2sTxDmaTransfer, Instant, MicGain, MicInput, Output, QueuedPlayback, Rx, STALL, STREAM_BYTES,
     Timer, Tx, error, info, rx_failed, rx_faults, tone::PlaybackRequest, tx_failed, with_unmuted,
 };
 use crate::nlms;
-use core::{cell::RefCell, sync::atomic::Ordering};
-use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex};
+use core::sync::atomic::Ordering;
 use embassy_time::Duration;
-use esp_hal::dma_rx_stream_buffer;
 
 #[path = "diag.rs"]
 mod diag;
@@ -46,7 +44,6 @@ enum CaptureError {
 }
 
 // Declared inside the nlms-sim extract, which stops at `fn report(`.
-const WIDE_BYTES: usize = 64 * 1024;
 const STOP_TIMEOUT: &str = "DMA stop timeout";
 
 // DMA flags as the take ended. The HAL clears them when a transfer is prepared.
@@ -125,10 +122,7 @@ pub(super) async fn run(
     // The level of the accepted request holds for every take of the campaign.
     let level = request.level;
     nlms::CAMPAIGN_RUNNING.store(true, Ordering::Relaxed);
-    info!(
-        "DIAG campaign start: level={level}/4 takes={} wide_ring={WIDE_BYTES}",
-        diag::TAKES
-    );
+    info!("DIAG campaign start: level={level}/4 takes={}", diag::TAKES);
     let mut tx = tx;
     let mut summary = diag::Summary::default();
     let mut aborted = None;
@@ -186,12 +180,23 @@ async fn take_once(
     config: diag::Config,
     number: usize,
 ) -> (Tx, Attempt) {
-    nlms::SLINT_PAUSED.store(config.pauses_slint(), Ordering::Relaxed);
+    nlms::DISPLAY_MODE.store(
+        nlms::DisplayMode::from_flags(config.renders(), config.transfers()) as u8,
+        Ordering::Relaxed,
+    );
+    let quiet_log = config.log_muted().then(|| {
+        let previous = log::max_level();
+        log::set_max_level(log::LevelFilter::Off);
+        previous
+    });
     let (tx, attempt) = capture_take(mic, tx, amp, level, epoch, config).await;
-    // Cleared on every path, once the amplifier is off and the DMA has stopped.
-    nlms::SLINT_PAUSED.store(false, Ordering::Relaxed);
+    // Both are restored on every path, once the amplifier is off and both DMA links have parked.
+    nlms::DISPLAY_MODE.store(nlms::DisplayMode::Normal as u8, Ordering::Relaxed);
+    if let Some(previous) = quiet_log {
+        log::set_max_level(previous);
+    }
     log_take(number, &attempt);
-    if matches!(attempt.outcome, Outcome::Complete) && config.analyzed() {
+    if matches!(attempt.outcome, Outcome::Complete) {
         report(&mic.samples, level);
     }
     (tx, attempt)
@@ -205,11 +210,7 @@ async fn capture_take(
     epoch: u32,
     config: diag::Config,
 ) -> (Tx, Attempt) {
-    let mut trace = diag::Trace::new(if config.wide_ring() {
-        WIDE_BYTES
-    } else {
-        STREAM_BYTES
-    });
+    let mut trace = diag::Trace::new(STREAM_BYTES);
     if with_unmuted(epoch, || ()).is_none() {
         let attempt = Attempt {
             config,
@@ -226,12 +227,8 @@ async fn capture_take(
         .take()
         .expect("audio task owns TX buffer")
         .split();
-    if config.zero_tx() {
-        pattern.fill(0);
-    } else {
-        for (index, frame) in pattern.chunks_exact_mut(nlms::FRAME_BYTES).enumerate() {
-            frame.copy_from_slice(&nlms::probe_frame(index, level));
-        }
+    for (index, frame) in pattern.chunks_exact_mut(nlms::FRAME_BYTES).enumerate() {
+        frame.copy_from_slice(&nlms::probe_frame(index, level));
     }
     let pattern = DmaLoopBuf::new(descriptors, pattern).expect("validated loop buffer size");
     DMA_START.signal(Some(Instant::from_micros(request.deadline_micros())));
@@ -250,30 +247,24 @@ async fn capture_take(
             return (tx, attempt);
         }
     };
-    let (rx, narrow) = mic.rx.take().expect("audio task owns RX buffer");
-    let (buffer, spare) = if config.wide_ring() {
-        (lend_wide(), Some(narrow))
-    } else {
-        (narrow, None)
-    };
+    let (rx, buffer) = mic.rx.take().expect("audio task owns RX buffer");
     let started = rx.read(buffer);
     DMA_START.signal(None);
     let result = match started {
         Ok(mut input) => {
             let result = match start_amp(&mut input, &clocks, amp, &request, epoch).await {
                 Ok(()) => record(&mut input, &clocks, &mut mic.samples, epoch, &mut trace).await,
-                Err(reason) => Err(match reason {
-                    "muted" | "no RX frame before start deadline" => CaptureError::Abort(reason),
-                    _ => CaptureError::Other(reason),
-                }),
+                Err("muted") => Err(CaptureError::Abort("muted")),
+                // Without a frame before the start deadline, only this take is rejected.
+                Err(reason) => Err(CaptureError::Other(reason)),
             };
             amp.set_low();
             let (rx, buffer) = input.stop();
-            restore_rx(mic, rx, buffer, spare);
+            restore_rx(mic, rx, buffer);
             result
         }
         Err((err, rx, buffer)) => {
-            restore_rx(mic, rx, buffer, spare);
+            restore_rx(mic, rx, buffer);
             error!("NLMS: RX start failed: {err:?}");
             Err(CaptureError::Abort("RX start failed"))
         }
@@ -281,18 +272,26 @@ async fn capture_take(
     let tx_done = clocks.is_done();
     let (tx, pattern) = clocks.stop();
     mic.silence = Some(pattern);
-    let result = match result {
-        Ok(()) => confirm_stop(epoch).await,
-        err => err,
+    // Faults seen during the take are kept, whatever the outcome of the stop.
+    let seen = match result {
+        Err(CaptureError::Dma(seen)) => seen,
+        _ => Flags::NONE,
     };
-    let (outcome, flags) = match result {
-        Ok(()) => (Outcome::Complete, dma_flags(tx_done)),
-        Err(CaptureError::Other(reason)) => (Outcome::Rejected(reason), dma_flags(tx_done)),
-        Err(CaptureError::Dma(flags)) => (
-            Outcome::Rejected("DMA fault"),
-            flags.merge(dma_flags(tx_done)),
-        ),
-        Err(CaptureError::Abort(reason)) => (Outcome::Aborted(reason), dma_flags(tx_done)),
+    // Both links must park on every path, rejected and aborted takes included, before the take is
+    // logged or the next one starts. Only a complete take then checks for faults and mutes.
+    let parked = wait_parked().await;
+    let flags = seen.merge(dma_flags(tx_done));
+    let result = match (parked, result) {
+        (Err(stop), _) => Err(stop),
+        (Ok(()), Ok(())) => confirm_stop(epoch),
+        (Ok(()), Err(CaptureError::Dma(_))) => Err(CaptureError::Other("DMA fault")),
+        (Ok(()), err) => err,
+    };
+    let outcome = match result {
+        Ok(()) => Outcome::Complete,
+        Err(CaptureError::Other(reason)) => Outcome::Rejected(reason),
+        Err(CaptureError::Dma(_)) => Outcome::Rejected("DMA fault"),
+        Err(CaptureError::Abort(reason)) => Outcome::Aborted(reason),
     };
     (
         tx,
@@ -305,17 +304,12 @@ async fn capture_take(
     )
 }
 
-fn restore_rx(mic: &mut MicInput, rx: Rx, buffer: DmaRxStreamBuf, spare: Option<DmaRxStreamBuf>) {
-    match spare {
-        Some(narrow) => {
-            return_wide(buffer);
-            mic.rx = Some((rx, narrow));
-        }
-        None => mic.rx = Some((rx, buffer)),
-    }
+fn restore_rx(mic: &mut MicInput, rx: Rx, buffer: DmaRxStreamBuf) {
+    mic.rx = Some((rx, buffer));
 }
 
-async fn confirm_stop(epoch: u32) -> Result<(), CaptureError> {
+// Waits until both DMA links park. A link still busy after STALL aborts the campaign.
+async fn wait_parked() -> Result<(), CaptureError> {
     let deadline = Instant::now() + STALL;
     loop {
         let idle = dma_idle();
@@ -323,10 +317,14 @@ async fn confirm_stop(epoch: u32) -> Result<(), CaptureError> {
             return Err(CaptureError::Abort(STOP_TIMEOUT));
         }
         if idle == (true, true) {
-            break;
+            return Ok(());
         }
         Timer::after_millis(2).await;
     }
+}
+
+// Re-checks the faults and the mute once both links have parked. Only a complete take gets here.
+fn confirm_stop(epoch: u32) -> Result<(), CaptureError> {
     if rx_failed() || tx_failed() {
         return Err(CaptureError::Other("DMA fault after stop"));
     }
@@ -533,19 +531,4 @@ fn log_first_half(checks: &[nlms::MicCheck; 2]) {
             check.ac_rms, r, check.lag, check.clipped, check.status,
         );
     }
-}
-
-// The 64 KiB ring is a static buffer that exists once. Takes run one after another and every
-// lend is returned, so the macro runs only on the first C2 take.
-static WIDE_RX: Mutex<CriticalSectionRawMutex, RefCell<Option<DmaRxStreamBuf>>> =
-    Mutex::new(RefCell::new(None));
-
-fn lend_wide() -> DmaRxStreamBuf {
-    WIDE_RX
-        .lock(|slot| slot.borrow_mut().take())
-        .unwrap_or_else(|| dma_rx_stream_buffer!(WIDE_BYTES, DMA_CHUNK))
-}
-
-fn return_wide(buffer: DmaRxStreamBuf) {
-    WIDE_RX.lock(|slot| *slot.borrow_mut() = Some(buffer));
 }
