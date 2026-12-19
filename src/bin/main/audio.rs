@@ -71,6 +71,7 @@ const AUDIO_STACK_BYTES: usize = if cfg!(feature = "nlms") {
 };
 static AUDIO_STACK: ConstStaticCell<Stack<AUDIO_STACK_BYTES>> = ConstStaticCell::new(Stack::new());
 static AUDIO_EXECUTOR: StaticCell<Executor> = StaticCell::new();
+const AUDIO_PRIORITY: usize = 1;
 #[cfg(not(feature = "nlms"))]
 type QueuedPlayback = tone::PlaybackRequest;
 #[cfg(feature = "nlms")]
@@ -243,11 +244,13 @@ pub fn start(spawner: Spawner, i2s: I2s<'static, Blocking>, mics: bool, amp: Out
             return;
         }
     }
-    // Match Slint's RTOS priority so the scheduler can preempt a stalled HAL FIFO poll.
+    // The audio thread runs above Slint (priority 0), so its DMA rings are serviced while Slint
+    // renders or transfers a frame. It yields at every timer and DMA await. Trade-off: a HAL
+    // busy-wait that never ends would now freeze the screen.
     drop(
         ThreadSpawner::from_static(AUDIO_STACK.take())
             .with_pinned_to(Cpu::current())
-            .with_priority(0)
+            .with_priority(AUDIO_PRIORITY)
             .spawn(move || {
                 let i2s = i2s.into_async();
                 let tx = i2s.i2s_tx.build();
