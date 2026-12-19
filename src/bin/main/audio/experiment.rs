@@ -92,7 +92,7 @@ pub(super) async fn run(
         with_unmuted(epoch, || ()).ok_or(CaptureError::Other("muted"))
     });
     match result {
-        Ok(()) => report(&mic.samples),
+        Ok(()) => report(&mic.samples, request.level),
         Err(CaptureError::Other(reason)) => error!("NLMS: capture discarded: {reason}"),
         Err(CaptureError::Dma {
             tx_desc,
@@ -199,8 +199,8 @@ async fn record(
     }
 }
 
-fn report(data: &[u8]) {
-    let report = match nlms::analyze(data, || Instant::now().as_micros()) {
+fn report(data: &[u8], level: u8) {
+    let report = match nlms::analyze(data, level, || Instant::now().as_micros()) {
         Ok(report) => report,
         Err(fault) => {
             error!("NLMS: capture rejected: {fault:?}");
@@ -222,10 +222,18 @@ fn report(data: &[u8]) {
             slot.lag,
         );
     }
+    if let Some(a) = report.alignment {
+        info!(
+            "NLMS: digital TX level={level}/4 first half mic={} lag={} offset={} samples (mod 256)",
+            ['A', 'B'][a.mic],
+            a.lag,
+            a.offset()
+        );
+    }
     let (mics, timing) = match report.result {
         Ok(result) => result,
         Err(fault) => {
-            error!("NLMS: reference rejected: {fault:?}");
+            error!("NLMS: digital TX alignment rejected: {fault:?}");
             return;
         }
     };

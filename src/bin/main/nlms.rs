@@ -6,7 +6,8 @@ const TAPS: usize = 64;
 const MEASURE_FRAMES: usize = CAPTURE_FRAMES / 2;
 // A provisional 8-LSB AC RMS floor, to be checked on the board.
 const MIN_AC_RMS: i64 = 8;
-const REFERENCE: usize = 2;
+// Center the strongest path: the other microphone may lead or lag it.
+const PRE_ROLL: usize = TAPS / 2;
 
 pub fn probe(index: usize, level: u8) -> i16 {
     let mut x = (index % PROBE_FRAMES) as u32;
@@ -26,7 +27,6 @@ pub fn probe_frame(index: usize, level: u8) -> [u8; FRAME_BYTES] {
 pub enum Fault {
     Truncated,
     SilentReference,
-    ClippedReference,
     WeakReference,
 }
 
@@ -72,8 +72,21 @@ pub struct Timing {
     pub overruns: usize,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Alignment {
+    pub mic: usize,
+    pub lag: usize,
+}
+
+impl Alignment {
+    pub fn offset(self) -> usize {
+        (self.lag + PROBE_FRAMES - PRE_ROLL) % PROBE_FRAMES
+    }
+}
+
 #[derive(Debug)]
 pub struct Report {
+    pub alignment: Option<Alignment>,
     pub slots: [Slot; 4],
     pub result: Result<([Option<Energy>; 2], Timing), Fault>,
 }
@@ -82,7 +95,9 @@ fn samples(frame: &[u8]) -> [i16; 4] {
     core::array::from_fn(|i| i16::from_le_bytes([frame[i * 2], frame[i * 2 + 1]]))
 }
 
-fn inspect(data: &[u8]) -> ([Slot; 4], [bool; 4]) {
+// Process one half at a time so only one folding buffer is live on the audio stack.
+#[inline(never)]
+fn inspect(data: &[u8], level: u8) -> ([Slot; 4], [bool; 4]) {
     let mut slots = [Slot::default(); 4];
     let mut folded = [[0.0f32; PROBE_FRAMES]; 4];
     let mut sums = [0i64; 4];
@@ -90,18 +105,15 @@ fn inspect(data: &[u8]) -> ([Slot; 4], [bool; 4]) {
     for (index, frame) in data.chunks_exact(FRAME_BYTES).enumerate() {
         for (slot, pcm) in samples(frame).into_iter().enumerate() {
             slots[slot].observe(pcm);
-            if index >= MEASURE_FRAMES {
-                let value = i64::from(pcm);
-                folded[slot][index % PROBE_FRAMES] += f32::from(pcm);
-                sums[slot] += value;
-                squared[slot] += value * value;
-            }
+            let value = i64::from(pcm);
+            folded[slot][index % PROBE_FRAMES] += f32::from(pcm);
+            sums[slot] += value;
+            squared[slot] += value * value;
         }
     }
-    // Keep whole-capture peak and clipping, but assess signal and coherence on the dB window.
     const COUNT: i64 = MEASURE_FRAMES as i64;
     const MIN_AC: i64 = (COUNT * MIN_AC_RMS) * (COUNT * MIN_AC_RMS);
-    let mut pattern: [f32; PROBE_FRAMES] = core::array::from_fn(|i| f32::from(probe(i, 4)));
+    let mut pattern: [f32; PROBE_FRAMES] = core::array::from_fn(|i| f32::from(probe(i, level)));
     let mean = pattern.iter().sum::<f32>() / PROBE_FRAMES as f32;
     pattern.iter_mut().for_each(|x| *x -= mean);
     let pattern_energy =
@@ -142,16 +154,19 @@ fn correlate(
     }
 }
 
-fn check_reference(reference: Slot, has_signal: bool) -> Result<(), Fault> {
-    if reference.clipped != 0 {
-        Err(Fault::ClippedReference)
-    } else if !has_signal {
-        Err(Fault::SilentReference)
-    } else if reference.correlation.abs() < 0.36 {
-        Err(Fault::WeakReference)
-    } else {
-        Ok(())
+fn align(slots: &[Slot; 4], signal: [bool; 4]) -> Option<Alignment> {
+    let mut best = None;
+    let mut strongest = 0.0;
+    for mic in 0..2 {
+        let slot = slots[mic];
+        let score = slot.correlation.abs();
+        // The score is r squared; the minimum absolute correlation is 0.6.
+        if signal[mic] && slot.clipped == 0 && score >= 0.36 && score > strongest {
+            best = Some(Alignment { mic, lag: slot.lag });
+            strongest = score;
+        }
     }
+    best
 }
 
 struct Filter {
@@ -161,9 +176,9 @@ struct Filter {
 }
 
 impl Filter {
-    fn step(&mut self, input: [i16; 4]) -> [f32; 2] {
+    fn step(&mut self, input: [i16; 2], reference: i16) -> [f32; 2] {
         self.head = (self.head + TAPS - 1) % TAPS;
-        let reference = f32::from(input[REFERENCE]) / 32768.0;
+        let reference = f32::from(reference) / 32768.0;
         self.history[self.head] = reference;
         self.history[self.head + TAPS] = reference;
         let history = &self.history[self.head..][..TAPS];
@@ -192,6 +207,8 @@ impl Filter {
 fn filter(
     data: &[u8],
     mic_ok: [bool; 2],
+    level: u8,
+    offset: usize,
     mut now: impl FnMut() -> u64,
 ) -> ([Option<Energy>; 2], Timing) {
     let mut filter = Filter {
@@ -203,9 +220,10 @@ fn filter(
     let mut energy = [Energy::default(); 2];
     for (index, block) in data.chunks_exact(FRAME_BYTES * BLOCK_FRAMES).enumerate() {
         let start = now();
-        for frame in block.chunks_exact(FRAME_BYTES) {
+        for (i, frame) in block.chunks_exact(FRAME_BYTES).enumerate() {
             let input = samples(frame);
-            let residual = filter.step(input);
+            let phase = index * BLOCK_FRAMES + i + PROBE_FRAMES - offset;
+            let residual = filter.step([input[0], input[1]], probe(phase, level));
             if index >= MEASURE_FRAMES / BLOCK_FRAMES {
                 for mic in 0..2 {
                     let raw = f32::from(input[mic]) / 32768.0;
@@ -224,15 +242,30 @@ fn filter(
     (mics, timing)
 }
 
-pub fn analyze(data: &[u8], now: impl FnMut() -> u64) -> Result<Report, Fault> {
+pub fn analyze(data: &[u8], level: u8, now: impl FnMut() -> u64) -> Result<Report, Fault> {
     if data.len() != CAPTURE_FRAMES * FRAME_BYTES {
         return Err(Fault::Truncated);
     }
-    let (slots, has_signal) = inspect(data);
+    if level == 0 {
+        return Err(Fault::SilentReference);
+    }
+    let (training, measurement) = data.split_at(MEASURE_FRAMES * FRAME_BYTES);
+    let (first, first_signal) = inspect(training, level);
+    let alignment = align(&first, first_signal);
+    let (mut slots, has_signal) = inspect(measurement, level);
+    for (slot, earlier) in slots.iter_mut().zip(first) {
+        slot.peak = slot.peak.max(earlier.peak);
+        slot.clipped += earlier.clipped;
+    }
     let mic_ok = core::array::from_fn(|i| has_signal[i] && slots[i].clipped == 0);
-    let result = check_reference(slots[REFERENCE], has_signal[REFERENCE])
-        .map(|()| filter(data, mic_ok, now));
-    Ok(Report { slots, result })
+    let result = alignment
+        .ok_or(Fault::WeakReference)
+        .map(|a| filter(data, mic_ok, level, a.offset(), now));
+    Ok(Report {
+        slots,
+        alignment,
+        result,
+    })
 }
 
 #[cfg(test)]
@@ -289,13 +322,64 @@ mod test {
     }
 
     #[test]
-    fn disappearing_reference_invalidates_evaluation() {
-        let mut data = capture(1, 0);
-        for f in data[40960..].chunks_exact_mut(8) {
-            f[4..6].fill(0);
+    fn digital_reference_ignores_slot_three() {
+        for third in [0i16, i16::MIN] {
+            let mut data = capture(1, 0);
+            for (i, f) in data.chunks_exact_mut(8).enumerate() {
+                f[..2].copy_from_slice(&probe(i + 3, 1).to_le_bytes());
+                f[2..4].copy_from_slice(&(-probe(i + 1, 1)).to_le_bytes());
+                f[4..6].copy_from_slice(&third.to_le_bytes());
+            }
+            let report = analyze(&data, 1, || 0).unwrap();
+            assert_eq!(report.alignment.unwrap().lag, 253);
+            let (mics, timing) = report.result.expect("slot 3 is diagnostic only");
+            assert_eq!(timing.blocks, 64);
+            for energy in mics.map(Option::unwrap) {
+                assert!(energy.raw > 100.0 * energy.residual);
+            }
         }
-        let report = analyze(&data, || 0).unwrap();
-        assert_eq!(report.result.unwrap_err(), Fault::SilentReference);
+    }
+
+    #[test]
+    fn alignment_does_not_peek_at_measurement_window() {
+        let mut data = capture(1, 0);
+        let (first, last) = data.split_at_mut(40960);
+        for (i, f) in first.chunks_exact_mut(8).enumerate() {
+            f[..2].fill(0);
+            f[2..4].copy_from_slice(&(-probe(i + 233, 4)).to_le_bytes());
+        }
+        for (i, f) in last.chunks_exact_mut(8).enumerate() {
+            f[2..4].copy_from_slice(&probe(i + 156, 4).to_le_bytes());
+        }
+        let report = analyze(&data, 4, || 0).unwrap();
+        let alignment = report.alignment.unwrap();
+        assert_eq!((alignment.mic, alignment.lag), (1, 23));
+        assert_eq!(report.slots[1].lag, 100);
+        assert_eq!(alignment.offset(), 247);
+    }
+
+    #[test]
+    fn either_mic_can_lead_by_24_samples_across_the_wrap() {
+        for second in [21usize, 229] {
+            let mut data = capture(1, 0);
+            for (i, f) in data.chunks_exact_mut(8).enumerate() {
+                f[..2].copy_from_slice(&probe(i + 3, 4).to_le_bytes());
+                let b = probe(i + 256 - second, 4) / 2 + if i % 2 == 0 { 30 } else { -30 };
+                f[2..4].copy_from_slice(&b.to_le_bytes());
+            }
+            let report = analyze(&data, 4, || 0).unwrap();
+            assert_eq!(report.alignment.unwrap().mic, 0);
+            let b = report.result.unwrap().0[1].unwrap();
+            assert!(b.attenuation_ratio().unwrap() > 100.0);
+        }
+    }
+
+    #[test]
+    fn digital_zero_does_not_run_filter() {
+        assert_eq!(
+            analyze(&capture(1, 0), 0, || panic!()).unwrap_err(),
+            Fault::SilentReference
+        );
     }
 
     #[test]
@@ -305,7 +389,7 @@ mod test {
             f[..2].copy_from_slice(&1024i16.to_le_bytes());
             f[2..4].copy_from_slice(&((i % 2) as i16).to_le_bytes());
         }
-        let (mics, _) = analyze(&data, || 0).unwrap().result.unwrap();
+        let (mics, _) = analyze(&data, 4, || 0).unwrap().result.unwrap();
         assert_eq!(mics, [None, None]);
     }
 
@@ -317,7 +401,7 @@ mod test {
             f[..2].copy_from_slice(&a.to_le_bytes());
             f[2..4].copy_from_slice(&(a / 2).to_le_bytes());
         }
-        let report = analyze(&data, || 0).unwrap();
+        let report = analyze(&data, 4, || 0).unwrap();
         assert_eq!(report.slots[2].lag, 0);
         assert!(report.slots[2].correlation > 0.999);
         let ([a, b], timing) = report.result.unwrap();
@@ -333,11 +417,11 @@ mod test {
             coefficients: [[0.; 64]; 2],
             head: 0,
         };
-        assert_eq!(filter.step([8192, -16384, 16384, 0]), [0.25, -0.5]);
+        assert_eq!(filter.step([8192, -16384], 16384), [0.25, -0.5]);
         assert!((filter.coefficients[0][0] - 0.25).abs() < 1e-6);
         assert!((filter.coefficients[1][0] + 0.5).abs() < 1e-6);
         filter.coefficients[0][1] = 0.75;
-        assert_eq!(filter.step([0, 0, 0, 0]), [-0.375, 0.0]);
+        assert_eq!(filter.step([0, 0], 0), [-0.375, 0.0]);
     }
 
     #[test]
@@ -354,13 +438,13 @@ mod test {
     #[test]
     fn inverted_echo() {
         let data = capture(-1, 19);
-        let report = analyze(&data, || 0).expect("complete take");
+        let report = analyze(&data, 4, || 0).expect("complete take");
         assert!(report.slots[2].correlation < -0.9);
         assert_eq!(report.slots[2].lag, 19);
-        let (mics, _) = report.result.expect("reference is present");
+        let (mics, _) = report.result.as_ref().expect("reference is present");
         for mic in mics {
             let mic = mic.expect("microphone is usable");
-            assert!(mic.raw > 100.0 * mic.residual);
+            assert!(mic.raw > 100.0 * mic.residual, "{report:?}");
         }
     }
 
@@ -368,7 +452,7 @@ mod test {
     fn timing_uses_joint_blocks() {
         let data = capture(1, 8);
         let mut next = 0u64;
-        let report = analyze(&data, || {
+        let report = analyze(&data, 4, || {
             next += 10_000;
             next
         })
@@ -382,21 +466,16 @@ mod test {
 
     #[test]
     fn invalid_inputs() {
-        assert_eq!(analyze(&[0u8; 7], || 0).unwrap_err(), Fault::Truncated);
-        assert_eq!(analyze(&[0u8; 8], || 0).unwrap_err(), Fault::Truncated);
+        assert_eq!(analyze(&[0u8; 7], 4, || 0).unwrap_err(), Fault::Truncated);
+        assert_eq!(analyze(&[0u8; 8], 4, || 0).unwrap_err(), Fault::Truncated);
         let silent = capture(0, 0);
         assert_eq!(
-            analyze(&silent, || panic!("no filtering"))
+            analyze(&silent, 4, || panic!("no filtering"))
                 .unwrap()
                 .result
                 .unwrap_err(),
-            Fault::SilentReference
+            Fault::WeakReference
         );
-        let mut clipped = capture(1, 8);
-        clipped[4..6].copy_from_slice(&i16::MIN.to_le_bytes());
-        let report = analyze(&clipped, || panic!("no filtering")).unwrap();
-        assert_eq!(report.slots[2].peak, 32768);
-        assert_eq!(report.result.unwrap_err(), Fault::ClippedReference);
     }
 
     #[test]
@@ -406,20 +485,20 @@ mod test {
             frame[..2].fill(0);
         }
         data[2..4].copy_from_slice(&i16::MAX.to_le_bytes());
-        let (mics, _) = analyze(&data, || 0).unwrap().result.unwrap();
-        assert_eq!(mics, [None, None]);
+        let report = analyze(&data, 4, || panic!()).unwrap();
+        assert_eq!(report.result.unwrap_err(), Fault::WeakReference);
     }
 
     #[test]
-    fn uncorrelated_reference_is_rejected() {
+    fn uncorrelated_mics_cannot_align_even_with_a_good_third_slot() {
         let mut data = capture(1, 8);
         for frame in 0..CAPTURE_FRAMES {
             let value: i16 = if frame % 2 == 0 { 1000 } else { -1000 };
-            data[frame * 8 + 4..frame * 8 + 6].copy_from_slice(&value.to_le_bytes());
+            data[frame * 8..frame * 8 + 2].copy_from_slice(&value.to_le_bytes());
+            data[frame * 8 + 2..frame * 8 + 4].fill(0);
         }
-        // Frames stay patterned, but the slot carries no probe waveform.
         assert_eq!(
-            analyze(&data, || panic!("no filtering"))
+            analyze(&data, 4, || panic!("no filtering"))
                 .unwrap()
                 .result
                 .unwrap_err(),
