@@ -14,10 +14,6 @@ pub enum Failure {
     Dhcp,
     /// The HTTPS time request failed. The link stays up.
     Time,
-    /// A command arrived while another one ran. Kept for the screen's message.
-    Busy,
-    /// The network uses a security mode that esp-radio cannot join.
-    Unsupported,
 }
 
 /// What the status line shows.
@@ -45,7 +41,8 @@ pub enum Event {
     Boot { saved: bool },
     /// The screen sent a command.
     Command(Kind),
-    /// The screen asked for a network whose security mode cannot be joined.
+    /// The screen asked for a network whose security mode cannot be joined. The phase does not
+    /// change, so a retry or refresh timer that is already armed still fires.
     Unsupported,
     /// Association and DHCP finished: the link has an address.
     IpUp,
@@ -116,7 +113,7 @@ impl Phase {
     ///
     /// While an attempt runs, a command is refused: the phase and the effect stay as they are.
     pub fn next(self, event: Event) -> (Phase, Option<Effect>) {
-        if self.busy() && matches!(event, Event::Command(_) | Event::Unsupported) {
+        if self.busy() && matches!(event, Event::Command(_)) {
             return (self, None);
         }
         match event {
@@ -134,13 +131,7 @@ impl Phase {
                 Some(Effect::Connect { screen: true }),
             ),
             Event::Command(Kind::Forget) => (Phase::Unconfigured, Some(Effect::Erase)),
-            Event::Unsupported => (
-                Phase::Failed {
-                    failure: Failure::Unsupported,
-                    saved: self.saved(),
-                },
-                None,
-            ),
+            Event::Unsupported => (self, None),
             Event::IpUp => match self {
                 Phase::Connecting { screen: true, .. } => (Phase::Fetching, Some(Effect::Save)),
                 Phase::Connecting { screen: false, .. } => {
@@ -443,25 +434,48 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_keeps_record() {
-        let (phase, effect) = Phase::Ready.next(Event::Unsupported);
+    fn unsupported_keeps_phase() {
+        // A refused network changes no phase, so `set_phase` keeps the timer already armed.
+        let waiting = Phase::Failed {
+            failure: Failure::Dhcp,
+            saved: true,
+        };
+        assert_eq!(waiting.next(Event::Unsupported), (waiting, None));
+        assert_eq!(Phase::Ready.next(Event::Unsupported), (Phase::Ready, None));
+        let time = Phase::Failed {
+            failure: Failure::Time,
+            saved: true,
+        };
+        assert_eq!(time.next(Event::Unsupported), (time, None));
+        let attempt = Phase::Connecting {
+            screen: true,
+            saved: true,
+        };
+        assert_eq!(attempt.next(Event::Unsupported), (attempt, None));
         assert_eq!(
-            phase,
-            Phase::Failed {
-                failure: Failure::Unsupported,
-                saved: true
-            }
+            Phase::Unconfigured.next(Event::Unsupported),
+            (Phase::Unconfigured, None)
         );
-        assert_eq!(effect, None);
-        let (phase, effect) = Phase::Unconfigured.next(Event::Unsupported);
+
+        // The timers armed before the refusal still lead to their next step.
         assert_eq!(
-            phase,
-            Phase::Failed {
-                failure: Failure::Unsupported,
-                saved: false
-            }
+            waiting.next(Event::Timer),
+            (
+                Phase::Connecting {
+                    screen: false,
+                    saved: true
+                },
+                Some(Effect::Connect { screen: false })
+            )
         );
-        assert_eq!(effect, None);
+        assert_eq!(
+            Phase::Ready.next(Event::Timer),
+            (Phase::Fetching, Some(Effect::FetchTime))
+        );
+        assert_eq!(
+            time.next(Event::Timer),
+            (Phase::Fetching, Some(Effect::FetchTime))
+        );
     }
 
     #[test]

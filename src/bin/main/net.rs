@@ -76,9 +76,10 @@ static SCAN: Mutex<CriticalSectionRawMutex, Cell<Option<ScanResult>>> = Mutex::n
 static RESOURCES: StaticCell<StackResources<SOCKETS>> = StaticCell::new();
 
 /// Asks the control task to run `command`. Returns `false` and changes nothing when a command is
-/// already queued or running, when an attempt is in progress, or when the radio is not running.
+/// already queued or running, when an attempt is in progress, when the radio is not running, or
+/// when the network's security mode cannot be joined.
 pub fn request(command: Command) -> bool {
-    if !RUNNING.load(Ordering::Relaxed) {
+    if !RUNNING.load(Ordering::Relaxed) || !joinable(&command) {
         return false;
     }
     let accepted = BUSY.lock(|busy| {
@@ -96,6 +97,14 @@ pub fn request(command: Command) -> bool {
     }
     BUSY.lock(|busy| busy.set(false));
     false
+}
+
+/// False for a connect request whose security mode cannot be joined. Scans and forgets always pass.
+fn joinable(command: &Command) -> bool {
+    match command {
+        Command::Connect(_, auth) => !matches!(auth, Auth::Wpa3 | Auth::Unsupported),
+        Command::Scan | Command::Forget => true,
+    }
 }
 
 /// Status line for the screen, read without waiting.
