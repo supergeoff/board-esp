@@ -99,7 +99,8 @@ impl Store {
         })
     }
 
-    /// Returns the stored credentials, or `None` when nothing usable is stored.
+    /// Returns the stored credentials, or `None` when nothing usable is stored. A partition that
+    /// holds another layout is erased, so that a later save can write.
     pub async fn load(&mut self) -> Option<Credentials> {
         match self.map.fetch_item(&mut self.buffer, &KEY).await {
             Ok(Some(record)) => {
@@ -112,20 +113,31 @@ impl Store {
             Ok(None) => None,
             Err(err) => {
                 log_error("load", &err);
+                if is_foreign(&err) {
+                    self.reclaim().await;
+                }
                 None
             }
         }
     }
 
-    /// Replaces the stored credentials. Returns `false` when the flash write failed.
+    /// Replaces the stored credentials. Returns `false` when the flash write failed. A partition
+    /// that holds another layout is erased first, and the write is tried once more.
     pub async fn save(&mut self, credentials: &Credentials) -> bool {
         let mut record = [0; RECORD_BYTES];
         let len = credentials.encode(&mut record);
-        match self
-            .map
-            .store_item(&mut self.buffer, &KEY, &&record[..len])
-            .await
-        {
+        let item = &&record[..len];
+        let result = match self.map.store_item(&mut self.buffer, &KEY, item).await {
+            Err(err) if is_foreign(&err) => {
+                log_error("save", &err);
+                if !self.reclaim().await {
+                    return false;
+                }
+                self.map.store_item(&mut self.buffer, &KEY, item).await
+            }
+            result => result,
+        };
+        match result {
             Ok(()) => true,
             Err(err) => {
                 log_error("save", &err);
@@ -144,6 +156,29 @@ impl Store {
             }
         }
     }
+
+    /// Erases the whole `nvs` partition. Returns `true` when the erase succeeded.
+    async fn reclaim(&mut self) -> bool {
+        match self.map.erase_all().await {
+            Ok(()) => {
+                warn!("Store: nvs partition erased to clear its unreadable layout");
+                true
+            }
+            Err(err) => {
+                log_error("erase", &err);
+                false
+            }
+        }
+    }
+}
+
+/// True for the errors that mean the partition holds a layout this code does not read. Any other
+/// error, such as a flash failure, leaves the partition alone so that a good record survives.
+fn is_foreign<S>(err: &StorageError<S>) -> bool {
+    matches!(
+        err,
+        StorageError::Corrupted { .. } | StorageError::LogicBug { .. }
+    )
 }
 
 fn log_error<S>(operation: &str, err: &StorageError<S>) {
