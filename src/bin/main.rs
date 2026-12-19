@@ -66,12 +66,16 @@ mod axp2101;
 mod board_bus;
 #[path = "main/button.rs"]
 mod button;
+#[path = "main/clock.rs"]
+mod clock;
 #[path = "main/credentials.rs"]
 mod credentials;
 #[path = "main/frame_stats.rs"]
 mod frame_stats;
 #[path = "main/framebuffer.rs"]
 mod framebuffer;
+#[path = "main/https_time.rs"]
+mod https_time;
 #[path = "main/mic.rs"]
 mod mic;
 #[cfg(feature = "nlms")]
