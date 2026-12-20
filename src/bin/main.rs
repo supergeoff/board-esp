@@ -800,7 +800,8 @@ impl UpdateView {
 
     /// « Installer » is enabled when a newer release exists and no step of the update runs.
     fn installable(&self) -> bool {
-        ota_logic::installable(self.available.is_some(), self.state())
+        // No self-test pending flag yet: the running image is never taken as waiting.
+        ota_logic::installable(self.available.is_some(), self.state(), false)
     }
 }
 

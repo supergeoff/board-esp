@@ -367,6 +367,8 @@ impl Control {
             Instant::now().as_micros(),
             self.deadline.map(|at| at.as_micros()),
             self.verify_by.map(|at| at.as_micros()),
+            // No postponed update check yet, so no retry instant wakes the task.
+            None,
         )
         .map(Instant::from_micros)
     }
@@ -397,7 +399,8 @@ impl Control {
             TOUCH_READY.load(Ordering::Relaxed),
             self.phase == Phase::Ready,
             Instant::now().as_secs(),
-            self.checked,
+            // A check that ran is never repeated: `u64::MAX` seconds are never reached.
+            self.checked.then_some(u64::MAX),
         );
         if let Some(valid) = step.confirm {
             let written = ota::confirm(self.store, valid);

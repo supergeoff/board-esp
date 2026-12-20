@@ -1,7 +1,21 @@
 //! Decisions of the OTA updater: what the firmware reports at boot, the verdict of its self-test,
-//! the check of an ESP image header, and the byte counter of a download.
+//! the check of an ESP image header, the version of an image, and the byte counter of a download.
 //!
 //! This file uses `core` only, so `rustc --test` runs its tests on the Mac. `ota.rs` uses it.
+
+// The firmware takes the version reader from the crate root. The host tests compile this file on
+// its own, so they load the same file here.
+#[cfg(not(test))]
+use crate::digits::version_triplet;
+#[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "digits.rs holds readers that this file does not use"
+)]
+#[path = "digits.rs"]
+mod digits;
+#[cfg(test)]
+use digits::version_triplet;
 
 /// First byte of every ESP image.
 const MAGIC: u8 = 0xE9;
@@ -14,6 +28,9 @@ const CHIP_ESP32S3: u16 = 9;
 
 /// Seconds that the new firmware has to pass its self-test before it is declared invalid.
 pub const VERIFY_SECS: u64 = 90;
+
+/// Seconds to wait before a failed update check is tried again.
+pub const CHECK_RETRY_SECS: u64 = 600;
 
 /// State of an OTA slot. `ota.rs` maps `esp_bootloader_esp_idf::ota::OtaImageState` to these
 /// variants, and maps the absence of OTA data to `Blank`.
@@ -105,6 +122,8 @@ pub enum UpdateState {
     Verifying,
     Restarting,
     Failed(UpdateFailure),
+    /// The release of this version was rolled back, so the update screen does not offer it.
+    Rejected((u16, u16, u16)),
 }
 
 /// Longest line of the update screen, in bytes. Every text of this module fits.
@@ -154,6 +173,15 @@ impl Text {
         self.push_bytes(&digits[at..]);
     }
 
+    /// Appends `version` as `major.minor.patch`.
+    fn push_version(&mut self, (major, minor, patch): (u16, u16, u16)) {
+        self.push_number(u32::from(major));
+        self.push_str(".");
+        self.push_number(u32::from(minor));
+        self.push_str(".");
+        self.push_number(u32::from(patch));
+    }
+
     /// The text of the line. Only whole UTF-8 texts are pushed, so the bytes are UTF-8.
     pub fn as_str(&self) -> &str {
         core::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
@@ -161,19 +189,21 @@ impl Text {
 }
 
 /// Text of the « Dernière version » line. `latest` is the version of a newer release, as
-/// `(major, minor, patch)`. Without one, the text follows the stage of the update.
+/// `(major, minor, patch)`. A `Rejected` update names its cancelled version instead, whatever
+/// `latest` holds. Without one, the text follows the stage of the update.
 pub fn latest_line(latest: Option<(u16, u16, u16)>, state: UpdateState) -> Text {
     let mut line = Text::new();
-    match latest {
-        Some((major, minor, patch)) => {
-            line.push_str("Dernière version ");
-            line.push_number(u32::from(major));
-            line.push_str(".");
-            line.push_number(u32::from(minor));
-            line.push_str(".");
-            line.push_number(u32::from(patch));
+    match (latest, state) {
+        (_, UpdateState::Rejected(version)) => {
+            line.push_str("Version ");
+            line.push_version(version);
+            line.push_str(" annulée");
         }
-        None => line.push_str(match state {
+        (Some(version), _) => {
+            line.push_str("Dernière version ");
+            line.push_version(version);
+        }
+        (None, _) => line.push_str(match state {
             UpdateState::UpToDate => "À jour",
             UpdateState::Checking => "Recherche…",
             UpdateState::Idle => "Non recherchée",
@@ -209,21 +239,25 @@ pub fn progress_line(state: UpdateState) -> (Text, bool) {
         UpdateState::Idle
         | UpdateState::Checking
         | UpdateState::UpToDate
-        | UpdateState::Available => false,
+        | UpdateState::Available
+        | UpdateState::Rejected(_) => false,
     };
     (line, failed)
 }
 
-/// « Installer » is enabled when a newer release exists and no step of the update runs. `newer`
-/// tells whether such a release exists.
-pub fn installable(newer: bool, state: UpdateState) -> bool {
+/// « Installer » is enabled when a newer release exists, the release is not rejected, no step of
+/// the update runs, and the running image is not waiting for its self-test. `newer` tells whether
+/// such a release exists, and `pending` tells whether the running image waits for its self-test.
+pub fn installable(newer: bool, state: UpdateState, pending: bool) -> bool {
     newer
+        && !pending
         && !matches!(
             state,
             UpdateState::Checking
                 | UpdateState::Downloading(_)
                 | UpdateState::Verifying
                 | UpdateState::Restarting
+                | UpdateState::Rejected(_)
         )
 }
 
@@ -264,10 +298,11 @@ pub struct Step {
 
 /// Decides what a wake-up of the control task does. `waiting` tells whether the self-test waits
 /// for its verdict, and `screen`, `touch` and `time` tell whether each check passed. `elapsed_secs`
-/// counts the seconds since boot, and `checked` tells whether the first update check of the boot
-/// has run already. `passed` tells whether the verdict was `Valid` once already: a confirmation
-/// whose write failed is then retried as `Valid`, even if a check has dropped since (the network
-/// time leaves `Ready` on a lost link or a time refresh).
+/// counts the seconds since boot. `check_at` is the second from which the update check may run:
+/// `None` lets it run at once, and a later second postpones it until that second is reached.
+/// `passed` tells whether the verdict was `Valid` once already: a confirmation whose write failed
+/// is then retried as `Valid`, even if a check has dropped since (the network time leaves `Ready`
+/// on a lost link or a time refresh).
 pub fn self_test_step(
     waiting: bool,
     passed: bool,
@@ -275,7 +310,7 @@ pub fn self_test_step(
     touch: bool,
     time: bool,
     elapsed_secs: u64,
-    checked: bool,
+    check_at: Option<u64>,
 ) -> Step {
     let outcome = if passed {
         Verdict::Valid
@@ -287,9 +322,13 @@ pub fn self_test_step(
         (true, Verdict::Invalid) => Some(false),
         _ => None,
     };
+    let check_reached = match check_at {
+        None => true,
+        Some(at) => elapsed_secs >= at,
+    };
     Step {
         confirm,
-        check: time && !checked,
+        check: time && check_reached,
     }
 }
 
@@ -300,8 +339,15 @@ pub const VERDICT_POLL_US: u64 = 1_000_000;
 /// current time, `deadline` the phase timer and `verify_by` the self-test deadline, when they are
 /// set. While the self-test waits, the task also wakes every `VERDICT_POLL_US`, so that its verdict
 /// follows the checks. Once the self-test deadline has passed (a confirmation is being retried),
-/// the task still wakes only every `VERDICT_POLL_US`, never in a busy loop.
-pub fn wake_at(now: u64, deadline: Option<u64>, verify_by: Option<u64>) -> Option<u64> {
+/// the task still wakes only every `VERDICT_POLL_US`, never in a busy loop. A `check_at` in the
+/// future, in microseconds too, is a wake-up of its own, so that a postponed update check runs on
+/// time. A `check_at` that has passed adds nothing.
+pub fn wake_at(
+    now: u64,
+    deadline: Option<u64>,
+    verify_by: Option<u64>,
+    check_at: Option<u64>,
+) -> Option<u64> {
     let next_poll = now.saturating_add(VERDICT_POLL_US);
     let poll = verify_by.map(|at| {
         if at > now {
@@ -310,7 +356,8 @@ pub fn wake_at(now: u64, deadline: Option<u64>, verify_by: Option<u64>) -> Optio
             next_poll
         }
     });
-    [deadline, poll].into_iter().flatten().min()
+    let check = check_at.filter(|&at| at > now);
+    [deadline, poll, check].into_iter().flatten().min()
 }
 
 /// Why an image cannot be written to a slot.
@@ -342,6 +389,36 @@ pub fn check_header(first: &[u8], size: u32, slot: u32) -> Result<(), ImageError
         return Err(ImageError::Chip);
     }
     Ok(())
+}
+
+/// Offset of the `esp_app_desc_t` in an ESP image: the 24-byte image header, then the 8-byte header
+/// of the first segment.
+const APP_DESC: usize = 0x20;
+
+/// Magic word that starts the `esp_app_desc_t`. It is stored little-endian.
+const APP_DESC_MAGIC: u32 = 0xABCD_5432;
+
+/// Offset of the version inside the `esp_app_desc_t`: after the magic word, the secure version and
+/// two reserved words.
+const APP_DESC_VERSION: usize = APP_DESC + 16;
+
+/// Size of the version field of the `esp_app_desc_t`, a C string of up to 32 bytes.
+const APP_DESC_VERSION_LEN: usize = 32;
+
+/// Reads the version of an ESP image from its application descriptor, as `(major, minor, patch)`.
+/// Returns `None` when the image is too short, when the magic word differs, or when the version is
+/// not `x.y.z`. The version is a C string, so its text ends at the first NUL byte.
+pub fn app_version(image: &[u8]) -> Option<(u16, u16, u16)> {
+    let magic = image.get(APP_DESC..APP_DESC + 4)?;
+    if u32::from_le_bytes(magic.try_into().ok()?) != APP_DESC_MAGIC {
+        return None;
+    }
+    let field = image.get(APP_DESC_VERSION..APP_DESC_VERSION + APP_DESC_VERSION_LEN)?;
+    let end = field
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(field.len());
+    version_triplet(&field[..end])
 }
 
 /// Why a download does not match the image that the release announces.
@@ -574,18 +651,27 @@ mod tests {
 
     #[test]
     fn installable_rule() {
-        assert!(installable(true, UpdateState::Idle));
-        assert!(installable(true, UpdateState::Available));
-        assert!(installable(true, UpdateState::UpToDate));
+        assert!(installable(true, UpdateState::Idle, false));
+        assert!(installable(true, UpdateState::Available, false));
+        assert!(installable(true, UpdateState::UpToDate, false));
         assert!(installable(
             true,
-            UpdateState::Failed(UpdateFailure::Network)
+            UpdateState::Failed(UpdateFailure::Network),
+            false
         ));
-        assert!(!installable(false, UpdateState::Idle));
-        assert!(!installable(true, UpdateState::Checking));
-        assert!(!installable(true, UpdateState::Downloading(42)));
-        assert!(!installable(true, UpdateState::Verifying));
-        assert!(!installable(true, UpdateState::Restarting));
+        assert!(!installable(false, UpdateState::Idle, false));
+        assert!(!installable(true, UpdateState::Checking, false));
+        assert!(!installable(true, UpdateState::Downloading(42), false));
+        assert!(!installable(true, UpdateState::Verifying, false));
+        assert!(!installable(true, UpdateState::Restarting, false));
+    }
+
+    #[test]
+    fn installable_refused_while_pending() {
+        // The running image waits for its self-test, so no new image may replace it yet.
+        assert!(!installable(true, UpdateState::Idle, true));
+        assert!(!installable(true, UpdateState::Available, true));
+        assert!(installable(true, UpdateState::Idle, false));
     }
 
     #[test]
@@ -663,21 +749,21 @@ mod tests {
     fn self_test_step_rules() {
         // No self-test: no verdict, and the first update check starts with the network time.
         assert_eq!(
-            self_test_step(false, false, true, true, true, 5, false),
+            self_test_step(false, false, true, true, true, 5, None),
             Step {
                 confirm: None,
                 check: true
             }
         );
         assert_eq!(
-            self_test_step(false, false, true, true, true, 5, true),
+            self_test_step(false, false, true, true, true, 5, Some(u64::MAX)),
             Step {
                 confirm: None,
                 check: false
             }
         );
         assert_eq!(
-            self_test_step(false, false, false, false, false, 200, false),
+            self_test_step(false, false, false, false, false, 200, None),
             Step {
                 confirm: None,
                 check: false
@@ -685,7 +771,7 @@ mod tests {
         );
         // Waiting, every check passes: the image is confirmed.
         assert_eq!(
-            self_test_step(true, false, true, true, true, 5, false),
+            self_test_step(true, false, true, true, true, 5, None),
             Step {
                 confirm: Some(true),
                 check: true
@@ -693,14 +779,14 @@ mod tests {
         );
         // Waiting, a check is missing: the verdict waits until the time is over, then rejects.
         assert_eq!(
-            self_test_step(true, false, true, false, true, 89, true),
+            self_test_step(true, false, true, false, true, 89, Some(u64::MAX)),
             Step {
                 confirm: None,
                 check: false
             }
         );
         assert_eq!(
-            self_test_step(true, false, true, false, true, 90, true),
+            self_test_step(true, false, true, false, true, 90, Some(u64::MAX)),
             Step {
                 confirm: Some(false),
                 check: false
@@ -708,7 +794,7 @@ mod tests {
         );
         // Without the network time, the update check does not start.
         assert_eq!(
-            self_test_step(true, false, true, true, false, 10, false),
+            self_test_step(true, false, true, true, false, 10, None),
             Step {
                 confirm: None,
                 check: false
@@ -717,7 +803,7 @@ mod tests {
         // A verdict that was Valid once is retried as Valid after the deadline, even when the
         // network time has dropped since, and never turns into Invalid.
         assert_eq!(
-            self_test_step(true, true, true, true, false, 200, true),
+            self_test_step(true, true, true, true, false, 200, Some(u64::MAX)),
             Step {
                 confirm: Some(true),
                 check: false
@@ -725,7 +811,7 @@ mod tests {
         );
         // Without a waiting self-test, `passed` changes nothing.
         assert_eq!(
-            self_test_step(false, true, true, true, true, 5, true),
+            self_test_step(false, true, true, true, true, 5, Some(u64::MAX)),
             Step {
                 confirm: None,
                 check: false
@@ -735,26 +821,86 @@ mod tests {
 
     #[test]
     fn wake_at_rules() {
-        assert_eq!(wake_at(0, None, None), None);
-        assert_eq!(wake_at(10, Some(30), None), Some(30));
+        assert_eq!(wake_at(0, None, None, None), None);
+        assert_eq!(wake_at(10, Some(30), None, None), Some(30));
         // While the self-test waits, the task wakes each second, or at its deadline when that is first.
-        assert_eq!(wake_at(0, None, Some(90_000_000)), Some(VERDICT_POLL_US));
-        assert_eq!(wake_at(0, None, Some(500_000)), Some(500_000));
-        assert_eq!(wake_at(0, Some(200_000), Some(90_000_000)), Some(200_000));
         assert_eq!(
-            wake_at(0, Some(3_000_000), Some(90_000_000)),
+            wake_at(0, None, Some(90_000_000), None),
+            Some(VERDICT_POLL_US)
+        );
+        assert_eq!(wake_at(0, None, Some(500_000), None), Some(500_000));
+        assert_eq!(
+            wake_at(0, Some(200_000), Some(90_000_000), None),
+            Some(200_000)
+        );
+        assert_eq!(
+            wake_at(0, Some(3_000_000), Some(90_000_000), None),
             Some(VERDICT_POLL_US)
         );
         // Once the deadline has passed, a retried confirmation waits one poll interval.
         assert_eq!(
-            wake_at(95_000_000, None, Some(90_000_000)),
+            wake_at(95_000_000, None, Some(90_000_000), None),
             Some(95_000_000 + VERDICT_POLL_US)
         );
         assert_eq!(
-            wake_at(90_000_000, None, Some(90_000_000)),
+            wake_at(90_000_000, None, Some(90_000_000), None),
             Some(90_000_000 + VERDICT_POLL_US)
         );
-        assert_eq!(wake_at(u64::MAX - 1, None, Some(u64::MAX)), Some(u64::MAX));
+        assert_eq!(
+            wake_at(u64::MAX - 1, None, Some(u64::MAX), None),
+            Some(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn wake_at_includes_the_check_retry() {
+        // A postponed check wakes the task at its retry instant, in microseconds.
+        assert_eq!(wake_at(0, None, None, Some(600_000_000)), Some(600_000_000));
+        assert_eq!(wake_at(0, Some(30), None, Some(600_000_000)), Some(30));
+        assert_eq!(
+            wake_at(0, None, Some(90_000_000), Some(600_000_000)),
+            Some(VERDICT_POLL_US)
+        );
+        // A retry instant that has already passed adds no wake-up of its own.
+        assert_eq!(wake_at(700_000_000, None, None, Some(600_000_000)), None);
+    }
+
+    #[test]
+    fn check_retry_is_ten_minutes() {
+        assert_eq!(CHECK_RETRY_SECS, 600);
+    }
+
+    #[test]
+    fn check_waits_for_its_retry() {
+        // The network time is known and no check ran yet: the check runs at once.
+        assert!(self_test_step(false, false, false, false, true, 5, None).check);
+        // A postponed check runs once its second is reached, and not before.
+        assert!(
+            !self_test_step(
+                false,
+                false,
+                false,
+                false,
+                true,
+                CHECK_RETRY_SECS - 1,
+                Some(CHECK_RETRY_SECS)
+            )
+            .check
+        );
+        assert!(
+            self_test_step(
+                false,
+                false,
+                false,
+                false,
+                true,
+                CHECK_RETRY_SECS,
+                Some(CHECK_RETRY_SECS)
+            )
+            .check
+        );
+        // Without the network time, no check runs, due or not.
+        assert!(!self_test_step(false, false, false, false, false, 1_000, None).check);
     }
 
     #[test]
@@ -762,5 +908,82 @@ mod tests {
         let mut writer = Writer::new(u32::MAX);
         writer.accept(2_000_000_000).unwrap();
         assert_eq!(writer.percent(), 46);
+    }
+
+    /// Image that holds the application descriptor, with `version` in its version field.
+    fn image_with_version(version: &[u8]) -> [u8; APP_DESC_VERSION + APP_DESC_VERSION_LEN] {
+        let mut image = [0; APP_DESC_VERSION + APP_DESC_VERSION_LEN];
+        image[APP_DESC..APP_DESC + 4].copy_from_slice(&APP_DESC_MAGIC.to_le_bytes());
+        image[APP_DESC_VERSION..APP_DESC_VERSION + version.len()].copy_from_slice(version);
+        image
+    }
+
+    #[test]
+    fn app_version_reads_the_descriptor() {
+        assert_eq!(app_version(&image_with_version(b"0.2.1")), Some((0, 2, 1)));
+        assert_eq!(
+            app_version(&image_with_version(b"65535.0.10")),
+            Some((65_535, 0, 10))
+        );
+    }
+
+    #[test]
+    fn app_version_needs_the_magic_word() {
+        let mut image = image_with_version(b"0.2.1");
+        image[APP_DESC] ^= 1;
+        assert_eq!(app_version(&image), None);
+        // The magic word is stored little-endian, so the big-endian bytes do not match.
+        let mut big_endian = image_with_version(b"0.2.1");
+        big_endian[APP_DESC..APP_DESC + 4].copy_from_slice(&APP_DESC_MAGIC.to_be_bytes());
+        assert_eq!(app_version(&big_endian), None);
+    }
+
+    #[test]
+    fn app_version_refuses_other_text() {
+        for text in [
+            b"v0.2.1".as_slice(),
+            b"0.2".as_slice(),
+            b"0.2.1-rc1".as_slice(),
+            b"".as_slice(),
+            b"0.2.1.4".as_slice(),
+            b"65536.0.0".as_slice(),
+            b"0..1".as_slice(),
+            b"00.2.1".as_slice(),
+            b"0.02.1".as_slice(),
+        ] {
+            assert_eq!(app_version(&image_with_version(text)), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn app_version_ends_at_the_nul() {
+        // The text after the first NUL byte is not part of the version.
+        assert_eq!(
+            app_version(&image_with_version(b"0.2.1\0junk")),
+            Some((0, 2, 1))
+        );
+    }
+
+    #[test]
+    fn app_version_needs_the_whole_descriptor() {
+        let image = image_with_version(b"0.2.1");
+        assert_eq!(app_version(&image[..APP_DESC_VERSION - 1]), None);
+        assert_eq!(app_version(&image[..APP_DESC + 3]), None);
+    }
+
+    #[test]
+    fn rejected_release_is_not_offered() {
+        let rejected = UpdateState::Rejected((0, 2, 1));
+        // The line names the cancelled version, even when the check found the same version.
+        assert_eq!(
+            latest_line(Some((0, 2, 1)), rejected).as_str(),
+            "Version 0.2.1 annulée"
+        );
+        assert_eq!(
+            latest_line(None, rejected).as_str(),
+            "Version 0.2.1 annulée"
+        );
+        assert!(!installable(true, rejected, false));
+        assert_eq!(progress_line(rejected), (Text::new(), false));
     }
 }

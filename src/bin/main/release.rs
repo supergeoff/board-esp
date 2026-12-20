@@ -6,12 +6,12 @@
 // The firmware takes the digit readers from the crate root. The host tests compile this file on
 // its own, so they load the same file here.
 #[cfg(not(test))]
-use crate::digits::{hex_digit, number};
+use crate::digits::{hex_digit, number, version_triplet};
 #[cfg(test)]
 #[path = "digits.rs"]
 mod digits;
 #[cfg(test)]
-use digits::{hex_digit, number};
+use digits::{hex_digit, number, version_triplet};
 
 /// Name of the firmware file in a release.
 pub const ASSET: &[u8] = b"board-esp.bin";
@@ -32,13 +32,7 @@ impl Version {
     /// in a `u16`. Any suffix, an empty field or a larger number gives `None`.
     pub fn parse(text: &[u8]) -> Option<Version> {
         let text = text.strip_prefix(b"v").unwrap_or(text);
-        let mut fields = text.split(|&byte| byte == b'.');
-        let major = version_field(fields.next())?;
-        let minor = version_field(fields.next())?;
-        let patch = version_field(fields.next())?;
-        if fields.next().is_some() {
-            return None;
-        }
+        let (major, minor, patch) = version_triplet(text)?;
         Some(Version {
             major,
             minor,
@@ -47,10 +41,61 @@ impl Version {
     }
 }
 
-/// One of the three fields of a version: decimal digits that fit in a `u16`. A missing field gives
-/// `None`.
-fn version_field(field: Option<&[u8]>) -> Option<u16> {
-    u16::try_from(number(field?)?).ok()
+/// Reads a version the way `Version::parse` does, but in a `const` context, so that the firmware
+/// can read its own version when it is compiled. `digits` cannot run in a `const` item, so this
+/// function reads the bytes itself. Both functions must give the same result, and a test checks it.
+pub const fn parse_const(text: &str) -> Option<Version> {
+    let bytes = text.as_bytes();
+    let mut at = if !bytes.is_empty() && bytes[0] == b'v' {
+        1
+    } else {
+        0
+    };
+    let mut fields = [0u16; 3];
+    let mut index = 0;
+    while index < fields.len() {
+        if index > 0 {
+            if at >= bytes.len() || bytes[at] != b'.' {
+                return None;
+            }
+            at += 1;
+        }
+        let (value, end) = match const_field(bytes, at) {
+            Some(field) => field,
+            None => return None,
+        };
+        fields[index] = value;
+        at = end;
+        index += 1;
+    }
+    if at != bytes.len() {
+        return None;
+    }
+    Some(Version {
+        major: fields[0],
+        minor: fields[1],
+        patch: fields[2],
+    })
+}
+
+/// Reads one field of `bytes` from `start`: decimal digits up to the first non-digit byte. Gives the
+/// value and the position after the digits. An empty field, a leading zero before more
+/// digits, or a value above `u16::MAX`, gives `None`.
+const fn const_field(bytes: &[u8], start: usize) -> Option<(u16, usize)> {
+    let mut end = start;
+    let mut value: u32 = 0;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        value = value * 10 + (bytes[end] - b'0') as u32;
+        if value > u16::MAX as u32 {
+            return None;
+        }
+        end += 1;
+    }
+    let digits = end - start;
+    if digits == 0 || (digits > 1 && bytes[start] == b'0') {
+        return None;
+    }
+    Some((value as u16, end))
 }
 
 impl core::fmt::Display for Version {
@@ -597,5 +642,65 @@ mod tests {
     #[test]
     fn version_with_a_fourth_field_is_refused() {
         assert_eq!(Version::parse(b"0.2.1.4"), None);
+    }
+
+    #[test]
+    fn parse_const_agrees_with_parse() {
+        let valid = [
+            "0.2.1",
+            "v0.2.1",
+            "0.0.0",
+            "10.20.30",
+            "0.65535.0",
+            "65535.65535.65535",
+        ];
+        let invalid = [
+            "",
+            "v",
+            "0.2",
+            "0.2.1.4",
+            "0..1",
+            "0.2.1-rc1",
+            "0.70000.0",
+            "a.b.c",
+            "v0.2.1 ",
+            ".2.1",
+            "0.2.",
+            "vv0.2.1",
+            "0.2.1é",
+        ];
+        for text in valid {
+            assert!(parse_const(text).is_some(), "{text}");
+        }
+        for text in invalid {
+            assert!(parse_const(text).is_none(), "{text}");
+        }
+        for text in valid.iter().chain(invalid.iter()) {
+            assert_eq!(parse_const(text), Version::parse(text.as_bytes()), "{text}");
+        }
+    }
+
+    #[test]
+    fn parse_const_runs_at_compile_time() {
+        const CURRENT: Option<Version> = parse_const("v0.2.1");
+        assert_eq!(CURRENT, Version::parse(b"0.2.1"));
+    }
+
+    #[test]
+    fn leading_zero_is_refused() {
+        // A field with a leading zero and more than one digit is not a version field.
+        for text in ["v0.02.1", "v00.2.1", "0.2.01", "00.0.0", "v0.2.001"] {
+            assert_eq!(Version::parse(text.as_bytes()), None, "{text}");
+            assert_eq!(parse_const(text), None, "{text}");
+        }
+        // A single zero is a valid field, and so is a field that starts with another digit.
+        let zero = Some(Version {
+            major: 0,
+            minor: 0,
+            patch: 0,
+        });
+        assert_eq!(Version::parse(b"v0.0.0"), zero);
+        assert_eq!(parse_const("0.0.0"), zero);
+        assert_eq!(parse_const("0.10.0"), Version::parse(b"0.10.0"));
     }
 }
