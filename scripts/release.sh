@@ -67,10 +67,21 @@ case $remote_tag in
 esac
 
 commit=$(git rev-parse HEAD)
+# Les références distantes doivent être à jour, sinon le contrôle lit des références périmées.
+if ! git fetch --quiet origin; then
+  echo "release.sh : impossible de mettre à jour les références distantes (git fetch origin)." >&2
+  exit 1
+fi
 pushed=$(git for-each-ref --contains "$commit" --format='%(refname)' refs/remotes/)
 
 # 4. Compilation release avec la chaîne Xtensa d'espup, comme le runner de .cargo/config.toml.
-export PATH="$HOME/.rustup/toolchains/esp/xtensa-esp-elf/esp-16.1.0_20260609/xtensa-esp-elf/bin:$PATH"
+#    La chaîne la plus récente en tri de version est retenue (esp-16.10.0 avant esp-16.9.0).
+xtensa_bin=$(ls -d "$HOME"/.rustup/toolchains/esp/xtensa-esp-elf/*/xtensa-esp-elf/bin 2>/dev/null | sort -V | tail -n 1 || true)
+if [ -z "$xtensa_bin" ]; then
+  echo "release.sh : aucune chaîne Xtensa dans $HOME/.rustup/toolchains/esp/xtensa-esp-elf (installez-la avec espup)." >&2
+  exit 1
+fi
+export PATH="$xtensa_bin:$PATH"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/board-esp-mac-build}"
 
 # --locked : la compilation ne doit pas réécrire Cargo.lock après le contrôle d'arbre propre.

@@ -8,7 +8,10 @@ here=$(cd "$(dirname "$0")" && pwd)
 
 # Version d'ESP-IDF : voir bootloader/README.md pour la raison de ce choix.
 idf_tag=v6.1
-image=docker.io/espressif/idf:$idf_tag
+# Empreinte de l'index de l'image $idf_tag : elle fige le contenu, car un tag peut être repoussé.
+# Le tag reste dans la référence pour la lisibilité. Voir bootloader/README.md pour la mettre à jour.
+idf_digest=sha256:81893c71bb5e570088901f21def8684c25cd2a9020281bd01b843a7655edb18c
+image=docker.io/espressif/idf:$idf_tag@$idf_digest
 
 if command -v podman >/dev/null 2>&1; then
   runtime=podman
@@ -24,14 +27,22 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cp "$here/sdkconfig.defaults" "$work/sdkconfig.defaults"
 
+# Avec docker, le conteneur tourne en root : les fichiers créés dans /work appartiendraient à root
+# sur l'hôte. Le conteneur rend donc la propriété à l'utilisateur à sa sortie (trap EXIT), y compris
+# si la compilation échoue, car sinon le nettoyage ci-dessus ne pourrait pas supprimer ces fichiers.
+# Podman sans root fait correspondre root à l'utilisateur, et n'a rien à rendre. Pas de --user :
+# l'image attend root.
 "$runtime" run --rm -v "$work":/work -w /work "$image" bash -c '
   set -euo pipefail
+  if [ "$1" = docker ]; then
+    trap "chown -R $2:$3 /work" EXIT
+  fi
   idf.py create-project bootloader_build
   cd bootloader_build
   cp /work/sdkconfig.defaults .
   idf.py set-target esp32s3
   idf.py bootloader
-'
+' bash "$runtime" "$(id -u)" "$(id -g)"
 
 built="$work/bootloader_build/build/bootloader/bootloader.bin"
 if [ ! -s "$built" ]; then
