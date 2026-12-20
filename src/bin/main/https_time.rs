@@ -21,7 +21,10 @@ const REQUEST: &[u8] =
     b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: www.cloudflare.com\r\nConnection: close\r\n\r\n";
 /// Connect timeout, and the longest silence tolerated on the socket.
 const TIMEOUT: Duration = Duration::from_secs(10);
-const TLS_BUFFER_BYTES: usize = 16_384;
+/// embedded-tls warns below 16640 bytes (16384 + 256 overhead) at `record_reader.rs:29`.
+const TLS_READ_BUFFER_BYTES: usize = 16_640;
+/// embedded-tls only asserts it exceeds 128 bytes at `write_buffer.rs:31`.
+const TLS_WRITE_BUFFER_BYTES: usize = 16_384;
 const TCP_BUFFER_BYTES: usize = 4096;
 /// Room for the certificate messages of the server, the root included.
 const CERTIFICATE_BYTES: usize = 4096;
@@ -175,8 +178,8 @@ async fn fetch_once(
     }
     socket.set_timeout(Some(TIMEOUT));
 
-    let mut read_buf = alloc::vec![0u8; TLS_BUFFER_BYTES];
-    let mut write_buf = alloc::vec![0u8; TLS_BUFFER_BYTES];
+    let mut read_buf = alloc::vec![0u8; TLS_READ_BUFFER_BYTES];
+    let mut write_buf = alloc::vec![0u8; TLS_WRITE_BUFFER_BYTES];
     let mut tls = TlsConnection::new(socket, &mut read_buf, &mut write_buf);
     let config = TlsConfig::new().with_server_name(HOST);
     let started = Instant::now();
