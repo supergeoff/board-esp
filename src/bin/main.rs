@@ -77,6 +77,8 @@ mod button;
 mod clock;
 #[path = "main/credentials.rs"]
 mod credentials;
+#[path = "main/digits.rs"]
+mod digits;
 #[path = "main/frame_stats.rs"]
 mod frame_stats;
 #[path = "main/framebuffer.rs"]

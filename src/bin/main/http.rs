@@ -2,6 +2,16 @@
 //!
 //! This file uses `core` only, so `rustc --test` runs its tests on the Mac. `ota.rs` uses it.
 
+// The firmware takes the digit readers from the crate root. The host tests compile this file on
+// its own, so they load the same file here.
+#[cfg(not(test))]
+use crate::digits::{hex_digit, number};
+#[cfg(test)]
+#[path = "digits.rs"]
+mod digits;
+#[cfg(test)]
+use digits::{hex_digit, number};
+
 /// Suffix of the host names that serve release assets. `asset_location` accepts only these hosts.
 const GITHUB_SUFFIX: &[u8] = b".githubusercontent.com";
 
@@ -65,23 +75,35 @@ pub fn dechunk(buf: &mut [u8]) -> Option<usize> {
     let mut read = 0usize;
     let mut written = 0usize;
     loop {
-        let line_end = read.checked_add(find_crlf(buf.get(read..)?)?)?;
-        let size = chunk_size(buf.get(read..line_end)?)?;
-        read = line_end.checked_add(2)?;
+        let (size, data) = chunk_head(buf, read)?;
         if size == 0 {
-            skip_trailers(buf, read)?;
+            skip_trailers(buf, data)?;
             return Some(written);
         }
-        let data_end = read.checked_add(size)?;
-        let chunk_end = data_end.checked_add(2)?;
-        if buf.get(data_end..chunk_end)? != b"\r\n" {
-            return None;
-        }
-        // `written` never passes `read`, so this copy moves data toward the start of `buf`.
-        buf.copy_within(read..data_end, written);
+        read = move_chunk(buf, data, size, written)?;
         written = written.checked_add(size)?;
-        read = chunk_end;
     }
+}
+
+/// Reads the size line of the chunk that starts at `at`. Returns the size, and the offset of the
+/// chunk data, which follows the line.
+fn chunk_head(buf: &[u8], at: usize) -> Option<(usize, usize)> {
+    let line_end = at.checked_add(find_crlf(buf.get(at..)?)?)?;
+    let size = chunk_size(buf.get(at..line_end)?)?;
+    Some((size, line_end.checked_add(2)?))
+}
+
+/// Moves the `size` bytes of data that start at `data` to `written`, once the CRLF after them is
+/// checked. Returns the offset just after that CRLF, where the next chunk starts.
+fn move_chunk(buf: &mut [u8], data: usize, size: usize, written: usize) -> Option<usize> {
+    let data_end = data.checked_add(size)?;
+    let chunk_end = data_end.checked_add(2)?;
+    if buf.get(data_end..chunk_end)? != b"\r\n" {
+        return None;
+    }
+    // `written` never passes `data`, so this copy moves data toward the start of `buf`.
+    buf.copy_within(data..data_end, written);
+    Some(chunk_end)
 }
 
 /// Reads the size of a chunk in hexadecimal. The chunk extensions after a `;` are ignored.
@@ -166,26 +188,6 @@ fn is_github_host(host: &[u8]) -> bool {
         && host
             .split(|&byte| byte == b'.')
             .all(|label| !label.is_empty())
-}
-
-/// Reads a field of decimal digits. An empty field, another byte or an overflow gives `None`.
-fn number(field: &[u8]) -> Option<u32> {
-    if field.is_empty() {
-        return None;
-    }
-    field.iter().try_fold(0u32, |value, &byte| {
-        let digit = byte.checked_sub(b'0').filter(|&digit| digit <= 9)?;
-        value.checked_mul(10)?.checked_add(u32::from(digit))
-    })
-}
-
-fn hex_digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

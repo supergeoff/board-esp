@@ -3,6 +3,16 @@
 //!
 //! This file uses `core` only, so `rustc --test` runs its tests on the Mac. `ota.rs` uses it.
 
+// The firmware takes the digit readers from the crate root. The host tests compile this file on
+// its own, so they load the same file here.
+#[cfg(not(test))]
+use crate::digits::{hex_digit, number};
+#[cfg(test)]
+#[path = "digits.rs"]
+mod digits;
+#[cfg(test)]
+use digits::{hex_digit, number};
+
 /// Name of the firmware file in a release.
 pub const ASSET: &[u8] = b"board-esp.bin";
 
@@ -23,9 +33,9 @@ impl Version {
     pub fn parse(text: &[u8]) -> Option<Version> {
         let text = text.strip_prefix(b"v").unwrap_or(text);
         let mut fields = text.split(|&byte| byte == b'.');
-        let major = u16::try_from(number(fields.next()?)?).ok()?;
-        let minor = u16::try_from(number(fields.next()?)?).ok()?;
-        let patch = u16::try_from(number(fields.next()?)?).ok()?;
+        let major = version_field(fields.next())?;
+        let minor = version_field(fields.next())?;
+        let patch = version_field(fields.next())?;
         if fields.next().is_some() {
             return None;
         }
@@ -35,6 +45,12 @@ impl Version {
             patch,
         })
     }
+}
+
+/// One of the three fields of a version: decimal digits that fit in a `u16`. A missing field gives
+/// `None`.
+fn version_field(field: Option<&[u8]>) -> Option<u16> {
+    u16::try_from(number(field?)?).ok()
 }
 
 impl core::fmt::Display for Version {
@@ -68,30 +84,7 @@ pub enum ReleaseError {
 /// Reads the version from the top-level `tag_name`, and the size and digest of the `ASSET`
 /// entry of the top-level `assets` array. Other fields are skipped, so their text never matches.
 pub fn parse_release(json: &[u8]) -> Result<Release, ReleaseError> {
-    let mut cursor = Cursor {
-        bytes: json,
-        pos: 0,
-    };
-    let mut tag = None;
-    let mut asset = None;
-    if cursor.enter(b'{', b'}')? {
-        loop {
-            let key = cursor.read_string()?;
-            cursor.expect(b':')?;
-            match key {
-                b"tag_name" => tag = cursor.read_string_or_skip()?,
-                b"assets" => asset = cursor.read_assets()?,
-                _ => cursor.skip_value(0)?,
-            }
-            if !cursor.next_item(b'}')? {
-                break;
-            }
-        }
-    }
-    cursor.skip_ws();
-    if cursor.pos != json.len() {
-        return Err(ReleaseError::Json);
-    }
+    let (tag, asset) = read_top_level(json)?;
     let version = tag.and_then(Version::parse).ok_or(ReleaseError::NoTag)?;
     let asset = asset.ok_or(ReleaseError::NoAsset)?;
     let size = asset.size.ok_or(ReleaseError::NoAsset)?;
@@ -101,6 +94,25 @@ pub fn parse_release(json: &[u8]) -> Result<Release, ReleaseError> {
         size,
         digest,
     })
+}
+
+/// Reads the whole input as one object. Returns the `tag_name` when it is a string, and the
+/// `ASSET` entry of `assets`. The other members are skipped.
+fn read_top_level(json: &[u8]) -> Result<(Option<&[u8]>, Option<Asset<'_>>), ReleaseError> {
+    let mut cursor = Cursor {
+        bytes: json,
+        pos: 0,
+    };
+    let mut tag = None;
+    let mut asset = None;
+    if cursor.enter(b'{', b'}')? {
+        cursor.items(b'}', |cursor| cursor.read_top_member(&mut tag, &mut asset))?;
+    }
+    cursor.skip_ws();
+    if cursor.pos != json.len() {
+        return Err(ReleaseError::Json);
+    }
+    Ok((tag, asset))
 }
 
 /// Fields of an entry of `assets` that the release needs.
@@ -233,12 +245,26 @@ impl<'a> Cursor<'a> {
         if !self.enter(open, close)? {
             return Ok(());
         }
+        self.items(close, |cursor| cursor.skip_member(open, depth))
+    }
+
+    /// Skips one member of an object, its key and colon included, or one element of an array.
+    fn skip_member(&mut self, open: u8, depth: u8) -> Result<(), ReleaseError> {
+        if open == b'{' {
+            self.read_key()?;
+        }
+        self.skip_value(depth + 1)
+    }
+
+    /// Runs `member` on each member of an object or each element of an array, from the first one
+    /// to the closing bracket `close`. The caller opens the container with `enter` first.
+    fn items(
+        &mut self,
+        close: u8,
+        mut member: impl FnMut(&mut Self) -> Result<(), ReleaseError>,
+    ) -> Result<(), ReleaseError> {
         loop {
-            if open == b'{' {
-                self.read_string()?;
-                self.expect(b':')?;
-            }
-            self.skip_value(depth + 1)?;
+            member(self)?;
             if !self.next_item(close)? {
                 return Ok(());
             }
@@ -276,15 +302,13 @@ impl<'a> Cursor<'a> {
             return Ok(None);
         }
         if self.enter(b'[', b']')? {
-            loop {
-                let entry = self.read_asset()?;
+            self.items(b']', |cursor| {
+                let entry = cursor.read_asset()?;
                 if found.is_none() && entry.name == Some(ASSET) {
                     found = Some(entry);
                 }
-                if !self.next_item(b']')? {
-                    break;
-                }
-            }
+                Ok(())
+            })?;
         }
         Ok(found)
     }
@@ -295,36 +319,47 @@ impl<'a> Cursor<'a> {
         self.skip_ws();
         if self.peek() != Some(b'{') {
             self.skip_value(0)?;
-            return Ok(asset);
-        }
-        if self.enter(b'{', b'}')? {
-            loop {
-                let key = self.read_string()?;
-                self.expect(b':')?;
-                match key {
-                    b"name" => asset.name = self.read_string_or_skip()?,
-                    b"size" => asset.size = self.read_u32_or_skip()?,
-                    b"digest" => asset.digest = self.read_string_or_skip()?,
-                    _ => self.skip_value(0)?,
-                }
-                if !self.next_item(b'}')? {
-                    break;
-                }
-            }
+        } else if self.enter(b'{', b'}')? {
+            self.items(b'}', |cursor| cursor.read_asset_member(&mut asset))?;
         }
         Ok(asset)
     }
-}
 
-/// Reads a field of decimal digits. An empty field, another byte or an overflow gives `None`.
-fn number(field: &[u8]) -> Option<u32> {
-    if field.is_empty() {
-        return None;
+    /// Reads one member of an entry of `assets`, its key and colon included. The fields that the
+    /// release needs are kept, and the other values are skipped.
+    fn read_asset_member(&mut self, asset: &mut Asset<'a>) -> Result<(), ReleaseError> {
+        let key = self.read_key()?;
+        match key {
+            b"name" => asset.name = self.read_string_or_skip()?,
+            b"size" => asset.size = self.read_u32_or_skip()?,
+            b"digest" => asset.digest = self.read_string_or_skip()?,
+            _ => self.skip_value(0)?,
+        }
+        Ok(())
     }
-    field.iter().try_fold(0u32, |value, &byte| {
-        let digit = byte.checked_sub(b'0').filter(|&digit| digit <= 9)?;
-        value.checked_mul(10)?.checked_add(u32::from(digit))
-    })
+
+    /// Reads one member of the top-level object, its key and colon included. `tag_name` and
+    /// `assets` are kept, and the other values are skipped.
+    fn read_top_member(
+        &mut self,
+        tag: &mut Option<&'a [u8]>,
+        asset: &mut Option<Asset<'a>>,
+    ) -> Result<(), ReleaseError> {
+        let key = self.read_key()?;
+        match key {
+            b"tag_name" => *tag = self.read_string_or_skip()?,
+            b"assets" => *asset = self.read_assets()?,
+            _ => self.skip_value(0)?,
+        }
+        Ok(())
+    }
+
+    /// Reads the key of a member and the colon after it.
+    fn read_key(&mut self) -> Result<&'a [u8], ReleaseError> {
+        let key = self.read_string()?;
+        self.expect(b':')?;
+        Ok(key)
+    }
 }
 
 /// Reads `sha256:` followed by 64 hexadecimal digits, in upper or lower case.
@@ -338,15 +373,6 @@ fn parse_digest(text: Option<&[u8]>) -> Option<[u8; 32]> {
         *byte = (hex_digit(pair[0])? << 4) | hex_digit(pair[1])?;
     }
     Some(digest)
-}
-
-fn hex_digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -489,5 +515,30 @@ mod tests {
         let assets_not_array = br#"{"tag_name":"v0.2.1","assets":null}"#;
         assert_eq!(parse_release(assets_not_array), Err(ReleaseError::NoAsset));
         assert_eq!(parse_release(b"[]"), Err(ReleaseError::Json));
+    }
+
+    #[test]
+    fn entries_without_fields_are_skipped() {
+        // A number and an empty object in `assets` have no fields, and the search goes on past them.
+        let json = br#"{"tag_name":"v0.2.1","assets":[3,{},{"name":"board-esp.bin","size":7,"digest":"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}]}"#;
+        let release = parse_release(json).unwrap();
+        assert_eq!(release.size, 7);
+        assert_eq!(parse_release(b"{}"), Err(ReleaseError::NoTag));
+    }
+
+    #[test]
+    fn bytes_after_the_object_are_refused() {
+        let json = br#"{"tag_name":"v0.2.1","assets":[{"name":"board-esp.bin","size":1,"digest":"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}]} x"#;
+        assert_eq!(parse_release(json), Err(ReleaseError::Json));
+    }
+
+    #[test]
+    fn version_displays_without_v() {
+        assert_eq!(format!("{}", Version::parse(b"v0.2.1").unwrap()), "0.2.1");
+    }
+
+    #[test]
+    fn version_with_a_fourth_field_is_refused() {
+        assert_eq!(Version::parse(b"0.2.1.4"), None);
     }
 }

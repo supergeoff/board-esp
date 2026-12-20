@@ -1,0 +1,25 @@
+//! Digits of the text that the updater reads: decimal fields and hexadecimal digits.
+//!
+//! This file uses `core` only. The firmware loads it once, from the crate root, and `release.rs` and
+//! `http.rs` use its functions. Their host tests load it with `#[path]`, since each one is a crate.
+
+/// Reads a field of decimal digits. An empty field, another byte or an overflow gives `None`.
+pub fn number(field: &[u8]) -> Option<u32> {
+    if field.is_empty() {
+        return None;
+    }
+    field.iter().try_fold(0u32, |value, &byte| {
+        let digit = byte.checked_sub(b'0').filter(|&digit| digit <= 9)?;
+        value.checked_mul(10)?.checked_add(u32::from(digit))
+    })
+}
+
+/// Value of a hexadecimal digit, in upper or lower case.
+pub fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
