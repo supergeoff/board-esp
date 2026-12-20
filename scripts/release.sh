@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# Publie la release GitHub v<version> de board-esp (version lue dans Cargo.toml).
+#
+# Usage : scripts/release.sh [--features <liste>] [--notes <texte>] [--dry-run]
+#
+#   --features   fonctionnalités Cargo passées à la compilation (ex. ota-broken)
+#   --notes      texte de la release (par défaut : « Version <version> »)
+#   --dry-run    compile et produit board-esp.bin, puis s'arrête avant gh
+#
+# Le script exige un arbre Git propre et un commit déjà poussé. Il ne crée jamais la
+# release sans une confirmation tapée au clavier.
+set -euo pipefail
+
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$repo_root"
+
+features=""
+notes=""
+dry_run=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --features) features=${2:?"--features demande une liste"}; shift 2 ;;
+    --notes) notes=${2:?"--notes demande un texte"}; shift 2 ;;
+    --dry-run) dry_run=1; shift ;;
+    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+    *) echo "release.sh : option inconnue : $1" >&2; exit 2 ;;
+  esac
+done
+
+version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -n 1)
+if [ -z "$version" ]; then
+  echo "release.sh : version introuvable dans Cargo.toml." >&2
+  exit 1
+fi
+tag="v$version"
+notes=${notes:-"Version $version"}
+
+# 1. Arbre Git propre. Les dossiers locaux non suivis ne comptent pas.
+dirty=$(git status --porcelain -- . ':(exclude).git-before-per-34' ':(exclude).superpowers')
+if [ -n "$dirty" ]; then
+  echo "release.sh : l'arbre Git contient des modifications non committées :" >&2
+  echo "$dirty" >&2
+  exit 1
+fi
+
+# 2. Étiquette absente, en local et sur GitHub.
+if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+  echo "release.sh : l'étiquette $tag existe déjà en local." >&2
+  exit 1
+fi
+if command -v gh >/dev/null 2>&1 && gh release view "$tag" >/dev/null 2>&1; then
+  echo "release.sh : la release $tag existe déjà sur GitHub." >&2
+  exit 1
+fi
+
+commit=$(git rev-parse HEAD)
+pushed=$(git for-each-ref --contains "$commit" --format='%(refname)' refs/remotes/)
+
+# 4. Compilation release avec la chaîne Xtensa d'espup, comme le runner de .cargo/config.toml.
+export PATH="$HOME/.rustup/toolchains/esp/xtensa-esp-elf/esp-16.1.0_20260609/xtensa-esp-elf/bin:$PATH"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/board-esp-mac-build}"
+
+cargo_args=(build --release)
+if [ -n "$features" ]; then
+  cargo_args+=(--features "$features")
+fi
+echo "release.sh : compilation de $tag (features : ${features:-aucune})"
+cargo +esp "${cargo_args[@]}"
+
+elf="$CARGO_TARGET_DIR/xtensa-esp32s3-none-elf/release/board-esp"
+if [ ! -f "$elf" ]; then
+  echo "release.sh : ELF introuvable : $elf" >&2
+  exit 1
+fi
+
+# 5. Image d'application seule, celle que la carte écrit dans une partition OTA. Sans
+#    --merge, espflash ne la complète pas jusqu'à la taille de flash. Avec --merge, il
+#    ajoute le bootloader, la table et un remplissage : l'image devient une copie complète
+#    du flash, qui ne convient pas à une mise à jour.
+out_dir="$CARGO_TARGET_DIR/release-assets"
+mkdir -p "$out_dir"
+out="$out_dir/board-esp.bin"
+espflash save-image --chip esp32s3 "$elf" "$out"
+
+size=$(wc -c < "$out" | tr -d ' ')
+sha=$(shasum -a 256 "$out" | cut -d ' ' -f 1)
+
+# L'image doit tenir dans ota_0 (les deux slots ont la même taille, lue dans partitions.csv).
+ota0_size=$(awk -F, '$1 ~ /^ota_0$/ { gsub(/ /, "", $5); print $5 }' partitions.csv)
+if [ -z "$ota0_size" ] || [ "$size" -gt $((ota0_size)) ]; then
+  echo "release.sh : l'image ($size octets) ne tient pas dans ota_0 (${ota0_size:-introuvable})." >&2
+  exit 1
+fi
+
+echo "release.sh : $out"
+echo "release.sh : taille $size octets ($(awk "BEGIN { printf \"%.2f\", $size / 1048576 }") Mio), ota_0 = $((ota0_size)) octets"
+echo "release.sh : SHA-256 $sha"
+
+if [ "$dry_run" -eq 1 ]; then
+  if [ -z "$pushed" ]; then
+    echo "release.sh : avertissement, le commit $commit n'est poussé sur aucune branche distante (la publication le refusera)."
+  fi
+  echo "release.sh : --dry-run, arrêt avant la publication."
+  exit 0
+fi
+
+# 6. Le commit à publier doit être poussé : une branche distante doit le contenir.
+if [ -z "$pushed" ]; then
+  echo "release.sh : le commit $commit n'est poussé sur aucune branche distante." >&2
+  exit 1
+fi
+
+# 7. Confirmation explicite avant toute publication.
+if ! command -v gh >/dev/null 2>&1; then
+  echo "release.sh : gh est introuvable, impossible de publier." >&2
+  exit 1
+fi
+printf "Publier %s sur GitHub au commit %s ? Tapez oui pour continuer : " "$tag" "$commit"
+read -r answer < /dev/tty || { echo; echo "release.sh : pas de terminal pour confirmer." >&2; exit 1; }
+if [ "$answer" != "oui" ]; then
+  echo "release.sh : publication annulée."
+  exit 1
+fi
+
+gh release create "$tag" "$out" --target "$commit" --title "$tag" --notes "$notes"
+echo "release.sh : release $tag publiée."
