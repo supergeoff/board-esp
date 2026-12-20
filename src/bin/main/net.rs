@@ -40,7 +40,7 @@ use crate::credentials::Credentials;
 use crate::https_time;
 use crate::networks::{Auth, MAX_NETWORKS, Network, rank};
 use crate::ota::{self, SCREEN_READY, TOUCH_READY};
-use crate::ota_logic::{self, BootReport, VERIFY_SECS};
+use crate::ota_logic::{self, BootReport, CHECK_RETRY_SECS, VERIFY_SECS};
 use crate::release::{Release, Version};
 use crate::store::Store;
 
@@ -247,7 +247,7 @@ async fn control_task(
         heap_logged: false,
         verify_by: None,
         passed: false,
-        checked: false,
+        check_at: None,
         available: None,
     };
     control.run().await
@@ -281,8 +281,10 @@ struct Control {
     verify_by: Option<Instant>,
     /// The self-test verdict was `Valid` once; a failed confirmation is retried without judging again.
     passed: bool,
-    /// The first update check of this boot has run.
-    checked: bool,
+    /// When the next automatic update check may run, in seconds since the boot. `None` means that
+    /// none has run yet, `u64::MAX` that one succeeded and is never repeated, and any other value
+    /// is the retry instant after a failed check.
+    check_at: Option<u64>,
     /// The newest release, when it is newer than the running firmware.
     available: Option<Release>,
 }
@@ -301,7 +303,7 @@ impl Control {
             // Before each wait, and so also after the boot dispatch, which reaches `Ready` on its
             // own: waiting first would delay the first update check until the next trigger.
             if self.after_dispatch() {
-                self.check_update().await;
+                self.auto_check().await;
             }
             match self.wait().await {
                 Trigger::Command(command) => {
@@ -360,15 +362,22 @@ impl Control {
         }
     }
 
-    /// When the control task wakes up next without a command: the phase timer, or the self-test
-    /// deadline. The decision is `ota_logic::wake_at`, which works on microseconds since the boot.
+    /// When the control task wakes up next without a command: the phase timer, the self-test
+    /// deadline, or the retry of a failed update check. The decision is `ota_logic::wake_at`, which
+    /// works on microseconds since the boot.
     fn wake_at(&self) -> Option<Instant> {
+        // The embassy clock ticks at 1 MHz (esp-rtos sets `tick-hz-1_000_000`), so a second is
+        // exactly 1_000_000 microseconds of this clock. `u64::MAX` marks a check that never
+        // repeats: it wakes nothing, so it is left out.
+        let check_at = self
+            .check_at
+            .filter(|&secs| secs != u64::MAX)
+            .map(|secs| secs.saturating_mul(1_000_000));
         ota_logic::wake_at(
             Instant::now().as_micros(),
             self.deadline.map(|at| at.as_micros()),
             self.verify_by.map(|at| at.as_micros()),
-            // No postponed update check yet, so no retry instant wakes the task.
-            None,
+            check_at,
         )
         .map(Instant::from_micros)
     }
@@ -381,7 +390,9 @@ impl Control {
                 self.pending = Some((credentials, auth));
                 self.dispatch(Event::Command(Kind::Connect)).await;
             }
-            Command::CheckUpdate => self.check_update().await,
+            Command::CheckUpdate => {
+                self.check_update().await;
+            }
             Command::Install => self.install().await,
         }
     }
@@ -389,8 +400,10 @@ impl Control {
     /// Runs after the boot dispatch and after each wake-up. While the self-test waits, it applies
     /// the verdict: `Valid` keeps the image, and `Invalid` restarts the board so that the
     /// bootloader selects the previous one. The deadline is cleared only once `Valid` is written,
-    /// so a failed write is retried at the next wake-up. Returns true the first time the network
-    /// time is known, when the update check of this boot must run; the caller awaits it.
+    /// so a failed write is retried at the next wake-up. `passed` remembers that the verdict was
+    /// `Valid`, so that such a retry is written as `Valid` without judging the checks again. Returns
+    /// true when an automatic update check is due: the network time is known and `check_at` has
+    /// been reached. The caller runs that check, and `auto_check` then sets `check_at`.
     fn after_dispatch(&mut self) -> bool {
         let step = ota_logic::self_test_step(
             self.verify_by.is_some(),
@@ -399,8 +412,7 @@ impl Control {
             TOUCH_READY.load(Ordering::Relaxed),
             self.phase == Phase::Ready,
             Instant::now().as_secs(),
-            // A check that ran is never repeated: `u64::MAX` seconds are never reached.
-            self.checked.then_some(u64::MAX),
+            self.check_at,
         );
         if let Some(valid) = step.confirm {
             let written = ota::confirm(self.store, valid);
@@ -412,20 +424,38 @@ impl Control {
                 }
             }
         }
-        if step.check {
-            self.checked = true;
-        }
         step.check
     }
 
-    /// Reads the latest release. A release newer than the running firmware becomes `available`.
-    /// A failed check keeps the previous answer, and its failure is shown by the update screen.
-    async fn check_update(&mut self) {
+    /// The automatic update check of this boot. It holds `BUSY` while it runs, as a command does,
+    /// so that a command is refused meanwhile. A success is never repeated during this boot, and a
+    /// failure is retried after `CHECK_RETRY_SECS`.
+    async fn auto_check(&mut self) {
+        BUSY.lock(|busy| busy.set(true));
+        let succeeded = self.check_update().await;
+        BUSY.lock(|busy| busy.set(false));
+        self.check_at = Some(if succeeded {
+            u64::MAX
+        } else {
+            Instant::now().as_secs().saturating_add(CHECK_RETRY_SECS)
+        });
+    }
+
+    /// Reads the latest release. A release newer than the running firmware becomes `available`,
+    /// unless the bootloader rolled it back at this boot. A failed check keeps the previous answer,
+    /// and its failure is shown by the update screen. Returns whether the check succeeded.
+    async fn check_update(&mut self) -> bool {
         // The update futures are large. Boxed, they stay out of the frames of the control task.
         let check = Box::pin(ota::check(self.stack, &mut self.trng));
-        if let Ok(release) = check.await {
-            let running = ota::boot_info().version;
-            self.set_available((release.version > running).then_some(release));
+        match check.await {
+            Ok(release) => {
+                let running = ota::boot_info().version;
+                let newer = release.version > running;
+                let offered = newer && !ota::is_rejected(release.version);
+                self.set_available(offered.then_some(release));
+                true
+            }
+            Err(_) => false,
         }
     }
 

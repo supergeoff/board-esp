@@ -36,6 +36,7 @@ use esp_hal::{
     i2s::master::{I2s, TdmConfig},
     peripherals::{GPIO0, GPIO1, GPIO2, GPIO3, GPIO11},
     psram::{Psram, PsramConfig, PsramMode, SpiRamFreq},
+    rtc_cntl::Rtc,
     spi::{
         Mode,
         master::{Config as SpiConfig, Spi, SpiDma},
@@ -293,6 +294,8 @@ async fn main(spawner: Spawner) -> ! {
             if let Some((i2s, mics, amp)) = audio {
                 audio::start(spawner, i2s, mics, amp);
             }
+            // The RWDT stays disarmed here. `ota::read_boot` arms it only while a self-test waits.
+            ota::keep_watchdog(Rtc::new(peripherals.RTC_TIMER).rwdt);
             // Network tasks run in this executor (priority 0), next to Slint.
             net::start(spawner, peripherals.WIFI, peripherals.FLASH);
             if let Err(err) = run_slint(&mut display, framebuffer, bytes).await {
@@ -745,6 +748,8 @@ struct UpdateView {
     status: UpdateStatus,
     boot: BootInfo,
     available: Option<Version>,
+    /// The running image waits for its self-test, so « Installer » stays off.
+    pending: bool,
 }
 
 impl UpdateView {
@@ -753,6 +758,7 @@ impl UpdateView {
             status: ota::status(),
             boot: ota::boot_info(),
             available: net::available(),
+            pending: ota::awaiting_verdict(),
         }
     }
 
@@ -782,6 +788,9 @@ impl UpdateView {
             UpdateStatus::Verifying => ota_logic::UpdateState::Verifying,
             UpdateStatus::Restarting => ota_logic::UpdateState::Restarting,
             UpdateStatus::Failed(failure) => ota_logic::UpdateState::Failed(failure),
+            UpdateStatus::Rejected(version) => {
+                ota_logic::UpdateState::Rejected((version.major, version.minor, version.patch))
+            }
         }
     }
 
@@ -798,10 +807,10 @@ impl UpdateView {
         ota_logic::progress_line(self.state())
     }
 
-    /// « Installer » is enabled when a newer release exists and no step of the update runs.
+    /// « Installer » is enabled when a newer release exists, no step of the update runs, and the
+    /// running image is not waiting for its self-test.
     fn installable(&self) -> bool {
-        // No self-test pending flag yet: the running image is never taken as waiting.
-        ota_logic::installable(self.available.is_some(), self.state(), false)
+        ota_logic::installable(self.available.is_some(), self.state(), self.pending)
     }
 }
 
@@ -975,7 +984,10 @@ impl WifiScreen {
                 self.attempt = None;
                 self.screen = Screen::Main;
             }
-            Screen::Update => self.screen = Screen::List,
+            Screen::Update => {
+                self.screen = Screen::List;
+                self.refused = None;
+            }
             Screen::Main => return,
         }
         self.error = "";
@@ -999,6 +1011,7 @@ impl WifiScreen {
         if self.screen == Screen::List {
             self.screen = Screen::Update;
             self.error = "";
+            self.refused = None;
             self.dirty = true;
         }
     }
@@ -1045,6 +1058,8 @@ impl WifiScreen {
             self.count = count;
             self.scanning = false;
             self.dirty = true;
+            // The list model changes only with a scan result, not with each frame of an update.
+            ui.set_networks(self.rows());
         }
         let status = net::status();
         self.settle(status);
@@ -1099,7 +1114,6 @@ impl WifiScreen {
 
     fn write(&self, ui: &Phase3, view: UpdateView) {
         ui.set_screen(self.screen as i32);
-        ui.set_networks(self.rows());
         ui.set_network_name(self.chosen.as_ref().map(ssid_text).unwrap_or_default());
         ui.set_notice_text(self.notice().into());
         ui.set_error_text(self.error.into());

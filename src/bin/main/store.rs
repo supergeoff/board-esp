@@ -183,6 +183,20 @@ impl Store {
             _ => Ok(None),
         }
     }
+
+    /// Reads the first bytes of the application partition `slot`, which need not be the running
+    /// one. The OTA updater cannot read a partition by itself, so the store does it.
+    pub fn read_app_head(
+        &mut self,
+        slot: AppPartitionSubType,
+        buf: &mut [u8],
+    ) -> Result<(), partitions::Error> {
+        let table = read_partition_table(self.driver, self.table)?;
+        let entry = table
+            .find_partition(PartitionType::App(slot))?
+            .ok_or(partitions::Error::Invalid)?;
+        entry.as_flash_region(self.driver)?.read(0, buf)
+    }
 }
 
 /// Builds the map on the `nvs` region of the flash. The map borrows the driver, so every call to

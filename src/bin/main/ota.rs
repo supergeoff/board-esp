@@ -3,22 +3,29 @@
 //! `check` reads the latest release from the GitHub API. `install` downloads its firmware into the
 //! inactive OTA slot, selects that slot and restarts. At boot, `read_boot` reports what the
 //! bootloader left behind (a self-test waiting for its verdict, or a rollback), and `confirm`
-//! writes the verdict of the self-test.
+//! writes the verdict of the self-test. While a self-test waits, the RWDT is armed, so that a
+//! firmware which stops before its verdict resets the board; `confirm` disarms it once the verdict
+//! is valid.
 //!
 //! The network task calls these functions. The parts that need no hardware live in `release`,
 //! `http` and `ota_logic`, which the host tests cover.
 
-use core::{cell::Cell, sync::atomic::AtomicBool};
+use core::{
+    cell::{Cell, RefCell},
+    sync::atomic::AtomicBool,
+};
 
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 use embassy_net::Stack;
 use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex};
-use embassy_time::{Duration, Timer, with_timeout};
+use embassy_time::{Duration, Instant, Timer, with_timeout};
 use embedded_tls::CryptoRngCore;
 use esp_bootloader_esp_idf::{
     ota::OtaImageState,
+    ota_updater::OtaUpdater,
     partitions::{AppPartitionSubType, AutoFlashRegion},
 };
+use esp_hal::rtc_cntl::{Rwdt, RwdtStage, RwdtStageAction};
 use log::{error, info, warn};
 use sha2::{Digest, Sha256};
 
@@ -26,7 +33,7 @@ use crate::{
     http,
     https::{self, Anchor, HttpsError, Sink},
     https_time,
-    ota_logic::{self, BootReport, SlotState, UpdateFailure, WriteError, Writer},
+    ota_logic::{self, BootReport, SlotState, UpdateFailure, VERIFY_SECS, WriteError, Writer},
     release::{self, Release, Version},
     store::Store,
 };
@@ -49,6 +56,18 @@ const SECTOR: u32 = 4096;
 const CHUNK_BYTES: usize = 4096;
 /// Flash takes its writes in whole words.
 const WORD_BYTES: usize = 4;
+/// Head of an image that `read_boot` reads from a rolled-back slot. The application descriptor
+/// ends well before this length.
+const IMAGE_HEAD_BYTES: usize = 256;
+/// Seconds that the RWDT allows a self-test beyond `VERIFY_SECS`. The verdict, not the watchdog,
+/// ends a self-test that runs to its deadline.
+const WATCHDOG_MARGIN_SECS: u64 = 30;
+/// Version of the running firmware, read from `Cargo.toml` when the firmware is compiled. A version
+/// that `release::parse_const` refuses fails the build.
+const CURRENT: Version = match release::parse_const(env!("CARGO_PKG_VERSION")) {
+    Some(version) => version,
+    None => panic!("Cargo.toml holds a version that the updater cannot read"),
+};
 
 /// Roots of `api.github.com` and `github.com`. Their chain ends with Sectigo E46, which USERTrust
 /// ECC cross-signs. embedded-tls checks the anchor against the last certificate that the server
@@ -102,6 +121,8 @@ pub enum UpdateStatus {
     Restarting,
     /// The update stopped. The running firmware and the flash map are unchanged.
     Failed(UpdateFailure),
+    /// The release of this version was rolled back at this boot, so it is not offered.
+    Rejected(Version),
 }
 
 /// What the bootloader started, as `read_boot` found it.
@@ -113,23 +134,26 @@ pub struct BootInfo {
     pub slot: u8,
     /// True when the bootloader rolled back a failed update.
     pub rolled_back: bool,
+    /// Version of the release that the bootloader rolled back, when it could be read.
+    pub rejected: Option<Version>,
 }
 
 static STATUS: Mutex<CriticalSectionRawMutex, Cell<UpdateStatus>> =
     Mutex::new(Cell::new(UpdateStatus::Idle));
 static BOOT: Mutex<CriticalSectionRawMutex, Cell<BootInfo>> = Mutex::new(Cell::new(BootInfo {
-    version: Version {
-        major: 0,
-        minor: 0,
-        patch: 0,
-    },
+    version: CURRENT,
     slot: 0,
     rolled_back: false,
+    rejected: None,
 }));
 /// Report of the last `read_boot`. `confirm` acts only when it is `PendingVerify`, and `install`
 /// refuses while it is.
 static REPORT: Mutex<CriticalSectionRawMutex, Cell<BootReport>> =
     Mutex::new(Cell::new(BootReport::Normal));
+/// The RWDT, kept from `keep_watchdog`. `read_boot` arms it and `confirm` disarms it. Nothing else
+/// feeds it, so an armed RWDT resets the board unless the self-test ends first.
+static WATCHDOG: Mutex<CriticalSectionRawMutex, RefCell<Option<Rwdt>>> =
+    Mutex::new(RefCell::new(None));
 
 /// State of the update.
 pub fn status() -> UpdateStatus {
@@ -141,32 +165,69 @@ fn report() -> BootReport {
     REPORT.lock(|cell| cell.get())
 }
 
+/// True while the running image waits for its self-test. The flag clears once a verdict is written.
+pub fn awaiting_verdict() -> bool {
+    report() == BootReport::PendingVerify
+}
+
 /// What the bootloader started, as `read_boot` found it.
 pub fn boot_info() -> BootInfo {
     BOOT.lock(|cell| cell.get())
 }
 
+/// True when `version` is the release that the bootloader rolled back at this boot.
+pub fn is_rejected(version: Version) -> bool {
+    boot_info().rejected == Some(version)
+}
+
+/// Keeps the RWDT of the chip, so that `read_boot` can arm it and `confirm` can disarm it. It stays
+/// disarmed until a self-test waits. Call it before `read_boot`.
+pub fn keep_watchdog(rwdt: Rwdt) {
+    WATCHDOG.lock(|cell| *cell.borrow_mut() = Some(rwdt));
+}
+
+/// Runs `action` on the RWDT, when `keep_watchdog` gave it.
+fn with_watchdog(action: impl FnOnce(&mut Rwdt)) {
+    WATCHDOG.lock(|cell| {
+        if let Some(rwdt) = cell.borrow_mut().as_mut() {
+            action(rwdt);
+        }
+    });
+}
+
+/// Arms the RWDT for a self-test. When no verdict comes in time, the board resets, and the
+/// bootloader then selects the previous image, since the image has not been confirmed.
+fn arm_watchdog() {
+    with_watchdog(|rwdt| {
+        let timeout = esp_hal::time::Duration::from_secs(VERIFY_SECS + WATCHDOG_MARGIN_SECS);
+        rwdt.set_timeout(RwdtStage::Stage0, timeout);
+        rwdt.set_stage_action(RwdtStage::Stage0, RwdtStageAction::ResetSystem);
+        rwdt.enable();
+    });
+    info!("OTA: watchdog armed for the self-test");
+}
+
+/// Disarms the RWDT once the verdict is valid.
+fn disarm_watchdog() {
+    with_watchdog(Rwdt::disable);
+}
+
 /// Reads what the bootloader left at boot, and records the running version and slot for
-/// `boot_info`. Call it once, before the self-test starts.
+/// `boot_info`. A rolled-back boot also gives the version of the release it rolled back, and a
+/// self-test that waits arms the RWDT. Call it once, before the self-test starts.
 pub fn read_boot(store: &mut Store) -> BootReport {
-    let version = current_version();
     let booted = store.booted_slot().unwrap_or_else(|err| {
         warn!("OTA: running partition unknown: {err:?}");
         None
     });
-    let report = match store.updater() {
-        Ok(mut updater) => {
-            let selected = updater.selected_partition().ok();
-            let state = updater
-                .current_ota_state()
-                .map_or(SlotState::Blank, slot_state);
-            ota_logic::boot_report(selected.is_some() && selected == booted, state)
-        }
-        Err(err) => {
-            warn!("OTA: no OTA layout ({err:?}), the boot is read as normal");
-            BootReport::Normal
-        }
+    let (report, selected) = read_report(store, booted);
+    let rejected = match (report, selected) {
+        (BootReport::RolledBack, Some(slot)) => rolled_back_version(store, slot),
+        _ => None,
     };
+    if report == BootReport::PendingVerify {
+        arm_watchdog();
+    }
     let slot = match booted {
         Some(AppPartitionSubType::Ota0) => 0,
         Some(AppPartitionSubType::Ota1) => 1,
@@ -176,24 +237,69 @@ pub fn read_boot(store: &mut Store) -> BootReport {
         }
     };
     match report {
-        BootReport::PendingVerify => info!("OTA: {version} waits for its self-test"),
+        BootReport::PendingVerify => info!("OTA: {CURRENT} waits for its self-test"),
         BootReport::RolledBack => warn!("OTA: the bootloader rolled back a failed update"),
-        BootReport::Normal => info!("OTA: {version} booted"),
+        BootReport::Normal => info!("OTA: {CURRENT} booted"),
     }
     let info = BootInfo {
-        version,
+        version: CURRENT,
         slot,
         rolled_back: report == BootReport::RolledBack,
+        rejected,
     };
     BOOT.lock(|cell| cell.set(info));
     REPORT.lock(|cell| cell.set(report));
     report
 }
 
+/// Reads the report of the bootloader, and the slot that `otadata` selects. Without an OTA layout
+/// the boot is read as normal, and no slot is selected.
+fn read_report(
+    store: &mut Store,
+    booted: Option<AppPartitionSubType>,
+) -> (BootReport, Option<AppPartitionSubType>) {
+    match store.updater() {
+        Ok(mut updater) => {
+            let selected = updater.selected_partition().ok();
+            let state = updater
+                .current_ota_state()
+                .map_or(SlotState::Blank, slot_state);
+            let report = ota_logic::boot_report(selected.is_some() && selected == booted, state);
+            (report, selected)
+        }
+        Err(err) => {
+            warn!("OTA: no OTA layout ({err:?}), the boot is read as normal");
+            (BootReport::Normal, None)
+        }
+    }
+}
+
+/// Version of the release that the rolled-back `slot` holds. `None` when the flash refuses the
+/// read, or when the image has no readable version.
+fn rolled_back_version(store: &mut Store, slot: AppPartitionSubType) -> Option<Version> {
+    let mut head = [0u8; IMAGE_HEAD_BYTES];
+    if let Err(err) = store.read_app_head(slot, &mut head) {
+        warn!("OTA: rolled-back image unreadable: {err:?}");
+        return None;
+    }
+    match ota_logic::app_version(&head) {
+        Some((major, minor, patch)) => Some(Version {
+            major,
+            minor,
+            patch,
+        }),
+        None => {
+            warn!("OTA: rolled-back image has no readable version");
+            None
+        }
+    }
+}
+
 /// Writes the verdict of the self-test into the running slot. It acts only after `read_boot`
 /// reported `PendingVerify`. Returns `true` when the verdict is written or when there is nothing to
 /// write, and `false` when the write fails, so that the caller can retry it. An invalid verdict
 /// restarts the device whatever the write did, and the bootloader then selects the previous image.
+/// A valid verdict that is written disarms the RWDT.
 pub fn confirm(store: &mut Store, valid: bool) -> bool {
     if report() != BootReport::PendingVerify {
         warn!("OTA: no self-test waits for a verdict");
@@ -210,7 +316,13 @@ pub fn confirm(store: &mut Store, valid: bool) -> bool {
     {
         Ok(()) => {
             REPORT.lock(|cell| cell.set(BootReport::Normal));
-            info!("OTA: self-test verdict written (valid: {valid})");
+            if valid {
+                disarm_watchdog();
+            }
+            info!(
+                "OTA: self-test verdict written (valid: {valid}) after {} s",
+                Instant::now().as_secs()
+            );
             true
         }
         Err(err) => {
@@ -235,12 +347,17 @@ pub async fn check(
     set_status(UpdateStatus::Checking);
     match fetch_latest(stack, rng).await {
         Ok(release) => {
-            let current = current_version();
-            if release.version > current {
+            if is_rejected(release.version) {
+                info!(
+                    "OTA: release {} was rolled back, not offered",
+                    release.version
+                );
+                set_status(UpdateStatus::Rejected(release.version));
+            } else if release.version > CURRENT {
                 info!("OTA: release {} is available", release.version);
                 set_status(UpdateStatus::Available(release.version));
             } else {
-                info!("OTA: up to date at {current}");
+                info!("OTA: up to date at {CURRENT}");
                 set_status(UpdateStatus::UpToDate);
             }
             Ok(release)
@@ -281,29 +398,9 @@ async fn stage(
     store: &mut Store,
     release: &Release,
 ) -> Result<(), UpdateFailure> {
-    if !ota_logic::install_allowed(report()) {
-        warn!("OTA: the running image waits for its self-test, no install before its verdict");
-        return Err(UpdateFailure::NotReady);
-    }
-    require_clock()?;
-    let running = current_version();
-    if release.version <= running {
-        warn!(
-            "OTA: release {} is not newer than {running}",
-            release.version
-        );
-        return Err(UpdateFailure::Release);
-    }
+    check_install(release)?;
     set_status(UpdateStatus::Downloading(0));
-    let location = redirect(stack, rng, release.version).await?;
-    let (host, path) = http::asset_location(&location).ok_or_else(|| {
-        warn!("OTA: the redirect does not name a GitHub asset host");
-        UpdateFailure::Http
-    })?;
-    // `asset_location` admits only letters, digits, `-` and `.` in the host, so it is UTF-8.
-    let host = core::str::from_utf8(host).map_err(|_| UpdateFailure::Http)?;
-    let path = without_fragment(path);
-
+    let (host, path) = asset_target(stack, rng, release.version).await?;
     let mut updater = store.updater().map_err(|err| {
         error!("OTA: partition table unusable: {err:?}");
         UpdateFailure::Flash
@@ -314,6 +411,56 @@ async fn stage(
         UpdateFailure::Flash
     })?;
     info!("OTA: downloading {} into {slot:?}", release.version);
+    download_image(stack, rng, region, release, &host, &path).await?;
+    select_slot(&mut updater, previous)
+}
+
+/// Refuses an install that cannot run now: the running image waits for its self-test, the network
+/// time is not known, or the release is not newer than the running firmware.
+fn check_install(release: &Release) -> Result<(), UpdateFailure> {
+    if !ota_logic::install_allowed(report()) {
+        warn!("OTA: the running image waits for its self-test, no install before its verdict");
+        return Err(UpdateFailure::NotReady);
+    }
+    require_clock()?;
+    if release.version <= CURRENT {
+        warn!(
+            "OTA: release {} is not newer than {CURRENT}",
+            release.version
+        );
+        return Err(UpdateFailure::Release);
+    }
+    Ok(())
+}
+
+/// Host and path of the firmware asset of `version`, as github.com names them. The path has no
+/// `#` fragment, which never goes to the server.
+async fn asset_target(
+    stack: Stack<'static>,
+    rng: &mut impl CryptoRngCore,
+    version: Version,
+) -> Result<(String, Vec<u8>), UpdateFailure> {
+    let location = redirect(stack, rng, version).await?;
+    let (host, path) = http::asset_location(&location).ok_or_else(|| {
+        warn!("OTA: the redirect does not name a GitHub asset host");
+        UpdateFailure::Http
+    })?;
+    // `asset_location` admits only letters, digits, `-` and `.` in the host, so it is UTF-8.
+    let host = core::str::from_utf8(host).map_err(|_| UpdateFailure::Http)?;
+    Ok((String::from(host), without_fragment(path).to_vec()))
+}
+
+/// Downloads the image of `release` from `host` and `path` into `region`, the inactive slot. The
+/// size and the digest are checked at the end, as `Download::finish` checks them.
+async fn download_image(
+    stack: Stack<'static>,
+    rng: &mut impl CryptoRngCore,
+    region: AutoFlashRegion<'_, '_>,
+    release: &Release,
+    host: &str,
+    path: &[u8],
+) -> Result<(), UpdateFailure> {
+    let started = Instant::now();
     let mut download = Download::new(region, release.size);
     match https::get(stack, rng, host, path, ANY, &ASSET_ANCHORS, &mut download).await {
         Ok(()) => {}
@@ -321,24 +468,47 @@ async fn stage(
         Err(err) => return Err(failure(err)),
     }
     download.finish(&release.digest)?;
+    info!(
+        "OTA: downloaded {} bytes in {} ms",
+        release.size,
+        started.elapsed().as_millis()
+    );
+    Ok(())
+}
 
+/// Selects the inactive slot for the next boot, then marks it `New`, so that the bootloader sends
+/// the image to its self-test. When the mark fails, `previous` is selected again.
+fn select_slot(
+    updater: &mut OtaUpdater<'_, '_>,
+    previous: Option<AppPartitionSubType>,
+) -> Result<(), UpdateFailure> {
     updater.activate_next_partition().map_err(|err| {
         error!("OTA: slot selection failed: {err:?}");
         UpdateFailure::Flash
     })?;
+    // Between the two writes, `otadata` designates the new slot, whose state is not `New` yet. A
+    // reset in that window boots the new image without the self-test that the `New` mark starts,
+    // so the mark follows at once.
     if let Err(err) = updater.set_current_ota_state(OtaImageState::New) {
         error!("OTA: image state not written: {err:?}");
-        if let Some(previous) = previous {
-            let reverted = updater
-                .ota_data()
-                .and_then(|mut ota| ota.set_current_app_partition(previous));
-            if let Err(err) = reverted {
-                error!("OTA: selection not reverted: {err:?}");
-            }
-        }
+        revert_selection(updater, previous);
         return Err(UpdateFailure::Flash);
     }
     Ok(())
+}
+
+/// Selects `previous` again, after a failed `New` mark. A failure here is only logged: the
+/// caller already reports the failure of the update.
+fn revert_selection(updater: &mut OtaUpdater<'_, '_>, previous: Option<AppPartitionSubType>) {
+    let Some(previous) = previous else {
+        return;
+    };
+    let reverted = updater
+        .ota_data()
+        .and_then(|mut ota| ota.set_current_app_partition(previous));
+    if let Err(err) = reverted {
+        error!("OTA: selection not reverted: {err:?}");
+    }
 }
 
 /// Reads the latest release from the API. A 404 means that the project has no release yet.
@@ -630,11 +800,6 @@ fn require_clock() -> Result<(), UpdateFailure> {
         warn!("OTA: the network time is not known yet");
         Err(UpdateFailure::NotReady)
     }
-}
-
-/// Version of the running firmware, as `Cargo.toml` gives it.
-fn current_version() -> Version {
-    Version::parse(env!("CARGO_PKG_VERSION").as_bytes()).expect("Cargo.toml holds a version")
 }
 
 /// Failure of a request, when no sink caused it.

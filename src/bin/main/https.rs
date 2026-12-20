@@ -149,7 +149,8 @@ async fn attempt(
 
     let mut read_buf = alloc::vec![0u8; TLS_READ_BUFFER_BYTES];
     let mut write_buf = alloc::vec![0u8; TLS_WRITE_BUFFER_BYTES];
-    let mut tls = TlsConnection::new(socket, &mut read_buf, &mut write_buf);
+    // The connection borrows the socket, so that a failed read can still abort it below.
+    let mut tls = TlsConnection::new(&mut socket, &mut read_buf, &mut write_buf);
     let config = TlsConfig::new().with_server_name(host);
     let started = Instant::now();
     let provider = NetProvider::new(&mut *rng, anchor);
@@ -170,18 +171,26 @@ async fn attempt(
         warn!("HTTPS: request failed: {err:?}");
         Attempt::Failed(HttpsError::Tls)
     })?;
-    receive(&mut tls, sink).await.map_err(Attempt::Failed)?;
+    if let Err(err) = receive(&mut tls, sink).await {
+        // A read that times out, or a response that stops the transfer, must not leave the
+        // connection open on the server side. `abort` asks the stack to reset it, but embassy-net
+        // sends that reset only on a later poll of the stack, so this is a best effort. `tls` is
+        // dropped first, since it holds the socket.
+        drop(tls);
+        socket.abort();
+        return Err(Attempt::Failed(err));
+    }
 
     // Send our close_notify, then our FIN. The peer has already closed, so a failure here does
     // not change the result.
-    let mut socket = match tls.close().await {
+    let closed = match tls.close().await {
         Ok(socket) => socket,
         Err((socket, err)) => {
             debug!("HTTPS: close failed: {err:?}");
             socket
         }
     };
-    socket.close();
+    closed.close();
     Ok(())
 }
 
@@ -189,7 +198,7 @@ async fn attempt(
 /// call. The bytes that follow it in the same read, and every later read, go to the sink as the
 /// body, until the peer closes the stream.
 async fn receive(
-    tls: &mut TlsConnection<'_, TcpSocket<'_>, Aes128GcmSha256>,
+    tls: &mut TlsConnection<'_, &mut TcpSocket<'_>, Aes128GcmSha256>,
     sink: &mut impl Sink,
 ) -> Result<(), HttpsError> {
     let mut head = alloc::vec![0u8; HEAD_BYTES];
@@ -241,7 +250,7 @@ async fn resolve(stack: Stack<'static>, host: &str) -> Result<IpAddress, HttpsEr
 }
 
 async fn send(
-    tls: &mut TlsConnection<'_, TcpSocket<'_>, Aes128GcmSha256>,
+    tls: &mut TlsConnection<'_, &mut TcpSocket<'_>, Aes128GcmSha256>,
     mut data: &[u8],
 ) -> Result<(), TlsError> {
     while !data.is_empty() {
@@ -256,7 +265,7 @@ async fn send(
 
 /// One read of the TLS stream. Returns 0 once the peer has closed the stream.
 async fn read_some(
-    tls: &mut TlsConnection<'_, TcpSocket<'_>, Aes128GcmSha256>,
+    tls: &mut TlsConnection<'_, &mut TcpSocket<'_>, Aes128GcmSha256>,
     buf: &mut [u8],
 ) -> Result<usize, HttpsError> {
     // smoltcp's socket timeout does not bound a read that waits for data once the request is
