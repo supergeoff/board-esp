@@ -468,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "board-esp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cst92xx",
  "embassy-embedded-hal",
