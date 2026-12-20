@@ -863,6 +863,8 @@ mod tests {
         );
         // A retry instant that has already passed adds no wake-up of its own.
         assert_eq!(wake_at(700_000_000, None, None, Some(600_000_000)), None);
+        // A retry due right now is run by this pass of the loop, so it adds no wake-up.
+        assert_eq!(wake_at(600_000_000, None, None, Some(600_000_000)), None);
     }
 
     #[test]

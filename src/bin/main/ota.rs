@@ -60,8 +60,11 @@ const WORD_BYTES: usize = 4;
 /// ends well before this length.
 const IMAGE_HEAD_BYTES: usize = 256;
 /// Seconds that the RWDT allows a self-test beyond `VERIFY_SECS`. The verdict, not the watchdog,
-/// ends a self-test that runs to its deadline.
-const WATCHDOG_MARGIN_SECS: u64 = 30;
+/// ends a self-test that runs to its deadline. The control task reads the verdict between two
+/// Wi-Fi steps, and one chain of steps (association, DHCP, clock, each bounded by 30 s, plus a
+/// disconnection) can last about 100 s. The margin stays above it, so that the watchdog only
+/// catches a hang and never a healthy image that waits for a slow access point.
+const WATCHDOG_MARGIN_SECS: u64 = 120;
 /// Version of the running firmware, read from `Cargo.toml` when the firmware is compiled. A version
 /// that `release::parse_const` refuses fails the build.
 const CURRENT: Version = match release::parse_const(env!("CARGO_PKG_VERSION")) {
@@ -121,7 +124,9 @@ pub enum UpdateStatus {
     Restarting,
     /// The update stopped. The running firmware and the flash map are unchanged.
     Failed(UpdateFailure),
-    /// The release of this version was rolled back at this boot, so it is not offered.
+    /// The release of this version was rolled back, so it is not offered. The bootloader keeps
+    /// the rolled-back slot selected in `otadata` until the next update, so this holds at every
+    /// boot until a newer release is installed or the board is flashed by cable.
     Rejected(Version),
 }
 
@@ -175,7 +180,8 @@ pub fn boot_info() -> BootInfo {
     BOOT.lock(|cell| cell.get())
 }
 
-/// True when `version` is the release that the bootloader rolled back at this boot.
+/// True when `version` is the release that the bootloader rolled back. The rejection lasts until
+/// the next update, as `UpdateStatus::Rejected` explains.
 pub fn is_rejected(version: Version) -> bool {
     boot_info().rejected == Some(version)
 }
@@ -186,25 +192,33 @@ pub fn keep_watchdog(rwdt: Rwdt) {
     WATCHDOG.lock(|cell| *cell.borrow_mut() = Some(rwdt));
 }
 
-/// Runs `action` on the RWDT, when `keep_watchdog` gave it.
-fn with_watchdog(action: impl FnOnce(&mut Rwdt)) {
-    WATCHDOG.lock(|cell| {
-        if let Some(rwdt) = cell.borrow_mut().as_mut() {
+/// Runs `action` on the RWDT, when `keep_watchdog` gave it. Returns whether it did.
+fn with_watchdog(action: impl FnOnce(&mut Rwdt)) -> bool {
+    WATCHDOG.lock(|cell| match cell.borrow_mut().as_mut() {
+        Some(rwdt) => {
             action(rwdt);
+            true
         }
-    });
+        None => false,
+    })
 }
 
 /// Arms the RWDT for a self-test. When no verdict comes in time, the board resets, and the
 /// bootloader then selects the previous image, since the image has not been confirmed.
 fn arm_watchdog() {
-    with_watchdog(|rwdt| {
+    let armed = with_watchdog(|rwdt| {
         let timeout = esp_hal::time::Duration::from_secs(VERIFY_SECS + WATCHDOG_MARGIN_SECS);
         rwdt.set_timeout(RwdtStage::Stage0, timeout);
         rwdt.set_stage_action(RwdtStage::Stage0, RwdtStageAction::ResetSystem);
         rwdt.enable();
+        // The counter may hold time from before; ESP-IDF also feeds the RWDT once it is armed.
+        rwdt.feed();
     });
-    info!("OTA: watchdog armed for the self-test");
+    if armed {
+        info!("OTA: watchdog armed for the self-test");
+    } else {
+        warn!("OTA: no watchdog for the self-test");
+    }
 }
 
 /// Disarms the RWDT once the verdict is valid.

@@ -442,8 +442,8 @@ impl Control {
     }
 
     /// Reads the latest release. A release newer than the running firmware becomes `available`,
-    /// unless the bootloader rolled it back at this boot. A failed check keeps the previous answer,
-    /// and its failure is shown by the update screen. Returns whether the check succeeded.
+    /// unless the bootloader rolled it back (see `UpdateStatus::Rejected`). A failed check keeps the
+    /// previous answer, and its failure is shown by the update screen. Returns whether the check succeeded.
     async fn check_update(&mut self) -> bool {
         // The update futures are large. Boxed, they stay out of the frames of the control task.
         let check = Box::pin(ota::check(self.stack, &mut self.trng));

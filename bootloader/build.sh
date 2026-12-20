@@ -35,7 +35,7 @@ cp "$here/sdkconfig.defaults" "$work/sdkconfig.defaults"
 "$runtime" run --rm -v "$work":/work -w /work "$image" bash -c '
   set -euo pipefail
   if [ "$1" = docker ]; then
-    trap "chown -R $2:$3 /work" EXIT
+    trap "chown -R $2:$3 /work || true" EXIT
   fi
   idf.py create-project bootloader_build
   cd bootloader_build
