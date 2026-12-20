@@ -4,7 +4,7 @@
 # Usage : scripts/release.sh [--features <liste>] [--notes <texte>] [--dry-run]
 #
 #   --features   fonctionnalités Cargo passées à la compilation (ex. ota-broken)
-#   --notes      texte de la release (par défaut : « Version <version> »)
+#   --notes      texte de la release (par défaut : « Version <version> »), suivi des features
 #   --dry-run    compile et produit board-esp.bin, puis s'arrête avant gh
 #
 # Le script exige un arbre Git propre et un commit déjà poussé. Il ne crée jamais la
@@ -33,7 +33,9 @@ if [ -z "$version" ]; then
   exit 1
 fi
 tag="v$version"
-notes=${notes:-"Version $version"}
+notes="${notes:-"Version $version"}
+
+Features : ${features:-aucune}"
 
 # 1. Arbre Git propre. Les dossiers locaux non suivis ne comptent pas.
 dirty=$(git status --porcelain -- . ':(exclude).git-before-per-34' ':(exclude).superpowers')
@@ -68,7 +70,8 @@ pushed=$(git for-each-ref --contains "$commit" --format='%(refname)' refs/remote
 export PATH="$HOME/.rustup/toolchains/esp/xtensa-esp-elf/esp-16.1.0_20260609/xtensa-esp-elf/bin:$PATH"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/board-esp-mac-build}"
 
-cargo_args=(build --release)
+# --locked : la compilation ne doit pas réécrire Cargo.lock après le contrôle d'arbre propre.
+cargo_args=(build --release --locked)
 if [ -n "$features" ]; then
   cargo_args+=(--features "$features")
 fi
