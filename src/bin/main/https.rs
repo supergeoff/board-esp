@@ -140,7 +140,8 @@ async fn attempt(
             return Err(Attempt::Failed(HttpsError::Connect));
         }
     }
-    // The socket gives up when no byte arrives for `TIMEOUT`, which bounds each read.
+    // The socket gives up on connect and on unacknowledged data after `TIMEOUT`; reads have
+    // their own deadline in `read_some`.
     socket.set_timeout(Some(TIMEOUT));
 
     let mut read_buf = alloc::vec![0u8; TLS_READ_BUFFER_BYTES];
@@ -255,12 +256,19 @@ async fn read_some(
     tls: &mut TlsConnection<'_, TcpSocket<'_>, Aes128GcmSha256>,
     buf: &mut [u8],
 ) -> Result<usize, HttpsError> {
-    match tls.read(buf).await {
-        Ok(read) => Ok(read),
-        Err(TlsError::ConnectionClosed) => Ok(0),
-        Err(err) => {
+    // smoltcp's socket timeout does not bound a read that waits for data once the request is
+    // acknowledged, so each read gets its own deadline: a silent server or a lost Wi-Fi link
+    // must end the transfer instead of blocking the network task.
+    match with_timeout(TIMEOUT, tls.read(buf)).await {
+        Ok(Ok(read)) => Ok(read),
+        Ok(Err(TlsError::ConnectionClosed)) => Ok(0),
+        Ok(Err(err)) => {
             warn!("HTTPS: read failed: {err:?}");
             Err(HttpsError::Tls)
+        }
+        Err(_) => {
+            warn!("HTTPS: no data for {} s", TIMEOUT.as_secs());
+            Err(HttpsError::Connect)
         }
     }
 }

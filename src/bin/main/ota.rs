@@ -95,7 +95,8 @@ pub enum UpdateStatus {
     Available(Version),
     /// The firmware is downloading. The value is the share received, in percent.
     Downloading(u8),
-    /// The whole image is read back, and its digest is compared.
+    /// The download is complete, and the SHA-256 of the received bytes is compared with the
+    /// release digest. The flash is not read back; the bootloader checks the image's own hash.
     Verifying,
     /// The new image is selected, and the device restarts.
     Restarting,

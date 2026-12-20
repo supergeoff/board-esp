@@ -66,6 +66,12 @@ slint-build = "=1.19.1"
 [profile.dev.package.esp-radio]
 opt-level = 3
 
+# esp-bootloader-esp-idf 0.7.0 writes OTA sequence 0 when it selects ota_1 from blank otadata,
+# then computes `seq - 1`. The ESP-IDF bootloader does the same in wrapping unsigned arithmetic,
+# so dev builds wrap like release builds instead of panicking after the first update.
+[profile.dev.package.esp-bootloader-esp-idf]
+overflow-checks = false
+
 [profile.dev]
 # The default debug profile is too slow and too big for resource-constrained devices.
 # Always build with some optimizations enabled.
