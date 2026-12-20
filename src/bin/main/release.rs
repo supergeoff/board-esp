@@ -1,0 +1,486 @@
+//! Version and firmware asset of a GitHub release, read from the JSON that
+//! `GET /repos/supergeoff/board-esp/releases/latest` returns.
+//!
+//! This file uses `core` only, so `rustc --test` runs its tests on the Mac. `ota.rs` includes it.
+
+/// Name of the firmware file in a release.
+pub const ASSET: &[u8] = b"board-esp.bin";
+
+/// Deepest nesting of containers that the parser skips inside a member it does not read.
+const MAX_DEPTH: u8 = 16;
+
+/// Version of the firmware, read from a tag such as `v0.2.1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version {
+    pub major: u16,
+    pub minor: u16,
+    pub patch: u16,
+}
+
+impl Version {
+    /// Accepts `0.2.1` and `v0.2.1`. Each of the three fields must hold decimal digits that fit
+    /// in a `u16`. Any suffix, an empty field or a larger number gives `None`.
+    pub fn parse(text: &[u8]) -> Option<Version> {
+        let text = text.strip_prefix(b"v").unwrap_or(text);
+        let mut fields = text.split(|&byte| byte == b'.');
+        let major = u16::try_from(number(fields.next()?)?).ok()?;
+        let minor = u16::try_from(number(fields.next()?)?).ok()?;
+        let patch = u16::try_from(number(fields.next()?)?).ok()?;
+        if fields.next().is_some() {
+            return None;
+        }
+        Some(Version {
+            major,
+            minor,
+            patch,
+        })
+    }
+}
+
+/// Version, size and SHA-256 digest of the firmware asset of a release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Release {
+    pub version: Version,
+    pub size: u32,
+    pub digest: [u8; 32],
+}
+
+/// Why a release gives no usable firmware.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseError {
+    /// The JSON is malformed or truncated.
+    Json,
+    /// `tag_name` is missing or is not a version.
+    NoTag,
+    /// No entry of `assets` is named `ASSET`, or its size is missing or is not an integer.
+    NoAsset,
+    /// The entry has no `sha256:` digest followed by 64 hexadecimal digits.
+    NoDigest,
+}
+
+/// Reads the version from the top-level `tag_name`, and the size and digest of the `ASSET`
+/// entry of the top-level `assets` array. Other fields are skipped, so their text never matches.
+pub fn parse_release(json: &[u8]) -> Result<Release, ReleaseError> {
+    let mut cursor = Cursor {
+        bytes: json,
+        pos: 0,
+    };
+    let mut tag = None;
+    let mut asset = None;
+    if cursor.enter(b'{', b'}')? {
+        loop {
+            let key = cursor.read_string()?;
+            cursor.expect(b':')?;
+            match key {
+                b"tag_name" => tag = cursor.read_string_or_skip()?,
+                b"assets" => asset = cursor.read_assets()?,
+                _ => cursor.skip_value(0)?,
+            }
+            if !cursor.next_item(b'}')? {
+                break;
+            }
+        }
+    }
+    cursor.skip_ws();
+    if cursor.pos != json.len() {
+        return Err(ReleaseError::Json);
+    }
+    let version = tag.and_then(Version::parse).ok_or(ReleaseError::NoTag)?;
+    let asset = asset.ok_or(ReleaseError::NoAsset)?;
+    let size = asset.size.ok_or(ReleaseError::NoAsset)?;
+    let digest = parse_digest(asset.digest).ok_or(ReleaseError::NoDigest)?;
+    Ok(Release {
+        version,
+        size,
+        digest,
+    })
+}
+
+/// Fields of an entry of `assets` that the release needs.
+#[derive(Default)]
+struct Asset<'a> {
+    name: Option<&'a [u8]>,
+    size: Option<u32>,
+    digest: Option<&'a [u8]>,
+}
+
+/// Reads JSON bytes in order. It checks the structure (strings, colons, commas and brackets)
+/// and skips the values it does not need.
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn bump(&mut self) -> Option<u8> {
+        let byte = self.peek()?;
+        self.pos += 1;
+        Some(byte)
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.pos += 1;
+        }
+    }
+
+    fn expect(&mut self, byte: u8) -> Result<(), ReleaseError> {
+        self.skip_ws();
+        if self.peek() == Some(byte) {
+            self.pos += 1;
+            Ok(())
+        } else {
+            Err(ReleaseError::Json)
+        }
+    }
+
+    /// Opens an object or an array. Returns `false` when it is empty, and then consumes its
+    /// closing bracket.
+    fn enter(&mut self, open: u8, close: u8) -> Result<bool, ReleaseError> {
+        self.expect(open)?;
+        self.skip_ws();
+        if self.peek() == Some(close) {
+            self.pos += 1;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Ends a member or an element. A comma means that another one follows, and the closing
+    /// bracket means that none does.
+    fn next_item(&mut self, close: u8) -> Result<bool, ReleaseError> {
+        self.skip_ws();
+        match self.bump() {
+            Some(b',') => Ok(true),
+            Some(byte) if byte == close => Ok(false),
+            _ => Err(ReleaseError::Json),
+        }
+    }
+
+    /// Returns the raw bytes between the quotes. Escapes are skipped, not decoded, so callers
+    /// compare the raw text.
+    fn read_string(&mut self) -> Result<&'a [u8], ReleaseError> {
+        self.expect(b'"')?;
+        let start = self.pos;
+        loop {
+            match self.bump() {
+                Some(b'"') => return Ok(&self.bytes[start..self.pos - 1]),
+                Some(b'\\') => {
+                    self.bump().ok_or(ReleaseError::Json)?;
+                }
+                Some(_) => {}
+                None => return Err(ReleaseError::Json),
+            }
+        }
+    }
+
+    /// Returns a run of number characters. The digits are not checked here.
+    fn read_number(&mut self) -> Result<&'a [u8], ReleaseError> {
+        self.skip_ws();
+        let start = self.pos;
+        while matches!(
+            self.peek(),
+            Some(b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+        ) {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return Err(ReleaseError::Json);
+        }
+        Ok(&self.bytes[start..self.pos])
+    }
+
+    /// Accepts `true`, `false` and `null`.
+    fn read_literal(&mut self) -> Result<(), ReleaseError> {
+        let start = self.pos;
+        while matches!(self.peek(), Some(b'a'..=b'z')) {
+            self.pos += 1;
+        }
+        match &self.bytes[start..self.pos] {
+            b"true" | b"false" | b"null" => Ok(()),
+            _ => Err(ReleaseError::Json),
+        }
+    }
+
+    /// Skips one value of any kind. `depth` counts the containers that enclose it.
+    fn skip_value(&mut self, depth: u8) -> Result<(), ReleaseError> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'"') => self.read_string().map(|_| ()),
+            Some(b'{') => self.skip_container(b'{', b'}', depth),
+            Some(b'[') => self.skip_container(b'[', b']', depth),
+            Some(b'-' | b'0'..=b'9') => self.read_number().map(|_| ()),
+            Some(b't' | b'f' | b'n') => self.read_literal(),
+            _ => Err(ReleaseError::Json),
+        }
+    }
+
+    fn skip_container(&mut self, open: u8, close: u8, depth: u8) -> Result<(), ReleaseError> {
+        if depth >= MAX_DEPTH {
+            return Err(ReleaseError::Json);
+        }
+        if !self.enter(open, close)? {
+            return Ok(());
+        }
+        loop {
+            if open == b'{' {
+                self.read_string()?;
+                self.expect(b':')?;
+            }
+            self.skip_value(depth + 1)?;
+            if !self.next_item(close)? {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Reads a string value, or skips the value and returns `None` when it is not a string.
+    fn read_string_or_skip(&mut self) -> Result<Option<&'a [u8]>, ReleaseError> {
+        self.skip_ws();
+        if self.peek() == Some(b'"') {
+            self.read_string().map(Some)
+        } else {
+            self.skip_value(0).map(|()| None)
+        }
+    }
+
+    /// Reads an integer that fits in a `u32`. Any other value is skipped and gives `None`.
+    fn read_u32_or_skip(&mut self) -> Result<Option<u32>, ReleaseError> {
+        self.skip_ws();
+        if matches!(self.peek(), Some(b'0'..=b'9')) {
+            Ok(number(self.read_number()?))
+        } else {
+            self.skip_value(0).map(|()| None)
+        }
+    }
+
+    /// Reads the `assets` array and returns its first entry named `ASSET`. Every entry is read
+    /// to the end, so a truncated array is always an error. A value that is not an array is
+    /// skipped and gives `None`.
+    fn read_assets(&mut self) -> Result<Option<Asset<'a>>, ReleaseError> {
+        let mut found = None;
+        self.skip_ws();
+        if self.peek() != Some(b'[') {
+            self.skip_value(0)?;
+            return Ok(None);
+        }
+        if self.enter(b'[', b']')? {
+            loop {
+                let entry = self.read_asset()?;
+                if found.is_none() && entry.name == Some(ASSET) {
+                    found = Some(entry);
+                }
+                if !self.next_item(b']')? {
+                    break;
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Reads one entry of `assets`. An entry that is not an object has no fields.
+    fn read_asset(&mut self) -> Result<Asset<'a>, ReleaseError> {
+        let mut asset = Asset::default();
+        self.skip_ws();
+        if self.peek() != Some(b'{') {
+            self.skip_value(0)?;
+            return Ok(asset);
+        }
+        if self.enter(b'{', b'}')? {
+            loop {
+                let key = self.read_string()?;
+                self.expect(b':')?;
+                match key {
+                    b"name" => asset.name = self.read_string_or_skip()?,
+                    b"size" => asset.size = self.read_u32_or_skip()?,
+                    b"digest" => asset.digest = self.read_string_or_skip()?,
+                    _ => self.skip_value(0)?,
+                }
+                if !self.next_item(b'}')? {
+                    break;
+                }
+            }
+        }
+        Ok(asset)
+    }
+}
+
+/// Reads a field of decimal digits. An empty field, another byte or an overflow gives `None`.
+fn number(field: &[u8]) -> Option<u32> {
+    if field.is_empty() {
+        return None;
+    }
+    field.iter().try_fold(0u32, |value, &byte| {
+        let digit = byte.checked_sub(b'0').filter(|&digit| digit <= 9)?;
+        value.checked_mul(10)?.checked_add(u32::from(digit))
+    })
+}
+
+/// Reads `sha256:` followed by 64 hexadecimal digits, in upper or lower case.
+fn parse_digest(text: Option<&[u8]>) -> Option<[u8; 32]> {
+    let hex = text?.strip_prefix(b"sha256:")?;
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut digest = [0u8; 32];
+    for (byte, pair) in digest.iter_mut().zip(hex.chunks(2)) {
+        *byte = (hex_digit(pair[0])? << 4) | hex_digit(pair[1])?;
+    }
+    Some(digest)
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RELEASE: &[u8] = r#"{
+  "url": "https://api.github.com/repos/supergeoff/board-esp/releases/12345",
+  "tag_name": "v0.2.1",
+  "name": "board-esp 0.2.1",
+  "draft": false,
+  "prerelease": false,
+  "body": "Première release OTA.",
+  "assets": [
+    {
+      "url": "https://api.github.com/repos/supergeoff/board-esp/releases/assets/1",
+      "name": "board-esp.sha256",
+      "size": 98,
+      "digest": "sha256:7232627c1343512de6cf217d8657538f1796dba7e0a4f4b149f699f6e6571b47",
+      "uploader": { "login": "supergeoff", "type": "User" },
+      "browser_download_url": "https://github.com/supergeoff/board-esp/releases/download/v0.2.1/board-esp.sha256"
+    },
+    {
+      "url": "https://api.github.com/repos/supergeoff/board-esp/releases/assets/2",
+      "name": "board-esp.bin",
+      "size": 1234567,
+      "digest": "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "uploader": { "login": "supergeoff", "type": "User" },
+      "browser_download_url": "https://github.com/supergeoff/board-esp/releases/download/v0.2.1/board-esp.bin"
+    }
+  ]
+}"#.as_bytes();
+
+    const EXPECTED_DIGEST: [u8; 32] = [
+        0x9f, 0x86, 0xd0, 0x81, 0x88, 0x4c, 0x7d, 0x65, 0x9a, 0x2f, 0xea, 0xa0, 0xc5, 0x5a, 0xd0,
+        0x15, 0xa3, 0xbf, 0x4f, 0x1b, 0x2b, 0x0b, 0x82, 0x2c, 0xd1, 0x5d, 0x6c, 0x15, 0xb0, 0xf0,
+        0x0a, 0x08,
+    ];
+
+    #[test]
+    fn version_parse() {
+        assert_eq!(
+            Version::parse(b"v0.2.1"),
+            Some(Version {
+                major: 0,
+                minor: 2,
+                patch: 1
+            })
+        );
+        assert_eq!(Version::parse(b"0.2.1"), Version::parse(b"v0.2.1"));
+        assert!(Version::parse(b"0.10.0").unwrap() > Version::parse(b"0.9.9").unwrap());
+        assert_eq!(Version::parse(b"0.2"), None);
+        assert_eq!(Version::parse(b"v0.2.1-rc1"), None);
+        assert_eq!(Version::parse(b"0..1"), None);
+        assert_eq!(Version::parse(b"0.70000.0"), None);
+        assert_eq!(
+            Version::parse(b"0.65535.0"),
+            Some(Version {
+                major: 0,
+                minor: 65_535,
+                patch: 0
+            })
+        );
+    }
+
+    #[test]
+    fn release_parses() {
+        let release = parse_release(RELEASE).unwrap();
+        assert_eq!(
+            release.version,
+            Version {
+                major: 0,
+                minor: 2,
+                patch: 1
+            }
+        );
+        assert_eq!(release.size, 1_234_567);
+        assert_eq!(release.digest, EXPECTED_DIGEST);
+    }
+
+    #[test]
+    fn body_text_does_not_match() {
+        // The body holds a fake version and a fake asset. Only the `assets` array counts.
+        let json = br#"{
+  "tag_name": "v0.2.1",
+  "body": "Ancien format : \"tag_name\":\"v9.9.9\", \"name\":\"board-esp.bin\",\"size\":1",
+  "assets": [
+    {"name": "board-esp.bin", "size": 1234567, "digest": "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}
+  ]
+}"#;
+        let release = parse_release(json).unwrap();
+        assert_eq!(release.version.patch, 1);
+        assert_eq!(release.size, 1_234_567);
+    }
+
+    #[test]
+    fn escaped_strings() {
+        // `\\"` ends with an escaped backslash, so the quote after it closes the string.
+        let json = br#"{
+  "body": "Guillemets \"x\", antislash \\, \u00e9 et fin \\",
+  "tag_name": "v0.2.1",
+  "assets": [{"name": "board-esp.bin", "size": 7, "digest": "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}]
+}"#;
+        let release = parse_release(json).unwrap();
+        assert_eq!(release.size, 7);
+        assert_eq!(release.digest, EXPECTED_DIGEST);
+    }
+
+    #[test]
+    fn digest_accepts_upper_case() {
+        let json = br#"{"tag_name":"v0.2.1","assets":[{"name":"board-esp.bin","size":1,"digest":"sha256:9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08"}]}"#;
+        assert_eq!(parse_release(json).unwrap().digest, EXPECTED_DIGEST);
+    }
+
+    #[test]
+    fn nesting_is_bounded() {
+        let sixteen = br#"{"tag_name":"v0.2.1","x":[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]],"assets":[{"name":"board-esp.bin","size":1,"digest":"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}]}"#;
+        assert!(parse_release(sixteen).is_ok());
+        let seventeen = br#"{"tag_name":"v0.2.1","x":[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]],"assets":[{"name":"board-esp.bin","size":1,"digest":"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}]}"#;
+        assert_eq!(parse_release(seventeen), Err(ReleaseError::Json));
+    }
+
+    #[test]
+    fn release_errors() {
+        let no_tag = br#"{"assets":[{"name":"board-esp.bin","size":1,"digest":"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}]}"#;
+        assert_eq!(parse_release(no_tag), Err(ReleaseError::NoTag));
+        let latest_tag = br#"{"tag_name":"latest","assets":[{"name":"board-esp.bin","size":1,"digest":"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}]}"#;
+        assert_eq!(parse_release(latest_tag), Err(ReleaseError::NoTag));
+        let no_asset = br#"{"tag_name":"v0.2.1","assets":[{"name":"board-esp.sha256","size":1,"digest":"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}]}"#;
+        assert_eq!(parse_release(no_asset), Err(ReleaseError::NoAsset));
+        let no_digest = br#"{"tag_name":"v0.2.1","assets":[{"name":"board-esp.bin","size":1}]}"#;
+        assert_eq!(parse_release(no_digest), Err(ReleaseError::NoDigest));
+        let null_digest =
+            br#"{"tag_name":"v0.2.1","assets":[{"name":"board-esp.bin","size":1,"digest":null}]}"#;
+        assert_eq!(parse_release(null_digest), Err(ReleaseError::NoDigest));
+        let short_digest = br#"{"tag_name":"v0.2.1","assets":[{"name":"board-esp.bin","size":1,"digest":"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a0"}]}"#;
+        assert_eq!(parse_release(short_digest), Err(ReleaseError::NoDigest));
+        let truncated = br#"{"tag_name":"v0.2.1","assets":[{"name":"board-esp.bin","size":1"#;
+        assert_eq!(parse_release(truncated), Err(ReleaseError::Json));
+        let assets_not_array = br#"{"tag_name":"v0.2.1","assets":null}"#;
+        assert_eq!(parse_release(assets_not_array), Err(ReleaseError::NoAsset));
+        assert_eq!(parse_release(b"[]"), Err(ReleaseError::Json));
+    }
+}
