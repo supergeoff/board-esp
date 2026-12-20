@@ -64,7 +64,7 @@ export component Phase3 inherits Window {
     in property <bool> nlms-mode;
     // Campaign progress, nlms builds only: 1 to 20 for the take, then 100 (done) or 101 (aborted).
     in property <int> diag-progress: 0;
-    // Wi-Fi menu: 0 main screen, 1 network list, 2 password. Set by the Rust side.
+    // Wi-Fi menu: 0 main screen, 1 network list, 2 password, 3 update. Set by the Rust side.
     in property <int> screen: 0;
     in property <string> status-text;
     in property <[WifiRow]> networks;
@@ -74,6 +74,14 @@ export component Phase3 inherits Window {
     in property <string> password-text;
     in property <bool> password-shown;
     in property <bool> connect-enabled;
+    // Update: the banner of the main screen, and the lines of the update screen.
+    in property <string> update-banner;
+    in property <string> update-version;
+    in property <string> update-latest;
+    in property <string> update-progress;
+    in property <bool> update-failed;
+    in property <string> update-notice;
+    in property <bool> install-enabled;
     private property <int> page: 0;
     private property <bool> mic-gesture;
     callback play(int);
@@ -88,12 +96,24 @@ export component Phase3 inherits Window {
     callback connect();
     callback cancel();
     callback forget();
+    callback open-update();
+    callback check-update();
+    callback install();
+    callback close-update();
 
     // Embeds the « ê » of the Rust text « Requête HTTPS ». Slint embeds only the characters of
     // string literals, and this text is shown by the status line, not by a literal.
     Text {
         visible: false;
         text: "ê";
+    }
+
+    // Embeds the glyphs of the update texts that the Rust side writes: the banner, the version and
+    // latest lines, the progress and failure texts, and the rollback notice. Their words are listed
+    // here, since the Rust texts are not literals of this file.
+    Text {
+        visible: false;
+        text: "Version disponible Dernière version inconnue installation annulée À jour Recherche… Non recherchée Téléchargement Vérification Redémarrage Échec : réseau TLS HTTP release image empreinte flash pas encore prêt Occupé, réessayer 0123456789 % (ota_0) (ota_1)";
     }
 
     changed screen => {
@@ -121,6 +141,18 @@ export component Phase3 inherits Window {
             height: parent.height;
             clicked => { root.open-wifi(); }
         }
+    }
+
+    if root.screen == 0 : Text {
+        x: 63px;
+        y: 74px;
+        width: 340px;
+        height: 24px;
+        text: root.update-banner;
+        color: #9fd8c4;
+        font-size: 16px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
     }
 
     if root.screen == 0 : Text {
@@ -299,6 +331,16 @@ export component Phase3 inherits Window {
             height: 34px;
             caption: "Oublier";
             clicked => { root.forget(); }
+        }
+
+        // Centred under « Retour » and « Oublier », which stays inside the round display.
+        WifiButton {
+            x: 153px;
+            y: 392px;
+            width: 160px;
+            height: 34px;
+            caption: "Mise à jour";
+            clicked => { root.open-update(); }
         }
     }
 
@@ -572,6 +614,98 @@ export component Phase3 inherits Window {
             caption: "Connecter";
             active: root.connect-enabled;
             clicked => { root.connect(); }
+        }
+    }
+
+    // Update screen: installed version, latest release, progress or failure, rollback notice, then
+    // « Retour », « Rechercher » and « Installer ».
+    if root.screen == 3 : Rectangle {
+        Text {
+            x: 68px;
+            y: 84px;
+            width: 330px;
+            height: 24px;
+            text: "Mise à jour";
+            color: #ffffff;
+            font-size: 18px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        Text {
+            x: 68px;
+            y: 124px;
+            width: 330px;
+            height: 22px;
+            text: root.update-version;
+            color: #cfe0f5;
+            font-size: 16px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        Text {
+            x: 68px;
+            y: 150px;
+            width: 330px;
+            height: 22px;
+            text: root.update-latest;
+            color: #cfe0f5;
+            font-size: 16px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        Text {
+            x: 68px;
+            y: 196px;
+            width: 330px;
+            height: 26px;
+            text: root.update-progress;
+            color: root.update-failed ? #ffb4a0 : #ffffff;
+            font-size: 18px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        Text {
+            x: 68px;
+            y: 232px;
+            width: 330px;
+            height: 20px;
+            text: root.update-notice;
+            color: #c9d6e8;
+            font-size: 14px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        WifiButton {
+            x: 68px;
+            y: 350px;
+            width: 104px;
+            height: 34px;
+            caption: "Retour";
+            clicked => { root.close-update(); }
+        }
+
+        WifiButton {
+            x: 178px;
+            y: 350px;
+            width: 118px;
+            height: 34px;
+            caption: "Rechercher";
+            clicked => { root.check-update(); }
+        }
+
+        WifiButton {
+            x: 302px;
+            y: 350px;
+            width: 96px;
+            height: 34px;
+            caption: "Installer";
+            active: root.install-enabled;
+            clicked => { root.install(); }
         }
     }
 

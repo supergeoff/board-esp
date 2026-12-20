@@ -6,6 +6,7 @@ extern crate alloc;
 
 use alloc::{
     boxed::Box,
+    format,
     rc::Rc,
     string::{String, ToString},
     vec::Vec,
@@ -116,6 +117,8 @@ use frame_stats::FrameStats;
 use framebuffer::{FRAME_HEIGHT, FRAME_WIDTH, FRAMEBUFFER_PIXELS};
 use net::{Command, Failure, Status};
 use networks::{Auth, MAX_NETWORKS, Network};
+use ota::{BootInfo, UpdateStatus};
+use release::Version;
 
 esp_bootloader_esp_idf::esp_app_desc!();
 slint::include_modules!();
@@ -259,6 +262,12 @@ async fn main(spawner: Spawner) -> ! {
     };
     if let Some(layout) = framebuffer::psram_layout(pointer, bytes) {
         if let Ok(mut display) = start_display() {
+            // The rollback test: this build fails before its self-test, so the bootloader
+            // selects the previous image at the next reset. `cfg!` rather than `#[cfg]`, since a
+            // cfg-gated panic would make the code after it unreachable in that build.
+            if cfg!(feature = "ota-broken") {
+                panic!("ota-broken: this build fails before its self-test");
+            }
             // SAFETY: The live PSRAM mapping is permanent. The checked layout keeps the
             // aligned, exclusively owned heap after the aligned framebuffer, within PSRAM.
             let framebuffer = unsafe {
@@ -649,6 +658,7 @@ enum Screen {
     Main = 0,
     List = 1,
     Password = 2,
+    Update = 3,
 }
 
 /// What the status line shows: the Paris time, or a text.
@@ -726,6 +736,76 @@ struct Attempt {
     connecting: bool,
 }
 
+/// What the update screen and the banner show. It is read from the update and the boot each frame,
+/// and the screen is written only when it changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct UpdateView {
+    status: UpdateStatus,
+    boot: BootInfo,
+    available: Option<Version>,
+}
+
+impl UpdateView {
+    fn now() -> UpdateView {
+        UpdateView {
+            status: ota::status(),
+            boot: ota::boot_info(),
+            available: net::available(),
+        }
+    }
+
+    /// Banner of the main screen, under the status line. Empty when no newer release exists.
+    fn banner(&self) -> String {
+        self.available
+            .map(|version| format!("Version {version} disponible"))
+            .unwrap_or_default()
+    }
+
+    fn version_line(&self) -> String {
+        let slot = match self.boot.slot {
+            1 => "ota_1",
+            _ => "ota_0",
+        };
+        format!("Version {} ({slot})", self.boot.version)
+    }
+
+    fn latest_line(&self) -> String {
+        match (self.available, self.status) {
+            (Some(version), _) => format!("Dernière version {version}"),
+            (None, UpdateStatus::UpToDate) => "À jour".into(),
+            (None, UpdateStatus::Checking) => "Recherche…".into(),
+            (None, UpdateStatus::Idle) => "Non recherchée".into(),
+            (None, _) => "Dernière version inconnue".into(),
+        }
+    }
+
+    /// Progress of the update, or the failure of its last step. The flag tells a failure.
+    fn progress_line(&self) -> (String, bool) {
+        match self.status {
+            UpdateStatus::Downloading(percent) => (format!("Téléchargement {percent} %"), false),
+            UpdateStatus::Verifying => ("Vérification".into(), false),
+            UpdateStatus::Restarting => ("Redémarrage".into(), false),
+            UpdateStatus::Failed(failure) => (ota_logic::failure_text(failure).into(), true),
+            UpdateStatus::Idle
+            | UpdateStatus::Checking
+            | UpdateStatus::UpToDate
+            | UpdateStatus::Available(_) => (String::new(), false),
+        }
+    }
+
+    /// « Installer » is enabled when a newer release exists and no step of the update runs.
+    fn installable(&self) -> bool {
+        self.available.is_some()
+            && !matches!(
+                self.status,
+                UpdateStatus::Checking
+                    | UpdateStatus::Downloading(_)
+                    | UpdateStatus::Verifying
+                    | UpdateStatus::Restarting
+            )
+    }
+}
+
 /// Wi-Fi menu. The callbacks change this state. `update`, called once per frame, takes the radio
 /// results and writes the changes to the Slint properties, so only the loop writes them.
 ///
@@ -747,6 +827,8 @@ struct WifiScreen {
     /// Set by a change of the fields above, so that `update` writes them once.
     dirty: bool,
     line: Option<Line>,
+    /// The update view that the screen shows, to write it again only when it changes.
+    update_seen: Option<UpdateView>,
 }
 
 impl WifiScreen {
@@ -765,6 +847,7 @@ impl WifiScreen {
             attempt: None,
             dirty: true,
             line: None,
+            update_seen: None,
         }
     }
 
@@ -877,9 +960,9 @@ impl WifiScreen {
         self.dirty = true;
     }
 
-    /// « Retour » on the list, « Annuler » on the password screen. Nothing on the main screen.
-    /// « Annuler » works during an attempt too: the attempt is no longer followed here, and the
-    /// status line shows its outcome.
+    /// « Retour » on the list, « Annuler » on the password screen, « Retour » on the update screen.
+    /// Nothing on the main screen. « Annuler » works during an attempt too: the attempt is no longer
+    /// followed here, and the status line shows its outcome.
     fn cancel(&mut self) {
         match self.screen {
             Screen::List => self.screen = Screen::Main,
@@ -889,6 +972,7 @@ impl WifiScreen {
                 self.attempt = None;
                 self.screen = Screen::Main;
             }
+            Screen::Update => self.screen = Screen::List,
             Screen::Main => return,
         }
         self.error = "";
@@ -907,6 +991,47 @@ impl WifiScreen {
         }
     }
 
+    /// « Mise à jour » on the list: opens the update screen.
+    fn open_update(&mut self) {
+        if self.screen == Screen::List {
+            self.screen = Screen::Update;
+            self.error = "";
+            self.dirty = true;
+        }
+    }
+
+    /// « Rechercher » and « Installer » on the update screen.
+    fn check_update(&mut self) {
+        self.update_request(Command::CheckUpdate);
+    }
+
+    fn install(&mut self) {
+        self.update_request(Command::Install);
+    }
+
+    /// Sends an update command. A refusal before the network time is known gives the failure that
+    /// the update reports for the same case, and a refusal while the radio is busy gives « Occupé ».
+    fn update_request(&mut self, command: Command) {
+        if self.screen != Screen::Update {
+            return;
+        }
+        self.error = if net::request(command) {
+            ""
+        } else if net::status() == Status::Ready {
+            BUSY_TEXT
+        } else {
+            ota_logic::failure_text(ota_logic::UpdateFailure::NotReady)
+        };
+        self.dirty = true;
+    }
+
+    /// « Retour » on the update screen: back to the list.
+    fn close_update(&mut self) {
+        if self.screen == Screen::Update {
+            self.cancel();
+        }
+    }
+
     /// Called once per frame: takes the scan result, follows the attempt, then writes the changes.
     fn update(&mut self, ui: &Phase3) {
         if let Some(count) = net::take_scan(&mut self.scanned) {
@@ -921,9 +1046,11 @@ impl WifiScreen {
             self.line = Some(line);
             ui.set_status_text(line.text());
         }
-        if self.dirty {
+        let view = UpdateView::now();
+        if self.dirty || self.update_seen != Some(view) {
             self.dirty = false;
-            self.write(ui);
+            self.update_seen = Some(view);
+            self.write(ui, view);
         }
     }
 
@@ -963,7 +1090,7 @@ impl WifiScreen {
         }
     }
 
-    fn write(&self, ui: &Phase3) {
+    fn write(&self, ui: &Phase3, view: UpdateView) {
         ui.set_screen(self.screen as i32);
         ui.set_networks(self.rows());
         ui.set_network_name(self.chosen.as_ref().map(ssid_text).unwrap_or_default());
@@ -972,6 +1099,24 @@ impl WifiScreen {
         ui.set_password_text(self.password_text());
         ui.set_password_shown(self.shown);
         ui.set_connect_enabled(self.entry.can_connect(true));
+        ui.set_update_banner(view.banner().into());
+        ui.set_update_version(view.version_line().into());
+        ui.set_update_latest(view.latest_line().into());
+        // A refusal of the last command replaces the progress line until the next change.
+        let (progress, failed) = if self.error.is_empty() {
+            view.progress_line()
+        } else {
+            (self.error.into(), true)
+        };
+        ui.set_update_progress(progress.into());
+        ui.set_update_failed(failed);
+        let notice = if view.boot.rolled_back {
+            "Dernière installation annulée"
+        } else {
+            ""
+        };
+        ui.set_update_notice(notice.into());
+        ui.set_install_enabled(view.installable());
     }
 
     fn rows(&self) -> ModelRc<WifiRow> {
@@ -1012,6 +1157,36 @@ fn new_wifi_screen() -> Rc<RefCell<WifiScreen>> {
     Rc::new(RefCell::new(WifiScreen::new()))
 }
 
+/// Connects the callbacks of the Wi-Fi menu. Outside `run_slint`, so that its frame stays small.
+fn wire_wifi(ui: &Phase3, wifi: &Rc<RefCell<WifiScreen>>) {
+    let state = wifi.clone();
+    ui.on_open_wifi(move || state.borrow_mut().open_list());
+    let state = wifi.clone();
+    ui.on_rescan(move || state.borrow_mut().rescan());
+    let state = wifi.clone();
+    ui.on_pick(move |index| state.borrow_mut().pick(index as usize));
+    let state = wifi.clone();
+    ui.on_key(move |text| state.borrow_mut().key(&text));
+    let state = wifi.clone();
+    ui.on_erase(move || state.borrow_mut().erase());
+    let state = wifi.clone();
+    ui.on_toggle_shown(move || state.borrow_mut().toggle_shown());
+    let state = wifi.clone();
+    ui.on_connect(move || state.borrow_mut().connect());
+    let state = wifi.clone();
+    ui.on_cancel(move || state.borrow_mut().cancel());
+    let state = wifi.clone();
+    ui.on_forget(move || state.borrow_mut().forget());
+    let state = wifi.clone();
+    ui.on_open_update(move || state.borrow_mut().open_update());
+    let state = wifi.clone();
+    ui.on_check_update(move || state.borrow_mut().check_update());
+    let state = wifi.clone();
+    ui.on_install(move || state.borrow_mut().install());
+    let state = wifi.clone();
+    ui.on_close_update(move || state.borrow_mut().close_update());
+}
+
 async fn run_slint(
     display: &mut Co5300<'_>,
     framebuffer: &mut [Rgb565Pixel],
@@ -1033,24 +1208,7 @@ async fn run_slint(
         }
     });
     let wifi = new_wifi_screen();
-    let state = wifi.clone();
-    ui.on_open_wifi(move || state.borrow_mut().open_list());
-    let state = wifi.clone();
-    ui.on_rescan(move || state.borrow_mut().rescan());
-    let state = wifi.clone();
-    ui.on_pick(move |index| state.borrow_mut().pick(index as usize));
-    let state = wifi.clone();
-    ui.on_key(move |text| state.borrow_mut().key(&text));
-    let state = wifi.clone();
-    ui.on_erase(move || state.borrow_mut().erase());
-    let state = wifi.clone();
-    ui.on_toggle_shown(move || state.borrow_mut().toggle_shown());
-    let state = wifi.clone();
-    ui.on_connect(move || state.borrow_mut().connect());
-    let state = wifi.clone();
-    ui.on_cancel(move || state.borrow_mut().cancel());
-    let state = wifi.clone();
-    ui.on_forget(move || state.borrow_mut().forget());
+    wire_wifi(&ui, &wifi);
     window.set_size(PhysicalSize::new(
         u32::from(FRAME_WIDTH),
         u32::from(FRAME_HEIGHT),

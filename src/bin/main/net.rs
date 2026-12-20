@@ -6,7 +6,7 @@
 #[path = "net_state.rs"]
 mod state;
 
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use core::{
     cell::Cell,
     sync::atomic::{AtomicBool, Ordering},
@@ -39,6 +39,9 @@ pub use state::{Failure, Status};
 use crate::credentials::Credentials;
 use crate::https_time;
 use crate::networks::{Auth, MAX_NETWORKS, Network, rank};
+use crate::ota::{self, SCREEN_READY, TOUCH_READY};
+use crate::ota_logic::{self, BootReport, VERIFY_SECS, Verdict};
+use crate::release::{Release, Version};
 use crate::store::Store;
 
 /// Longest wait for the association, and for the DHCP address after it.
@@ -51,13 +54,17 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const RADIO_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Sockets of the network stack: DHCP, DNS and the TCP connection of the time request.
 const SOCKETS: usize = 3;
+/// While the self-test waits, the control task re-reads its checks at this interval.
+const VERDICT_POLL: Duration = Duration::from_secs(1);
 
 /// Request from the screen. A `Connect` carries the typed credentials, which reach the flash
-/// only after the link has an address.
+/// only after the link has an address. `CheckUpdate` and `Install` need the network time.
 pub enum Command {
     Scan,
     Connect(Credentials, Auth),
     Forget,
+    CheckUpdate,
+    Install,
 }
 
 /// Result of the last scan: the networks by signal, and how many are valid.
@@ -76,17 +83,24 @@ static BUSY: Mutex<CriticalSectionRawMutex, Cell<bool>> = Mutex::new(Cell::new(f
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static COMMANDS: Channel<CriticalSectionRawMutex, Command, 1> = Channel::new();
 static SCAN: Mutex<CriticalSectionRawMutex, Cell<Option<ScanResult>>> = Mutex::new(Cell::new(None));
+/// Version of the newest release, when it is newer than the running firmware.
+static AVAILABLE: Mutex<CriticalSectionRawMutex, Cell<Option<Version>>> =
+    Mutex::new(Cell::new(None));
 static RESOURCES: StaticCell<StackResources<SOCKETS>> = StaticCell::new();
+/// The saved record and the flash map. The control task holds a reference, so that its frame
+/// stays small: the record has an inline buffer.
+static STORE: StaticCell<Store> = StaticCell::new();
 
 /// Asks the control task to run `command`. Returns `false` and changes nothing when a command is
-/// already queued or running, when an attempt is in progress, when the radio is not running, or
-/// when the network's security mode cannot be joined.
+/// already queued or running, when an attempt is in progress, when the radio is not running, when
+/// the network's security mode cannot be joined, or when an update command runs before the network
+/// time is known.
 pub fn request(command: Command) -> bool {
     if !RUNNING.load(Ordering::Relaxed) || !joinable(&command) {
         return false;
     }
     let accepted = BUSY.lock(|busy| {
-        if busy.get() || status() == Status::Connecting {
+        if busy.get() || status() == Status::Connecting || !time_ok_for(&command, status()) {
             return false;
         }
         busy.set(true);
@@ -106,13 +120,27 @@ pub fn request(command: Command) -> bool {
 fn joinable(command: &Command) -> bool {
     match command {
         Command::Connect(_, auth) => !matches!(auth, Auth::Wpa3 | Auth::Unsupported),
-        Command::Scan | Command::Forget => true,
+        Command::Scan | Command::Forget | Command::CheckUpdate | Command::Install => true,
+    }
+}
+
+/// False for an update command while the network time is not known, since the certificate dates
+/// depend on it. `Ready` is the status in which the link is up and the time is known.
+fn time_ok_for(command: &Command, status: Status) -> bool {
+    match command {
+        Command::CheckUpdate | Command::Install => status == Status::Ready,
+        Command::Scan | Command::Connect(_, _) | Command::Forget => true,
     }
 }
 
 /// Status line for the screen, read without waiting.
 pub fn status() -> Status {
     STATUS.lock(|status| status.get())
+}
+
+/// Version of the newest release, when it is newer than the running firmware. Read without waiting.
+pub fn available() -> Option<Version> {
+    AVAILABLE.lock(|cell| cell.get())
 }
 
 /// Returns the last scan once, with its networks in `out` and their count. `None` when no new scan
@@ -135,6 +163,10 @@ pub fn take_scan(out: &mut [Network; MAX_NETWORKS]) -> Option<usize> {
 /// leaves `Failed(Radio)`: the screen, the touch and the audio keep running.
 pub fn start(spawner: Spawner, wifi: WIFI<'static>, flash: FLASH<'static>) {
     let Some(store) = Store::new(flash) else {
+        return fail_radio();
+    };
+    let Some(store) = STORE.try_init(store) else {
+        error!("Wi-Fi: flash store already taken");
         return fail_radio();
     };
     // The controller starts the radio. The random source is only usable after that.
@@ -200,7 +232,7 @@ async fn network_task(mut runner: Runner<'static, Interface>) {
 async fn control_task(
     controller: WifiController<'static>,
     stack: Stack<'static>,
-    store: Store,
+    store: &'static mut Store,
     trng: Trng,
 ) {
     RUNNING.store(true, Ordering::Relaxed);
@@ -215,6 +247,10 @@ async fn control_task(
         pending: None,
         saved: None,
         heap_logged: false,
+        started: Instant::now(),
+        verify_by: None,
+        checked: false,
+        available: None,
     };
     control.run().await
 }
@@ -230,7 +266,7 @@ enum Trigger {
 struct Control {
     controller: WifiController<'static>,
     stack: Stack<'static>,
-    store: Store,
+    store: &'static mut Store,
     trng: Trng,
     phase: Phase,
     /// The radio is associated. Set by `join`, cleared when the link drops.
@@ -242,6 +278,14 @@ struct Control {
     /// The saved record, kept in RAM so that a retry needs no flash read.
     saved: Option<Credentials>,
     heap_logged: bool,
+    /// When the firmware started. The self-test counts its seconds from here.
+    started: Instant,
+    /// Deadline of the self-test. Set only when the bootloader left this image waiting for it.
+    verify_by: Option<Instant>,
+    /// The first update check of this boot has run.
+    checked: bool,
+    /// The newest release, when it is newer than the running firmware.
+    available: Option<Release>,
 }
 
 impl Control {
@@ -252,6 +296,7 @@ impl Control {
             "Wi-Fi: saved network {}",
             if saved { "found" } else { "absent" }
         );
+        self.read_boot();
         self.dispatch(Event::Boot { saved }).await;
         loop {
             match self.wait().await {
@@ -264,18 +309,36 @@ impl Control {
                     self.dispatch(Event::Lost).await;
                 }
                 Trigger::Timer => {
-                    self.deadline = None;
-                    self.dispatch(Event::Timer).await;
+                    if self.timer_due() {
+                        self.deadline = None;
+                        self.dispatch(Event::Timer).await;
+                    }
                 }
             }
+            if self.after_dispatch() {
+                self.check_update().await;
+            }
         }
+    }
+
+    /// Reads what the bootloader left at boot. An image that waits for its self-test gets its
+    /// deadline here, counted from the start of the firmware.
+    fn read_boot(&mut self) {
+        if ota::read_boot(self.store) == BootReport::PendingVerify {
+            self.verify_by = Some(self.started + Duration::from_secs(VERIFY_SECS));
+        }
+    }
+
+    /// True when the phase timer has run out.
+    fn timer_due(&self) -> bool {
+        self.deadline.is_some_and(|at| at <= Instant::now())
     }
 
     /// Waits for a command, a link drop or the timer, whichever comes first.
     async fn wait(&self) -> Trigger {
         let link = self.link;
         let controller = &self.controller;
-        let deadline = self.deadline;
+        let wake = self.wake_at();
         let lost = async {
             if link {
                 let _ = controller.wait_for_disconnect_async().await;
@@ -284,7 +347,7 @@ impl Control {
             }
         };
         let timer = async {
-            match deadline {
+            match wake {
                 Some(at) => Timer::at(at).await,
                 None => core::future::pending::<()>().await,
             }
@@ -296,6 +359,16 @@ impl Control {
         }
     }
 
+    /// When the control task wakes up next without a command: the phase timer, or the self-test
+    /// deadline. While the self-test waits, the task also wakes every `VERDICT_POLL`, so that its
+    /// verdict follows the checks within a second.
+    fn wake_at(&self) -> Option<Instant> {
+        let poll = self
+            .verify_by
+            .map(|at| at.min(Instant::now() + VERDICT_POLL));
+        [self.deadline, poll].into_iter().flatten().min()
+    }
+
     async fn command(&mut self, command: Command) {
         match command {
             Command::Scan => self.dispatch(Event::Command(Kind::Scan)).await,
@@ -304,7 +377,67 @@ impl Control {
                 self.pending = Some((credentials, auth));
                 self.dispatch(Event::Command(Kind::Connect)).await;
             }
+            Command::CheckUpdate => self.check_update().await,
+            Command::Install => self.install().await,
         }
+    }
+
+    /// Runs after each wake-up. While the self-test waits, it applies the verdict: `Valid` keeps
+    /// the image, and `Invalid` restarts the board so that the bootloader selects the previous one.
+    /// Returns true the first time the network time is known, when the update check of this boot
+    /// must run; the caller awaits it.
+    fn after_dispatch(&mut self) -> bool {
+        let time = self.phase == Phase::Ready;
+        if self.verify_by.is_some() {
+            let elapsed = self.started.elapsed().as_secs();
+            let screen = SCREEN_READY.load(Ordering::Relaxed);
+            let touch = TOUCH_READY.load(Ordering::Relaxed);
+            match ota_logic::verdict(screen, touch, time, elapsed) {
+                Verdict::Wait => {}
+                Verdict::Valid => {
+                    ota::confirm(self.store, true);
+                    self.verify_by = None;
+                }
+                Verdict::Invalid => ota::confirm(self.store, false),
+            }
+        }
+        if time && !self.checked {
+            self.checked = true;
+            return true;
+        }
+        false
+    }
+
+    /// Reads the latest release. A release newer than the running firmware becomes `available`.
+    /// A failed check keeps the previous answer, and its failure is shown by the update screen.
+    async fn check_update(&mut self) {
+        // The update futures are large. Boxed, they stay out of the frames of the control task.
+        let check = Box::pin(ota::check(self.stack, &mut self.trng));
+        if let Ok(release) = check.await {
+            let running = ota::boot_info().version;
+            self.set_available((release.version > running).then_some(release));
+        }
+    }
+
+    /// Installs `available`. `ota::install` returns only when the update stopped, and the update
+    /// screen shows why. The Wi-Fi state carries on as before.
+    async fn install(&mut self) {
+        let Some(release) = self.available else {
+            warn!("OTA: no newer release to install");
+            return;
+        };
+        let install = Box::pin(ota::install(
+            self.stack,
+            &mut self.trng,
+            self.store,
+            &release,
+        ));
+        let _ = install.await;
+    }
+
+    fn set_available(&mut self, release: Option<Release>) {
+        self.available = release;
+        AVAILABLE.lock(|cell| cell.set(release.map(|release| release.version)));
     }
 
     /// Applies an event, then the effects it produces, until an effect produces no event.

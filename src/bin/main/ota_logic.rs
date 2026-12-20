@@ -51,6 +51,42 @@ pub fn boot_report(selected_is_booted: bool, state: SlotState) -> BootReport {
     }
 }
 
+/// Why an update stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateFailure {
+    /// The network time is not known yet, so the certificate dates cannot be checked.
+    NotReady,
+    /// The DNS lookup or the TCP connection failed, or a request got no answer in time.
+    Network,
+    /// The handshake failed, or no pinned root verified the server.
+    Tls,
+    /// An answer is not the one that the update expects.
+    Http,
+    /// The release names no usable firmware.
+    Release,
+    /// The image does not fit the slot, is not built for this chip, or differs in size from the
+    /// release.
+    Image,
+    /// The SHA-256 of the image differs from the digest of the release.
+    Digest,
+    /// The flash refused a read, an erase or a write.
+    Flash,
+}
+
+/// Short French text that the update screen shows for a failure.
+pub fn failure_text(failure: UpdateFailure) -> &'static str {
+    match failure {
+        UpdateFailure::NotReady => "Échec : pas encore prêt",
+        UpdateFailure::Network => "Échec : réseau",
+        UpdateFailure::Tls => "Échec : TLS",
+        UpdateFailure::Http => "Échec : HTTP",
+        UpdateFailure::Release => "Échec : release",
+        UpdateFailure::Image => "Échec : image",
+        UpdateFailure::Digest => "Échec : empreinte",
+        UpdateFailure::Flash => "Échec : flash",
+    }
+}
+
 /// Outcome of the self-test.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -66,7 +102,6 @@ pub enum Verdict {
 /// `elapsed_secs` counts the seconds since the start. When all three checks pass, the verdict is
 /// `Valid` whatever the elapsed time. Otherwise it is `Invalid` once `VERIFY_SECS` have passed,
 /// and `Wait` before that.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by Task 8"))]
 pub fn verdict(screen: bool, touch: bool, time: bool, elapsed_secs: u64) -> Verdict {
     if screen && touch && time {
         Verdict::Valid
@@ -215,6 +250,41 @@ mod tests {
         assert_eq!(boot_report(true, SlotState::Aborted), BootReport::Normal);
         assert_eq!(boot_report(true, SlotState::Undefined), BootReport::Normal);
         assert_eq!(boot_report(false, SlotState::Undefined), BootReport::Normal);
+    }
+
+    #[test]
+    fn failure_texts() {
+        assert_eq!(
+            failure_text(UpdateFailure::NotReady),
+            "Échec : pas encore prêt"
+        );
+        assert_eq!(failure_text(UpdateFailure::Network), "Échec : réseau");
+        assert_eq!(failure_text(UpdateFailure::Tls), "Échec : TLS");
+        assert_eq!(failure_text(UpdateFailure::Http), "Échec : HTTP");
+        assert_eq!(failure_text(UpdateFailure::Release), "Échec : release");
+        assert_eq!(failure_text(UpdateFailure::Image), "Échec : image");
+        assert_eq!(failure_text(UpdateFailure::Digest), "Échec : empreinte");
+        assert_eq!(failure_text(UpdateFailure::Flash), "Échec : flash");
+    }
+
+    #[test]
+    fn failure_texts_are_distinct() {
+        let all = [
+            UpdateFailure::NotReady,
+            UpdateFailure::Network,
+            UpdateFailure::Tls,
+            UpdateFailure::Http,
+            UpdateFailure::Release,
+            UpdateFailure::Image,
+            UpdateFailure::Digest,
+            UpdateFailure::Flash,
+        ];
+        for (index, failure) in all.iter().enumerate() {
+            assert!(failure_text(*failure).starts_with("Échec : "));
+            for other in &all[index + 1..] {
+                assert_ne!(failure_text(*failure), failure_text(*other));
+            }
+        }
     }
 
     #[test]

@@ -26,7 +26,7 @@ use crate::{
     http,
     https::{self, Anchor, HttpsError, Sink},
     https_time,
-    ota_logic::{self, BootReport, SlotState, WriteError, Writer},
+    ota_logic::{self, BootReport, SlotState, UpdateFailure, WriteError, Writer},
     release::{self, Release, Version},
     store::Store,
 };
@@ -104,30 +104,7 @@ pub enum UpdateStatus {
     Failed(UpdateFailure),
 }
 
-/// Why an update stopped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UpdateFailure {
-    /// The network time is not known yet, so the certificate dates cannot be checked.
-    NotReady,
-    /// The DNS lookup or the TCP connection failed, or a request got no answer in time.
-    Network,
-    /// The handshake failed, or no pinned root verified the server.
-    Tls,
-    /// An answer is not the one that the update expects.
-    Http,
-    /// The release names no usable firmware.
-    Release,
-    /// The image does not fit the slot, is not built for this chip, or differs in size from the
-    /// release.
-    Image,
-    /// The SHA-256 of the image differs from the digest of the release.
-    Digest,
-    /// The flash refused a read, an erase or a write.
-    Flash,
-}
-
 /// What the bootloader started, as `read_boot` found it.
-#[expect(dead_code, reason = "wired by Task 8")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BootInfo {
     /// Version of the running firmware.
@@ -154,20 +131,17 @@ static REPORT: Mutex<CriticalSectionRawMutex, Cell<BootReport>> =
     Mutex::new(Cell::new(BootReport::Normal));
 
 /// State of the update.
-#[expect(dead_code, reason = "wired by Task 8")]
 pub fn status() -> UpdateStatus {
     STATUS.lock(|cell| cell.get())
 }
 
 /// What the bootloader started, as `read_boot` found it.
-#[expect(dead_code, reason = "wired by Task 8")]
 pub fn boot_info() -> BootInfo {
     BOOT.lock(|cell| cell.get())
 }
 
 /// Reads what the bootloader left at boot, and records the running version and slot for
 /// `boot_info`. Call it once, before the self-test starts.
-#[expect(dead_code, reason = "wired by Task 8")]
 pub fn read_boot(store: &mut Store) -> BootReport {
     let version = current_version();
     let booted = store.booted_slot().unwrap_or_else(|err| {
@@ -213,7 +187,6 @@ pub fn read_boot(store: &mut Store) -> BootReport {
 /// Writes the verdict of the self-test into the running slot. It acts only after `read_boot`
 /// reported `PendingVerify`. An invalid verdict restarts the device, and the bootloader then
 /// selects the previous image.
-#[expect(dead_code, reason = "wired by Task 8")]
 pub fn confirm(store: &mut Store, valid: bool) {
     if REPORT.lock(|cell| cell.get()) != BootReport::PendingVerify {
         warn!("OTA: no self-test waits for a verdict");
@@ -243,7 +216,6 @@ pub fn confirm(store: &mut Store, valid: bool) {
 
 /// Reads the latest release from the GitHub API, and publishes whether it is newer than the
 /// running firmware. The network time must be known, since the certificate dates depend on it.
-#[expect(dead_code, reason = "wired by Task 8")]
 pub async fn check(
     stack: Stack<'static>,
     rng: &mut impl CryptoRngCore,
@@ -272,7 +244,6 @@ pub async fn check(
 /// Downloads the firmware of `release` into the inactive slot, selects that slot and restarts.
 /// The function returns only on failure. On failure the running firmware and the flash map are
 /// unchanged.
-#[expect(dead_code, reason = "wired by Task 8")]
 pub async fn install(
     stack: Stack<'static>,
     rng: &mut impl CryptoRngCore,
