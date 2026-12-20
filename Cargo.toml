@@ -3,7 +3,7 @@ edition      = "2024"
 license      = "GPL-3.0-or-later"
 name         = "board-esp"
 rust-version = "1.100"
-version      = "0.2.1"
+version      = "0.2.0"
 
 [[bin]]
 name = "board-esp"
