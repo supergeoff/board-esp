@@ -126,13 +126,19 @@ static BOOT: Mutex<CriticalSectionRawMutex, Cell<BootInfo>> = Mutex::new(Cell::n
     slot: 0,
     rolled_back: false,
 }));
-/// Report of the last `read_boot`. `confirm` acts only when it is `PendingVerify`.
+/// Report of the last `read_boot`. `confirm` acts only when it is `PendingVerify`, and `install`
+/// refuses while it is.
 static REPORT: Mutex<CriticalSectionRawMutex, Cell<BootReport>> =
     Mutex::new(Cell::new(BootReport::Normal));
 
 /// State of the update.
 pub fn status() -> UpdateStatus {
     STATUS.lock(|cell| cell.get())
+}
+
+/// Report of the last `read_boot`, as `confirm` leaves it.
+fn report() -> BootReport {
+    REPORT.lock(|cell| cell.get())
 }
 
 /// What the bootloader started, as `read_boot` found it.
@@ -185,33 +191,39 @@ pub fn read_boot(store: &mut Store) -> BootReport {
 }
 
 /// Writes the verdict of the self-test into the running slot. It acts only after `read_boot`
-/// reported `PendingVerify`. An invalid verdict restarts the device, and the bootloader then
-/// selects the previous image.
-pub fn confirm(store: &mut Store, valid: bool) {
-    if REPORT.lock(|cell| cell.get()) != BootReport::PendingVerify {
+/// reported `PendingVerify`. Returns `true` when the verdict is written or when there is nothing to
+/// write, and `false` when the write fails, so that the caller can retry it. An invalid verdict
+/// restarts the device whatever the write did, and the bootloader then selects the previous image.
+pub fn confirm(store: &mut Store, valid: bool) -> bool {
+    if report() != BootReport::PendingVerify {
         warn!("OTA: no self-test waits for a verdict");
-        return;
+        return true;
     }
     let state = if valid {
         OtaImageState::Valid
     } else {
         OtaImageState::Invalid
     };
-    match store
+    let written = match store
         .updater()
         .and_then(|mut updater| updater.set_current_ota_state(state))
     {
         Ok(()) => {
             REPORT.lock(|cell| cell.set(BootReport::Normal));
             info!("OTA: self-test verdict written (valid: {valid})");
+            true
         }
-        Err(err) => error!("OTA: verdict not written: {err:?}"),
-    }
+        Err(err) => {
+            error!("OTA: verdict not written: {err:?}");
+            false
+        }
+    };
     if !valid {
         // The bootloader sees the slot still pending or invalid after the reset, and rolls back.
         warn!("OTA: self-test failed, restarting for the rollback");
         esp_hal::system::software_reset();
     }
+    written
 }
 
 /// Reads the latest release from the GitHub API, and publishes whether it is newer than the
@@ -269,6 +281,10 @@ async fn stage(
     store: &mut Store,
     release: &Release,
 ) -> Result<(), UpdateFailure> {
+    if !ota_logic::install_allowed(report()) {
+        warn!("OTA: the running image waits for its self-test, no install before its verdict");
+        return Err(UpdateFailure::NotReady);
+    }
     require_clock()?;
     let running = current_version();
     if release.version <= running {

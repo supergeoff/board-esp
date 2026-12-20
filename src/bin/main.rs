@@ -769,40 +769,36 @@ impl UpdateView {
         format!("Version {} ({slot})", self.boot.version)
     }
 
-    fn latest_line(&self) -> String {
-        match (self.available, self.status) {
-            (Some(version), _) => format!("Dernière version {version}"),
-            (None, UpdateStatus::UpToDate) => "À jour".into(),
-            (None, UpdateStatus::Checking) => "Recherche…".into(),
-            (None, UpdateStatus::Idle) => "Non recherchée".into(),
-            (None, _) => "Dernière version inconnue".into(),
+    /// Stage of the update, without the version that an available release carries.
+    fn state(&self) -> ota_logic::UpdateState {
+        match self.status {
+            UpdateStatus::Idle => ota_logic::UpdateState::Idle,
+            UpdateStatus::Checking => ota_logic::UpdateState::Checking,
+            UpdateStatus::UpToDate => ota_logic::UpdateState::UpToDate,
+            UpdateStatus::Available(_) => ota_logic::UpdateState::Available,
+            UpdateStatus::Downloading(percent) => ota_logic::UpdateState::Downloading(percent),
+            UpdateStatus::Verifying => ota_logic::UpdateState::Verifying,
+            UpdateStatus::Restarting => ota_logic::UpdateState::Restarting,
+            UpdateStatus::Failed(failure) => ota_logic::UpdateState::Failed(failure),
         }
     }
 
+    /// Text of the « Dernière version » line.
+    fn latest_line(&self) -> ota_logic::Text {
+        let latest = self
+            .available
+            .map(|version| (version.major, version.minor, version.patch));
+        ota_logic::latest_line(latest, self.state())
+    }
+
     /// Progress of the update, or the failure of its last step. The flag tells a failure.
-    fn progress_line(&self) -> (String, bool) {
-        match self.status {
-            UpdateStatus::Downloading(percent) => (format!("Téléchargement {percent} %"), false),
-            UpdateStatus::Verifying => ("Vérification".into(), false),
-            UpdateStatus::Restarting => ("Redémarrage".into(), false),
-            UpdateStatus::Failed(failure) => (ota_logic::failure_text(failure).into(), true),
-            UpdateStatus::Idle
-            | UpdateStatus::Checking
-            | UpdateStatus::UpToDate
-            | UpdateStatus::Available(_) => (String::new(), false),
-        }
+    fn progress_line(&self) -> (ota_logic::Text, bool) {
+        ota_logic::progress_line(self.state())
     }
 
     /// « Installer » is enabled when a newer release exists and no step of the update runs.
     fn installable(&self) -> bool {
-        self.available.is_some()
-            && !matches!(
-                self.status,
-                UpdateStatus::Checking
-                    | UpdateStatus::Downloading(_)
-                    | UpdateStatus::Verifying
-                    | UpdateStatus::Restarting
-            )
+        ota_logic::installable(self.available.is_some(), self.state())
     }
 }
 
@@ -822,6 +818,9 @@ struct WifiScreen {
     shown: bool,
     /// Error of the last action. It replaces the notice while it is set.
     error: &'static str,
+    /// Status of the update when its last command was refused. The refusal replaces the progress
+    /// line while the update keeps this status.
+    refused: Option<UpdateStatus>,
     /// Connection requested from the password screen, until its result is known.
     attempt: Option<Attempt>,
     /// Set by a change of the fields above, so that `update` writes them once.
@@ -844,6 +843,7 @@ impl WifiScreen {
             entry: Entry::new(),
             shown: false,
             error: "",
+            refused: None,
             attempt: None,
             dirty: true,
             line: None,
@@ -1011,17 +1011,21 @@ impl WifiScreen {
 
     /// Sends an update command. A refusal before the network time is known gives the failure that
     /// the update reports for the same case, and a refusal while the radio is busy gives « Occupé ».
+    /// The refusal keeps the status that the update has at that moment, see `write`.
     fn update_request(&mut self, command: Command) {
         if self.screen != Screen::Update {
             return;
         }
-        self.error = if net::request(command) {
-            ""
-        } else if net::status() == Status::Ready {
-            BUSY_TEXT
-        } else {
-            ota_logic::failure_text(ota_logic::UpdateFailure::NotReady)
-        };
+        self.error = "";
+        self.refused = None;
+        if !net::request(command) {
+            self.error = if net::status() == Status::Ready {
+                BUSY_TEXT
+            } else {
+                ota_logic::failure_text(ota_logic::UpdateFailure::NotReady)
+            };
+            self.refused = Some(ota::status());
+        }
         self.dirty = true;
     }
 
@@ -1101,14 +1105,14 @@ impl WifiScreen {
         ui.set_connect_enabled(self.entry.can_connect(true));
         ui.set_update_banner(view.banner().into());
         ui.set_update_version(view.version_line().into());
-        ui.set_update_latest(view.latest_line().into());
-        // A refusal of the last command replaces the progress line until the next change.
-        let (progress, failed) = if self.error.is_empty() {
-            view.progress_line()
-        } else {
+        ui.set_update_latest(view.latest_line().as_str().into());
+        let (progress, failed): (SharedString, bool) = if self.refusal_shown(view) {
             (self.error.into(), true)
+        } else {
+            let (line, failed) = view.progress_line();
+            (line.as_str().into(), failed)
         };
-        ui.set_update_progress(progress.into());
+        ui.set_update_progress(progress);
         ui.set_update_failed(failed);
         let notice = if view.boot.rolled_back {
             "Dernière installation annulée"
@@ -1117,6 +1121,12 @@ impl WifiScreen {
         };
         ui.set_update_notice(notice.into());
         ui.set_install_enabled(view.installable());
+    }
+
+    /// True while the refusal of the last update command is the progress text. It holds until the
+    /// update leaves the status that it had when the command was refused.
+    fn refusal_shown(&self, view: UpdateView) -> bool {
+        !self.error.is_empty() && self.refused == Some(view.status)
     }
 
     fn rows(&self) -> ModelRc<WifiRow> {

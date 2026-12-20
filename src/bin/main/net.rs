@@ -40,7 +40,7 @@ use crate::credentials::Credentials;
 use crate::https_time;
 use crate::networks::{Auth, MAX_NETWORKS, Network, rank};
 use crate::ota::{self, SCREEN_READY, TOUCH_READY};
-use crate::ota_logic::{self, BootReport, VERIFY_SECS, Verdict};
+use crate::ota_logic::{self, BootReport, VERIFY_SECS};
 use crate::release::{Release, Version};
 use crate::store::Store;
 
@@ -54,8 +54,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const RADIO_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Sockets of the network stack: DHCP, DNS and the TCP connection of the time request.
 const SOCKETS: usize = 3;
-/// While the self-test waits, the control task re-reads its checks at this interval.
-const VERDICT_POLL: Duration = Duration::from_secs(1);
 
 /// Request from the screen. A `Connect` carries the typed credentials, which reach the flash
 /// only after the link has an address. `CheckUpdate` and `Install` need the network time.
@@ -247,7 +245,6 @@ async fn control_task(
         pending: None,
         saved: None,
         heap_logged: false,
-        started: Instant::now(),
         verify_by: None,
         checked: false,
         available: None,
@@ -278,9 +275,8 @@ struct Control {
     /// The saved record, kept in RAM so that a retry needs no flash read.
     saved: Option<Credentials>,
     heap_logged: bool,
-    /// When the firmware started. The self-test counts its seconds from here.
-    started: Instant,
-    /// Deadline of the self-test. Set only when the bootloader left this image waiting for it.
+    /// Deadline of the self-test, in the embassy clock that counts from the boot. Set only when the
+    /// bootloader left this image waiting for it.
     verify_by: Option<Instant>,
     /// The first update check of this boot has run.
     checked: bool,
@@ -322,10 +318,10 @@ impl Control {
     }
 
     /// Reads what the bootloader left at boot. An image that waits for its self-test gets its
-    /// deadline here, counted from the start of the firmware.
+    /// deadline here: `VERIFY_SECS` after the boot, since the embassy clock starts at the boot.
     fn read_boot(&mut self) {
         if ota::read_boot(self.store) == BootReport::PendingVerify {
-            self.verify_by = Some(self.started + Duration::from_secs(VERIFY_SECS));
+            self.verify_by = Some(Instant::from_secs(VERIFY_SECS));
         }
     }
 
@@ -360,13 +356,14 @@ impl Control {
     }
 
     /// When the control task wakes up next without a command: the phase timer, or the self-test
-    /// deadline. While the self-test waits, the task also wakes every `VERDICT_POLL`, so that its
-    /// verdict follows the checks within a second.
+    /// deadline. The decision is `ota_logic::wake_at`, which works on microseconds since the boot.
     fn wake_at(&self) -> Option<Instant> {
-        let poll = self
-            .verify_by
-            .map(|at| at.min(Instant::now() + VERDICT_POLL));
-        [self.deadline, poll].into_iter().flatten().min()
+        ota_logic::wake_at(
+            Instant::now().as_micros(),
+            self.deadline.map(|at| at.as_micros()),
+            self.verify_by.map(|at| at.as_micros()),
+        )
+        .map(Instant::from_micros)
     }
 
     async fn command(&mut self, command: Command) {
@@ -384,28 +381,28 @@ impl Control {
 
     /// Runs after each wake-up. While the self-test waits, it applies the verdict: `Valid` keeps
     /// the image, and `Invalid` restarts the board so that the bootloader selects the previous one.
-    /// Returns true the first time the network time is known, when the update check of this boot
-    /// must run; the caller awaits it.
+    /// The deadline is cleared only once `Valid` is written, so a failed write is retried at the
+    /// next wake-up. Returns true the first time the network time is known, when the update check
+    /// of this boot must run; the caller awaits it.
     fn after_dispatch(&mut self) -> bool {
-        let time = self.phase == Phase::Ready;
-        if self.verify_by.is_some() {
-            let elapsed = self.started.elapsed().as_secs();
-            let screen = SCREEN_READY.load(Ordering::Relaxed);
-            let touch = TOUCH_READY.load(Ordering::Relaxed);
-            match ota_logic::verdict(screen, touch, time, elapsed) {
-                Verdict::Wait => {}
-                Verdict::Valid => {
-                    ota::confirm(self.store, true);
-                    self.verify_by = None;
-                }
-                Verdict::Invalid => ota::confirm(self.store, false),
+        let step = ota_logic::self_test_step(
+            self.verify_by.is_some(),
+            SCREEN_READY.load(Ordering::Relaxed),
+            TOUCH_READY.load(Ordering::Relaxed),
+            self.phase == Phase::Ready,
+            Instant::now().as_secs(),
+            self.checked,
+        );
+        if let Some(valid) = step.confirm {
+            let written = ota::confirm(self.store, valid);
+            if valid && written {
+                self.verify_by = None;
             }
         }
-        if time && !self.checked {
+        if step.check {
             self.checked = true;
-            return true;
         }
-        false
+        step.check
     }
 
     /// Reads the latest release. A release newer than the running firmware becomes `available`.

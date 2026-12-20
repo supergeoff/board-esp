@@ -51,6 +51,12 @@ pub fn boot_report(selected_is_booted: bool, state: SlotState) -> BootReport {
     }
 }
 
+/// True when an update may write a new image. The bootloader refuses `esp_ota_begin` while the
+/// running image waits for its self-test, so `PendingVerify` refuses the update.
+pub fn install_allowed(report: BootReport) -> bool {
+    report != BootReport::PendingVerify
+}
+
 /// Why an update stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpdateFailure {
@@ -87,6 +93,140 @@ pub fn failure_text(failure: UpdateFailure) -> &'static str {
     }
 }
 
+/// Stage of the update, as the update screen shows it. It mirrors `ota::UpdateStatus` without the
+/// version that `Available` carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading(u8),
+    Verifying,
+    Restarting,
+    Failed(UpdateFailure),
+}
+
+/// Longest line of the update screen, in bytes. Every text of this module fits.
+const LINE_BYTES: usize = 48;
+
+/// One line of the update screen. The module has no allocator, so the line is built in a fixed
+/// buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Text {
+    bytes: [u8; LINE_BYTES],
+    len: usize,
+}
+
+impl Text {
+    fn new() -> Text {
+        Text {
+            bytes: [0; LINE_BYTES],
+            len: 0,
+        }
+    }
+
+    fn push_str(&mut self, text: &str) {
+        self.push_bytes(text.as_bytes());
+    }
+
+    /// Appends `bytes`. A text that does not fit is left out, so the line always holds whole texts.
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        let end = self.len + bytes.len();
+        if end <= LINE_BYTES {
+            self.bytes[self.len..end].copy_from_slice(bytes);
+            self.len = end;
+        }
+    }
+
+    /// Appends `number` in decimal.
+    fn push_number(&mut self, mut number: u32) {
+        let mut digits = [0u8; 10];
+        let mut at = digits.len();
+        loop {
+            at -= 1;
+            digits[at] = b'0' + (number % 10) as u8;
+            number /= 10;
+            if number == 0 {
+                break;
+            }
+        }
+        self.push_bytes(&digits[at..]);
+    }
+
+    /// The text of the line. Only whole UTF-8 texts are pushed, so the bytes are UTF-8.
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
+    }
+}
+
+/// Text of the « Dernière version » line. `latest` is the version of a newer release, as
+/// `(major, minor, patch)`. Without one, the text follows the stage of the update.
+pub fn latest_line(latest: Option<(u16, u16, u16)>, state: UpdateState) -> Text {
+    let mut line = Text::new();
+    match latest {
+        Some((major, minor, patch)) => {
+            line.push_str("Dernière version ");
+            line.push_number(u32::from(major));
+            line.push_str(".");
+            line.push_number(u32::from(minor));
+            line.push_str(".");
+            line.push_number(u32::from(patch));
+        }
+        None => line.push_str(match state {
+            UpdateState::UpToDate => "À jour",
+            UpdateState::Checking => "Recherche…",
+            UpdateState::Idle => "Non recherchée",
+            _ => "Dernière version inconnue",
+        }),
+    }
+    line
+}
+
+/// Text of the progress line, and whether it reports a failure. A stage without a step to report
+/// gives an empty line.
+pub fn progress_line(state: UpdateState) -> (Text, bool) {
+    let mut line = Text::new();
+    let failed = match state {
+        UpdateState::Downloading(percent) => {
+            line.push_str("Téléchargement ");
+            line.push_number(u32::from(percent));
+            line.push_str(" %");
+            false
+        }
+        UpdateState::Verifying => {
+            line.push_str("Vérification");
+            false
+        }
+        UpdateState::Restarting => {
+            line.push_str("Redémarrage");
+            false
+        }
+        UpdateState::Failed(failure) => {
+            line.push_str(failure_text(failure));
+            true
+        }
+        UpdateState::Idle
+        | UpdateState::Checking
+        | UpdateState::UpToDate
+        | UpdateState::Available => false,
+    };
+    (line, failed)
+}
+
+/// « Installer » is enabled when a newer release exists and no step of the update runs. `newer`
+/// tells whether such a release exists.
+pub fn installable(newer: bool, state: UpdateState) -> bool {
+    newer
+        && !matches!(
+            state,
+            UpdateState::Checking
+                | UpdateState::Downloading(_)
+                | UpdateState::Verifying
+                | UpdateState::Restarting
+        )
+}
+
 /// Outcome of the self-test.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -110,6 +250,52 @@ pub fn verdict(screen: bool, touch: bool, time: bool, elapsed_secs: u64) -> Verd
     } else {
         Verdict::Wait
     }
+}
+
+/// What the control task does after a wake-up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Step {
+    /// The verdict to write into the running slot: `Some(true)` confirms the image, `Some(false)`
+    /// rejects it, and `None` keeps waiting or means that no self-test runs.
+    pub confirm: Option<bool>,
+    /// The first update check of the boot starts now.
+    pub check: bool,
+}
+
+/// Decides what a wake-up of the control task does. `waiting` tells whether the self-test waits
+/// for its verdict, and `screen`, `touch` and `time` tell whether each check passed. `elapsed_secs`
+/// counts the seconds since boot, and `checked` tells whether the first update check of the boot
+/// has run already.
+pub fn self_test_step(
+    waiting: bool,
+    screen: bool,
+    touch: bool,
+    time: bool,
+    elapsed_secs: u64,
+    checked: bool,
+) -> Step {
+    let outcome = verdict(screen, touch, time, elapsed_secs);
+    let confirm = match (waiting, outcome) {
+        (true, Verdict::Valid) => Some(true),
+        (true, Verdict::Invalid) => Some(false),
+        _ => None,
+    };
+    Step {
+        confirm,
+        check: time && !checked,
+    }
+}
+
+/// Interval at which a waiting self-test is checked again, in microseconds.
+pub const VERDICT_POLL_US: u64 = 1_000_000;
+
+/// When the control task wakes up next without a command, in microseconds since boot. `now` is the
+/// current time, `deadline` the phase timer and `verify_by` the self-test deadline, when they are
+/// set. While the self-test waits, the task also wakes every `VERDICT_POLL_US`, so that its verdict
+/// follows the checks.
+pub fn wake_at(now: u64, deadline: Option<u64>, verify_by: Option<u64>) -> Option<u64> {
+    let poll = verify_by.map(|at| at.min(now.saturating_add(VERDICT_POLL_US)));
+    [deadline, poll].into_iter().flatten().min()
 }
 
 /// Why an image cannot be written to a slot.
@@ -362,6 +548,179 @@ mod tests {
         writer.accept(1).unwrap();
         assert_eq!(writer.percent(), 100);
         assert_eq!(Writer::new(0).percent(), 100);
+    }
+
+    #[test]
+    fn install_refused_while_pending_verify() {
+        assert!(!install_allowed(BootReport::PendingVerify));
+        assert!(install_allowed(BootReport::Normal));
+        assert!(install_allowed(BootReport::RolledBack));
+    }
+
+    #[test]
+    fn installable_rule() {
+        assert!(installable(true, UpdateState::Idle));
+        assert!(installable(true, UpdateState::Available));
+        assert!(installable(true, UpdateState::UpToDate));
+        assert!(installable(
+            true,
+            UpdateState::Failed(UpdateFailure::Network)
+        ));
+        assert!(!installable(false, UpdateState::Idle));
+        assert!(!installable(true, UpdateState::Checking));
+        assert!(!installable(true, UpdateState::Downloading(42)));
+        assert!(!installable(true, UpdateState::Verifying));
+        assert!(!installable(true, UpdateState::Restarting));
+    }
+
+    #[test]
+    fn latest_line_texts() {
+        assert_eq!(
+            latest_line(Some((0, 2, 1)), UpdateState::Idle).as_str(),
+            "Dernière version 0.2.1"
+        );
+        assert_eq!(
+            latest_line(Some((65_535, 0, 10)), UpdateState::Checking).as_str(),
+            "Dernière version 65535.0.10"
+        );
+        assert_eq!(latest_line(None, UpdateState::UpToDate).as_str(), "À jour");
+        assert_eq!(
+            latest_line(None, UpdateState::Checking).as_str(),
+            "Recherche…"
+        );
+        assert_eq!(
+            latest_line(None, UpdateState::Idle).as_str(),
+            "Non recherchée"
+        );
+        assert_eq!(
+            latest_line(None, UpdateState::Verifying).as_str(),
+            "Dernière version inconnue"
+        );
+        assert_eq!(
+            latest_line(None, UpdateState::Failed(UpdateFailure::Network)).as_str(),
+            "Dernière version inconnue"
+        );
+    }
+
+    #[test]
+    fn progress_line_texts() {
+        let (line, failed) = progress_line(UpdateState::Downloading(42));
+        assert_eq!(line.as_str(), "Téléchargement 42 %");
+        assert!(!failed);
+        assert_eq!(
+            progress_line(UpdateState::Downloading(0)).0.as_str(),
+            "Téléchargement 0 %"
+        );
+        assert_eq!(
+            progress_line(UpdateState::Downloading(100)).0.as_str(),
+            "Téléchargement 100 %"
+        );
+        assert_eq!(
+            progress_line(UpdateState::Verifying).0.as_str(),
+            "Vérification"
+        );
+        assert_eq!(
+            progress_line(UpdateState::Restarting).0.as_str(),
+            "Redémarrage"
+        );
+        let (line, failed) = progress_line(UpdateState::Failed(UpdateFailure::Digest));
+        assert_eq!(line.as_str(), "Échec : empreinte");
+        assert!(failed);
+        for state in [
+            UpdateState::Idle,
+            UpdateState::Checking,
+            UpdateState::UpToDate,
+            UpdateState::Available,
+        ] {
+            assert_eq!(progress_line(state), (Text::new(), false));
+        }
+    }
+
+    #[test]
+    fn text_keeps_whole_texts() {
+        let mut line = Text::new();
+        line.push_bytes(&[b'a'; 40]);
+        line.push_bytes(&[b'b'; 9]);
+        assert_eq!(line.as_str().len(), 40);
+        line.push_bytes(&[b'c'; 8]);
+        assert_eq!(line.as_str().len(), 48);
+    }
+
+    #[test]
+    fn self_test_step_rules() {
+        // No self-test: no verdict, and the first update check starts with the network time.
+        assert_eq!(
+            self_test_step(false, true, true, true, 5, false),
+            Step {
+                confirm: None,
+                check: true
+            }
+        );
+        assert_eq!(
+            self_test_step(false, true, true, true, 5, true),
+            Step {
+                confirm: None,
+                check: false
+            }
+        );
+        assert_eq!(
+            self_test_step(false, false, false, false, 200, false),
+            Step {
+                confirm: None,
+                check: false
+            }
+        );
+        // Waiting, every check passes: the image is confirmed.
+        assert_eq!(
+            self_test_step(true, true, true, true, 5, false),
+            Step {
+                confirm: Some(true),
+                check: true
+            }
+        );
+        // Waiting, a check is missing: the verdict waits until the time is over, then rejects.
+        assert_eq!(
+            self_test_step(true, true, false, true, 89, true),
+            Step {
+                confirm: None,
+                check: false
+            }
+        );
+        assert_eq!(
+            self_test_step(true, true, false, true, 90, true),
+            Step {
+                confirm: Some(false),
+                check: false
+            }
+        );
+        // Without the network time, the update check does not start.
+        assert_eq!(
+            self_test_step(true, true, true, false, 10, false),
+            Step {
+                confirm: None,
+                check: false
+            }
+        );
+    }
+
+    #[test]
+    fn wake_at_rules() {
+        assert_eq!(wake_at(0, None, None), None);
+        assert_eq!(wake_at(10, Some(30), None), Some(30));
+        // While the self-test waits, the task wakes each second, or at its deadline when that is first.
+        assert_eq!(wake_at(0, None, Some(90_000_000)), Some(VERDICT_POLL_US));
+        assert_eq!(wake_at(0, None, Some(500_000)), Some(500_000));
+        assert_eq!(wake_at(0, Some(200_000), Some(90_000_000)), Some(200_000));
+        assert_eq!(
+            wake_at(0, Some(3_000_000), Some(90_000_000)),
+            Some(VERDICT_POLL_US)
+        );
+        // A deadline that has already passed is returned as it is, so the task wakes at once.
+        assert_eq!(
+            wake_at(95_000_000, None, Some(90_000_000)),
+            Some(90_000_000)
+        );
+        assert_eq!(wake_at(u64::MAX - 1, None, Some(u64::MAX)), Some(u64::MAX));
     }
 
     #[test]
