@@ -25,8 +25,11 @@ const TLS_READ_BUFFER_BYTES: usize = 16_640;
 /// embedded-tls only asserts it exceeds 128 bytes at `write_buffer.rs:31`.
 const TLS_WRITE_BUFFER_BYTES: usize = 16_384;
 const TCP_BUFFER_BYTES: usize = 4096;
-/// Room for the certificate messages of the server, the root included.
-const CERTIFICATE_BYTES: usize = 4096;
+/// Room for the certificate list of the server, which embedded-tls copies whole and refuses with
+/// `OutOfMemory` when it is longer. On 2026-12-20 `openssl s_client -msg` showed a Certificate
+/// message of 2748 bytes for api.github.com and github.com, and of 4142 bytes for
+/// release-assets.githubusercontent.com. The margin covers renewals.
+const CERTIFICATE_BYTES: usize = 8192;
 /// Longest response head that `get` collects before it gives up.
 const HEAD_BYTES: usize = 8192;
 /// Size of the buffer that each TLS read of the body fills.
