@@ -1,7 +1,7 @@
 //! Decisions of the OTA updater: what the firmware reports at boot, the verdict of its self-test,
 //! the check of an ESP image header, and the byte counter of a download.
 //!
-//! This file uses `core` only, so `rustc --test` runs its tests on the Mac. `ota.rs` includes it.
+//! This file uses `core` only, so `rustc --test` runs its tests on the Mac. `ota.rs` uses it.
 
 /// First byte of every ESP image.
 const MAGIC: u8 = 0xE9;
@@ -66,6 +66,7 @@ pub enum Verdict {
 /// `elapsed_secs` counts the seconds since the start. When all three checks pass, the verdict is
 /// `Valid` whatever the elapsed time. Otherwise it is `Invalid` once `VERIFY_SECS` have passed,
 /// and `Wait` before that.
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by Task 8"))]
 pub fn verdict(screen: bool, touch: bool, time: bool, elapsed_secs: u64) -> Verdict {
     if screen && touch && time {
         Verdict::Valid
@@ -120,7 +121,7 @@ pub enum WriteError {
 
 /// Byte counter of a download of `size` bytes. It keeps no data and computes no hash: the caller
 /// hashes the bytes and passes the digest to `finish`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Writer {
     size: u32,
     written: u32,

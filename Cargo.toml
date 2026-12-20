@@ -30,6 +30,7 @@ esp-bootloader-esp-idf = { version = "0.7.0", features = ["esp32s3", "log-04", "
 esp-radio = { version = "=1.0.0-rc.0", features = ["esp32s3", "wifi", "unstable", "log-04"] }
 embassy-net = { version = "=0.9.1", features = ["dhcpv4", "dns", "tcp", "medium-ethernet"] }
 embedded-tls = { version = "=0.19.0", default-features = false, features = ["log", "rsa", "p384", "alloc"] }
+sha2 = { version = "0.10.9", default-features = false }
 sequential-storage = "=8.0.2"
 log                    = "0.4.27"
 

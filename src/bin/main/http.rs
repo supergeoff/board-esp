@@ -1,6 +1,6 @@
 //! HTTP/1.1 response heads and chunked bodies, as the updater reads them from the socket.
 //!
-//! This file uses `core` only, so `rustc --test` runs its tests on the Mac. `ota.rs` includes it.
+//! This file uses `core` only, so `rustc --test` runs its tests on the Mac. `ota.rs` uses it.
 
 /// Suffix of the host names that serve release assets. `asset_location` accepts only these hosts.
 const GITHUB_SUFFIX: &[u8] = b".githubusercontent.com";
@@ -111,7 +111,7 @@ fn skip_trailers(buf: &[u8], mut at: usize) -> Option<()> {
 }
 
 /// Splits `text` at each `\r\n`. The last line has no `\r\n` after it.
-fn lines<'a>(text: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut rest = Some(text);
     core::iter::from_fn(move || {
         let text = rest?;

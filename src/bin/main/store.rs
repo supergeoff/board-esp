@@ -4,8 +4,8 @@ use embassy_embedded_hal::adapter::BlockingAsync;
 use esp_bootloader_esp_idf::{
     ota_updater::OtaUpdater,
     partitions::{
-        self, DataPartitionSubType, FlashRegion, FlashStorage, PARTITION_TABLE_MAX_LEN,
-        PartitionEntry, PartitionType, read_partition_table,
+        self, AppPartitionSubType, DataPartitionSubType, FlashRegion, FlashStorage,
+        PARTITION_TABLE_MAX_LEN, PartitionEntry, PartitionType, read_partition_table,
     },
 };
 use esp_hal::{
@@ -167,10 +167,21 @@ impl Store {
     }
 
     /// Hands the flash driver and the partition table buffer to the OTA updater.
-    // Task 7 (the OTA module) uses this method; until then it is dead code.
-    #[allow(dead_code)]
     pub fn updater(&mut self) -> Result<OtaUpdater<'_, 'static>, partitions::Error> {
         OtaUpdater::new(self.driver, self.table)
+    }
+
+    /// Subtype of the application partition that runs, or `None` when the flash map does not
+    /// list the running image.
+    pub fn booted_slot(&mut self) -> Result<Option<AppPartitionSubType>, partitions::Error> {
+        let table = read_partition_table(self.driver, self.table)?;
+        let Some(entry) = table.booted_partition()? else {
+            return Ok(None);
+        };
+        match entry.partition_type() {
+            PartitionType::App(subtype) => Ok(Some(subtype)),
+            _ => Ok(None),
+        }
     }
 }
 

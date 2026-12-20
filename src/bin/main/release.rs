@@ -1,7 +1,7 @@
 //! Version and firmware asset of a GitHub release, read from the JSON that
 //! `GET /repos/supergeoff/board-esp/releases/latest` returns.
 //!
-//! This file uses `core` only, so `rustc --test` runs its tests on the Mac. `ota.rs` includes it.
+//! This file uses `core` only, so `rustc --test` runs its tests on the Mac. `ota.rs` uses it.
 
 /// Name of the firmware file in a release.
 pub const ASSET: &[u8] = b"board-esp.bin";
@@ -34,6 +34,13 @@ impl Version {
             minor,
             patch,
         })
+    }
+}
+
+impl core::fmt::Display for Version {
+    /// Writes `0.2.1`, without the `v` of the tag.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
     }
 }
 

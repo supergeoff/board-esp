@@ -493,6 +493,7 @@ dependencies = [
  "log",
  "qmi8658",
  "sequential-storage",
+ "sha2 0.10.9",
  "slint",
  "slint-build",
  "static_cell",

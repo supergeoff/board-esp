@@ -80,6 +80,10 @@ mod credentials;
 mod frame_stats;
 #[path = "main/framebuffer.rs"]
 mod framebuffer;
+#[path = "main/http.rs"]
+mod http;
+#[path = "main/https.rs"]
+mod https;
 #[path = "main/https_time.rs"]
 mod https_time;
 #[path = "main/mic.rs"]
@@ -91,6 +95,12 @@ mod networks;
 #[cfg(feature = "nlms")]
 #[path = "main/nlms.rs"]
 mod nlms;
+#[path = "main/ota.rs"]
+mod ota;
+#[path = "main/ota_logic.rs"]
+mod ota_logic;
+#[path = "main/release.rs"]
+mod release;
 #[path = "main/store.rs"]
 mod store;
 #[path = "main/tilt.rs"]
@@ -491,6 +501,7 @@ async fn read_touch(device: Device, reset: Output<'static>, mut irq: Input<'stat
         error!("CST92xx: invalid panel resolution");
         return;
     }
+    ota::TOUCH_READY.store(true, Ordering::Relaxed);
 
     // Coalesce pending IRQs, not decoded pointer transitions. Keep listening
     // while I2C is busy or the display has not yet drained the event queue.
@@ -1114,6 +1125,7 @@ async fn run_slint(
                 } else {
                     window_start = Some(completed);
                     info!("CO5300: first Slint frame sent ({FRAME_WIDTH}x{FRAME_HEIGHT})");
+                    ota::SCREEN_READY.store(true, Ordering::Relaxed);
                 }
             });
         }
