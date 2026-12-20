@@ -76,7 +76,7 @@ Le schéma lu est le fichier hardware/schematic/ESP32-S3-Touch-AMOLED-1.75C-sche
 | Annulation d'écho | sonora-aec3, portage en Rust pur de l'algorithme AEC3 de WebRTC, à valider sur la carte | Fournie par le navigateur |
 | Wi-Fi 2,4 GHz | esp-radio et embassy-net | Requêtes HTTP et WebSocket |
 | Bluetooth 5 LE | esp-radio et trouble | Non simulé en rôle périphérique |
-| Mise à jour à distance (OTA) | Module OTA de esp-bootloader-esp-idf (crate officielle) ou esp-hal-ota (crate communautaire) | Sans objet |
+| Mise à jour à distance (OTA) | Module OTA de esp-bootloader-esp-idf (crate officielle), avec un bootloader ESP-IDF compilé pour le retour arrière | Sans objet |
 | Boutons BOOT et PWR | Entrées GPIO | Boutons dans la page |
 | Flash | esp-storage et un système de fichiers | Stockage du navigateur |
 | PSRAM 8 Mo | esp-alloc | Sans objet |
@@ -119,7 +119,7 @@ La phase 10 se termine par un essai d'annulation d'écho avec Sonora (dépôt di
 | # | Phase | Contenu | Critère de fin |
 | --- | --- | --- | --- |
 | 11 | Wi-Fi | Connecter la carte à un réseau avec esp-radio et embassy-net. | Une heure récupérée en HTTPS s'affiche à l'écran. |
-| 12 | OTA côté carte | Créer deux partitions d'application. Lire la version publiée sur les Releases GitHub, télécharger le binaire en HTTPS, le vérifier par CRC, l'écrire dans la seconde partition et redémarrer dessus. Le nouveau firmware se déclare valide après un autotest. | Une version est poussée par Wi-Fi, et une version cassée volontairement provoque le retour à la précédente. |
+| 12 | OTA côté carte | Créer deux partitions d'application. Lire la version publiée sur les Releases GitHub, télécharger le binaire en HTTPS, le vérifier par son empreinte SHA-256, l'écrire dans la seconde partition et redémarrer dessus. Le nouveau firmware se déclare valide après un autotest. | Une version est poussée par Wi-Fi, et une version cassée volontairement provoque le retour à la précédente. |
 | 13 | Bluetooth LE | Annoncer la carte et exposer une caractéristique avec trouble. | Un téléphone lit et écrit une valeur. |
 | 14 | Coexistence | Faire tourner Wi-Fi, Bluetooth, écran et audio ensemble. | Les liaisons tiennent dix minutes sans coupure. |
 
@@ -169,7 +169,6 @@ Un service qui stocke les versions, connaît les cartes et expose le déploiemen
 
 - Vérifier la compatibilité des versions retenues d'esp-radio et de trouble avec ESP32-S3 et esp-hal.
 - Comparer les pilotes communautaires aux pilotes C de référence avant leur adoption. Mesurer la compatibilité no_std, le temps de calcul et la consommation de mémoire de sonora-aec3 sur l'ESP32-S3.
-- Choisir entre le module OTA de esp-bootloader-esp-idf et la crate esp-hal-ota en phase 12, après lecture de leur documentation.
 - Vérifier la possibilité de remplacer un firmware C par un firmware Rust par OTA, et inversement.
 
 ## 10. Sources
