@@ -48,10 +48,18 @@ if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
   echo "release.sh : l'étiquette $tag existe déjà en local." >&2
   exit 1
 fi
-if command -v gh >/dev/null 2>&1 && gh release view "$tag" >/dev/null 2>&1; then
-  echo "release.sh : la release $tag existe déjà sur GitHub." >&2
-  exit 1
-fi
+# `gh release create` réutilise une étiquette distante existante et ignore alors
+# `--target` : une étiquette poussée sans release doit donc aussi être refusée.
+# Code 2 : étiquette absente ; 0 : présente ; autre : erreur, donc refus.
+set +e
+git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null
+remote_tag=$?
+set -e
+case $remote_tag in
+  2) ;;
+  0) echo "release.sh : l'étiquette $tag existe déjà sur GitHub." >&2; exit 1 ;;
+  *) echo "release.sh : impossible de lire les étiquettes de GitHub (code $remote_tag)." >&2; exit 1 ;;
+esac
 
 commit=$(git rev-parse HEAD)
 pushed=$(git for-each-ref --contains "$commit" --format='%(refname)' refs/remotes/)
@@ -80,6 +88,7 @@ fi
 out_dir="$CARGO_TARGET_DIR/release-assets"
 mkdir -p "$out_dir"
 out="$out_dir/board-esp.bin"
+echo "release.sh : $(espflash --version)"
 espflash save-image --chip esp32s3 "$elf" "$out"
 
 size=$(wc -c < "$out" | tr -d ' ')
