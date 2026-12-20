@@ -148,6 +148,13 @@ impl Platform for DisplayPlatform {
     }
 }
 
+/// Restarts the board after esp-backtrace has printed a panic, so a broken
+/// update reaches the bootloader's rollback instead of hanging.
+#[unsafe(no_mangle)]
+fn custom_halt() -> ! {
+    esp_hal::system::software_reset()
+}
+
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
     esp_println::logger::init_logger_from_env();
