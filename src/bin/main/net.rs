@@ -298,6 +298,11 @@ impl Control {
         self.read_boot();
         self.dispatch(Event::Boot { saved }).await;
         loop {
+            // Before each wait, and so also after the boot dispatch, which reaches `Ready` on its
+            // own: waiting first would delay the first update check until the next trigger.
+            if self.after_dispatch() {
+                self.check_update().await;
+            }
             match self.wait().await {
                 Trigger::Command(command) => {
                     self.command(command).await;
@@ -313,9 +318,6 @@ impl Control {
                         self.dispatch(Event::Timer).await;
                     }
                 }
-            }
-            if self.after_dispatch() {
-                self.check_update().await;
             }
         }
     }
@@ -382,11 +384,11 @@ impl Control {
         }
     }
 
-    /// Runs after each wake-up. While the self-test waits, it applies the verdict: `Valid` keeps
-    /// the image, and `Invalid` restarts the board so that the bootloader selects the previous one.
-    /// The deadline is cleared only once `Valid` is written, so a failed write is retried at the
-    /// next wake-up. Returns true the first time the network time is known, when the update check
-    /// of this boot must run; the caller awaits it.
+    /// Runs after the boot dispatch and after each wake-up. While the self-test waits, it applies
+    /// the verdict: `Valid` keeps the image, and `Invalid` restarts the board so that the
+    /// bootloader selects the previous one. The deadline is cleared only once `Valid` is written,
+    /// so a failed write is retried at the next wake-up. Returns true the first time the network
+    /// time is known, when the update check of this boot must run; the caller awaits it.
     fn after_dispatch(&mut self) -> bool {
         let step = ota_logic::self_test_step(
             self.verify_by.is_some(),
