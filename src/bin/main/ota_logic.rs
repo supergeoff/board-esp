@@ -265,16 +265,23 @@ pub struct Step {
 /// Decides what a wake-up of the control task does. `waiting` tells whether the self-test waits
 /// for its verdict, and `screen`, `touch` and `time` tell whether each check passed. `elapsed_secs`
 /// counts the seconds since boot, and `checked` tells whether the first update check of the boot
-/// has run already.
+/// has run already. `passed` tells whether the verdict was `Valid` once already: a confirmation
+/// whose write failed is then retried as `Valid`, even if a check has dropped since (the network
+/// time leaves `Ready` on a lost link or a time refresh).
 pub fn self_test_step(
     waiting: bool,
+    passed: bool,
     screen: bool,
     touch: bool,
     time: bool,
     elapsed_secs: u64,
     checked: bool,
 ) -> Step {
-    let outcome = verdict(screen, touch, time, elapsed_secs);
+    let outcome = if passed {
+        Verdict::Valid
+    } else {
+        verdict(screen, touch, time, elapsed_secs)
+    };
     let confirm = match (waiting, outcome) {
         (true, Verdict::Valid) => Some(true),
         (true, Verdict::Invalid) => Some(false),
@@ -292,9 +299,17 @@ pub const VERDICT_POLL_US: u64 = 1_000_000;
 /// When the control task wakes up next without a command, in microseconds since boot. `now` is the
 /// current time, `deadline` the phase timer and `verify_by` the self-test deadline, when they are
 /// set. While the self-test waits, the task also wakes every `VERDICT_POLL_US`, so that its verdict
-/// follows the checks.
+/// follows the checks. Once the self-test deadline has passed (a confirmation is being retried),
+/// the task still wakes only every `VERDICT_POLL_US`, never in a busy loop.
 pub fn wake_at(now: u64, deadline: Option<u64>, verify_by: Option<u64>) -> Option<u64> {
-    let poll = verify_by.map(|at| at.min(now.saturating_add(VERDICT_POLL_US)));
+    let next_poll = now.saturating_add(VERDICT_POLL_US);
+    let poll = verify_by.map(|at| {
+        if at > now {
+            at.min(next_poll)
+        } else {
+            next_poll
+        }
+    });
     [deadline, poll].into_iter().flatten().min()
 }
 
@@ -650,21 +665,21 @@ mod tests {
     fn self_test_step_rules() {
         // No self-test: no verdict, and the first update check starts with the network time.
         assert_eq!(
-            self_test_step(false, true, true, true, 5, false),
+            self_test_step(false, false, true, true, true, 5, false),
             Step {
                 confirm: None,
                 check: true
             }
         );
         assert_eq!(
-            self_test_step(false, true, true, true, 5, true),
+            self_test_step(false, false, true, true, true, 5, true),
             Step {
                 confirm: None,
                 check: false
             }
         );
         assert_eq!(
-            self_test_step(false, false, false, false, 200, false),
+            self_test_step(false, false, false, false, false, 200, false),
             Step {
                 confirm: None,
                 check: false
@@ -672,7 +687,7 @@ mod tests {
         );
         // Waiting, every check passes: the image is confirmed.
         assert_eq!(
-            self_test_step(true, true, true, true, 5, false),
+            self_test_step(true, false, true, true, true, 5, false),
             Step {
                 confirm: Some(true),
                 check: true
@@ -680,14 +695,14 @@ mod tests {
         );
         // Waiting, a check is missing: the verdict waits until the time is over, then rejects.
         assert_eq!(
-            self_test_step(true, true, false, true, 89, true),
+            self_test_step(true, false, true, false, true, 89, true),
             Step {
                 confirm: None,
                 check: false
             }
         );
         assert_eq!(
-            self_test_step(true, true, false, true, 90, true),
+            self_test_step(true, false, true, false, true, 90, true),
             Step {
                 confirm: Some(false),
                 check: false
@@ -695,7 +710,24 @@ mod tests {
         );
         // Without the network time, the update check does not start.
         assert_eq!(
-            self_test_step(true, true, true, false, 10, false),
+            self_test_step(true, false, true, true, false, 10, false),
+            Step {
+                confirm: None,
+                check: false
+            }
+        );
+        // A verdict that was Valid once is retried as Valid after the deadline, even when the
+        // network time has dropped since, and never turns into Invalid.
+        assert_eq!(
+            self_test_step(true, true, true, true, false, 200, true),
+            Step {
+                confirm: Some(true),
+                check: false
+            }
+        );
+        // Without a waiting self-test, `passed` changes nothing.
+        assert_eq!(
+            self_test_step(false, true, true, true, true, 5, true),
             Step {
                 confirm: None,
                 check: false
@@ -715,10 +747,14 @@ mod tests {
             wake_at(0, Some(3_000_000), Some(90_000_000)),
             Some(VERDICT_POLL_US)
         );
-        // A deadline that has already passed is returned as it is, so the task wakes at once.
+        // Once the deadline has passed, a retried confirmation waits one poll interval.
         assert_eq!(
             wake_at(95_000_000, None, Some(90_000_000)),
-            Some(90_000_000)
+            Some(95_000_000 + VERDICT_POLL_US)
+        );
+        assert_eq!(
+            wake_at(90_000_000, None, Some(90_000_000)),
+            Some(90_000_000 + VERDICT_POLL_US)
         );
         assert_eq!(wake_at(u64::MAX - 1, None, Some(u64::MAX)), Some(u64::MAX));
     }

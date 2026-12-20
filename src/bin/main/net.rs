@@ -246,6 +246,7 @@ async fn control_task(
         saved: None,
         heap_logged: false,
         verify_by: None,
+        passed: false,
         checked: false,
         available: None,
     };
@@ -278,6 +279,8 @@ struct Control {
     /// Deadline of the self-test, in the embassy clock that counts from the boot. Set only when the
     /// bootloader left this image waiting for it.
     verify_by: Option<Instant>,
+    /// The self-test verdict was `Valid` once; a failed confirmation is retried without judging again.
+    passed: bool,
     /// The first update check of this boot has run.
     checked: bool,
     /// The newest release, when it is newer than the running firmware.
@@ -387,6 +390,7 @@ impl Control {
     fn after_dispatch(&mut self) -> bool {
         let step = ota_logic::self_test_step(
             self.verify_by.is_some(),
+            self.passed,
             SCREEN_READY.load(Ordering::Relaxed),
             TOUCH_READY.load(Ordering::Relaxed),
             self.phase == Phase::Ready,
@@ -395,8 +399,12 @@ impl Control {
         );
         if let Some(valid) = step.confirm {
             let written = ota::confirm(self.store, valid);
-            if valid && written {
-                self.verify_by = None;
+            if valid {
+                // Remember the verdict, so a retry after a failed write does not judge again.
+                self.passed = true;
+                if written {
+                    self.verify_by = None;
+                }
             }
         }
         if step.check {
