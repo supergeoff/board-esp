@@ -630,14 +630,12 @@ mod tests {
             progress_line(UpdateState::Downloading(100)).0.as_str(),
             "Téléchargement 100 %"
         );
-        assert_eq!(
-            progress_line(UpdateState::Verifying).0.as_str(),
-            "Vérification"
-        );
-        assert_eq!(
-            progress_line(UpdateState::Restarting).0.as_str(),
-            "Redémarrage"
-        );
+        let (line, failed) = progress_line(UpdateState::Verifying);
+        assert_eq!(line.as_str(), "Vérification");
+        assert!(!failed);
+        let (line, failed) = progress_line(UpdateState::Restarting);
+        assert_eq!(line.as_str(), "Redémarrage");
+        assert!(!failed);
         let (line, failed) = progress_line(UpdateState::Failed(UpdateFailure::Digest));
         assert_eq!(line.as_str(), "Échec : empreinte");
         assert!(failed);

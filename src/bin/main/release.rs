@@ -495,6 +495,63 @@ mod tests {
         assert_eq!(parse_release(seventeen), Err(ReleaseError::Json));
     }
 
+    /// `{"tag_name":"v0.2.1",<before>"assets":[<first>{"name":"board-esp.bin","size":1,"digest":…}]}`.
+    fn with_parts(before: &str, first: &str) -> std::vec::Vec<u8> {
+        std::format!(
+            r#"{{"tag_name":"v0.2.1",{before}"assets":[{first}{{"name":"board-esp.bin","size":1,"digest":"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}}]}}"#
+        )
+        .into_bytes()
+    }
+
+    /// An array nested `levels` deep, the deepest a skipped value may be.
+    fn arrays(levels: usize) -> std::string::String {
+        "[".repeat(levels) + &"]".repeat(levels)
+    }
+
+    #[test]
+    fn skipped_values_keep_the_whole_depth() {
+        let deep = arrays(usize::from(MAX_DEPTH));
+        let deeper = arrays(usize::from(MAX_DEPTH) + 1);
+        // An asset entry that is not an object, and asset fields of an unexpected type or name, are
+        // skipped with the whole depth budget.
+        for first in [
+            std::format!("{deep},"),
+            std::format!(r#"{{"name":{deep}}},"#),
+            std::format!(r#"{{"size":{deep}}},"#),
+            std::format!(r#"{{"x":{deep}}},"#),
+        ] {
+            assert!(parse_release(&with_parts("", &first)).is_ok(), "{first}");
+        }
+        for first in [
+            std::format!("{deeper},"),
+            std::format!(r#"{{"name":{deeper}}},"#),
+            std::format!(r#"{{"size":{deeper}}},"#),
+            std::format!(r#"{{"x":{deeper}}},"#),
+        ] {
+            assert_eq!(
+                parse_release(&with_parts("", &first)),
+                Err(ReleaseError::Json),
+                "{first}"
+            );
+        }
+        // An `assets` member that is not an array is skipped the same way.
+        let objects =
+            |levels: usize| r#"{"a":"#.repeat(levels - 1) + "{}" + &"}".repeat(levels - 1);
+        let not_array = std::format!(
+            r#"{{"tag_name":"v0.2.1","assets":{}}}"#,
+            objects(usize::from(MAX_DEPTH))
+        );
+        assert_eq!(
+            parse_release(not_array.as_bytes()),
+            Err(ReleaseError::NoAsset)
+        );
+        let too_deep = std::format!(
+            r#"{{"tag_name":"v0.2.1","assets":{}}}"#,
+            objects(usize::from(MAX_DEPTH) + 1)
+        );
+        assert_eq!(parse_release(too_deep.as_bytes()), Err(ReleaseError::Json));
+    }
+
     #[test]
     fn release_errors() {
         let no_tag = br#"{"assets":[{"name":"board-esp.bin","size":1,"digest":"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}]}"#;

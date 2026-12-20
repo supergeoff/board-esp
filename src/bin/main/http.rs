@@ -213,6 +213,14 @@ mod tests {
     }
 
     #[test]
+    fn status_line_is_not_a_header() {
+        // A status line shaped like a header is never read as one.
+        let head = b"location: https://x/\r\nServer: y\r\n\r\n";
+        assert_eq!(header(head, "Location"), None);
+        assert_eq!(header(head, "Server"), Some(&b"y"[..]));
+    }
+
+    #[test]
     fn status_and_headers() {
         let head = b"HTTP/1.1 302 Found\r\ncontent-length: 42\r\nLocation:  https://x/ \r\n\r\n";
         assert_eq!(status(head), Some(302));
