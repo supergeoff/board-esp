@@ -102,7 +102,26 @@ Toutes les crates de drivers sont des projets communautaires portés par une seu
 | 4 | Alimentation | Initialiser le bus I2C et l'AXP2101. Lire la batterie et vérifier le rail ALDO1. | Le niveau de batterie lu correspond à celui de l'exemple C. |
 | 5 | Tactile | Relier cst92xx aux événements de pointeur de Slint. | Un bouton Slint réagit au doigt. |
 | 6 | Boutons | Lire BOOT (GPIO 0) et PWR (GPIO 3). | Chaque appui déclenche un événement dans l'interface. |
-| 7 | Simulateur web | À la fin du POC, avant la phase 18, découper le dépôt et ajouter la cible WebAssembly avec un affichage rond de 466 pixels. | La même page fonctionne dans le navigateur à la souris et sur la carte au doigt. |
+| 7 | Simulateur web | À la fin du POC, avant la phase 18, découper le dépôt et ajouter la cible WebAssembly avec un affichage rond de 466 pixels. Évaluer en début de phase l'émulateur esp32sim, qui fait tourner le firmware de la carte sans le modifier. | La même page fonctionne dans le navigateur à la souris et sur la carte au doigt. L'essai d'esp32sim a une conclusion écrite dans les Findings. |
+
+La phase 7 compare deux approches, qui ne testent pas la même chose :
+
+| Approche | Ce qui tourne | Ce qu'elle vérifie | Ce qu'elle ne vérifie pas |
+| --- | --- | --- | --- |
+| Cible WebAssembly de Slint (prévue) | Le code de ui/ et model/, recompilé pour le navigateur, avec les équivalents de board-web/ | L'interface et la logique d'application, avec les capteurs du navigateur | Les drivers, le firmware réel, la vitesse et la mémoire de la carte |
+| Émulation par esp32sim | Le binaire du firmware tel qu'il est flashé, sur une ESP32-S3 émulée au niveau des instructions | Le démarrage, les drivers, le Wi-Fi et l'OTA, l'affichage et le tactile, sans la carte | Le timing du cache, la radio au niveau physique, l'audio réel, la consommation |
+
+esp32sim (dépôt mikroverk/esp32sim, licence MIT, écrit en Rust) exécute la vraie ROM, le vrai chargeur de démarrage et l'application. Son modèle de carte `waveshare-amoled175` couvre la dalle CO5300 de 466 x 466 pixels, le tactile CST9217 à l'adresse 0x5A, le QMI8658, l'AXP2101, l'ES8311 et l'ES7210. Le Wi-Fi passe par le blob binaire d'Espressif et ressort sur le réseau du PC par un NAT, en version native seulement. L'option `--tft-png` capture l'écran, `--imu-motion 1` simule les mouvements de l'IMU, et un script rejoue des touchers et des appuis à des instants précis. Un build WebAssembly fait tourner le même émulateur dans un navigateur, sans réseau.
+
+L'essai commence par trois vérifications, dans cet ordre :
+
+1. Le modèle vise la version 1.75 et non la 1.75C. Sur la 1.75, le signal SYS_OUT du bouton PWR et l'interruption de l'AXP2101 passent par un expandeur d'E/S, alors que sur la 1.75C SYS_OUT arrive sur le GPIO 3 et AXP_IRQ n'est pas câblé. Les écarts de câblage entre les deux cartes sont relevés avant l'essai, et un modèle `waveshare-amoled175c` est dérivé si nécessaire, par le trait `BoardModel` de l'émulateur.
+2. La documentation d'esp32sim ne montre que des firmwares ESP-IDF. Le démarrage d'un firmware esp-hal, avec esp-rtos, Embassy et 8 Mio de PSRAM, est à constater sur une phase déjà validée sur la carte.
+3. Les binaires précompilés existent pour macOS et Linux. Sous Windows, l'émulateur tourne dans WSL2, déjà prévu en repli.
+
+Si l'essai réussit, esp32sim sert à trois usages. Il raccourcit les itérations sur l'interface sans flasher, il permet de tester le Wi-Fi et l'OTA sur le PC, et son build WebAssembly fournit une démo du firmware réel dans un navigateur, à côté de la cible Slint. Il peut aussi comparer des captures d'écran de référence en intégration continue. Si l'essai échoue, la phase 7 se limite à la cible WebAssembly de Slint.
+
+Deux autres outils ont été écartés. Wokwi émule l'ESP32-S3 et accepte Rust, mais il n'a aucun modèle de cette carte, ni de la dalle AMOLED en QSPI ni des puces d'alimentation et d'audio. Son moteur est propriétaire, et l'extension VS Code demande une licence payante après l'essai. Le QEMU d'Espressif est open source, mais il n'émule ni le Wi-Fi ni les périphériques de la carte, et son écran est un panneau RGB virtuel absent du matériel réel.
 
 ### Lot C : capteurs et audio
 
@@ -163,13 +182,14 @@ Un service qui stocke les versions, connaît les cartes et expose le déploiemen
 | Mise à jour à distance | Un firmware esp-hal reprend le chargeur de démarrage, la table de partitions et le format OTA d'ESP-IDF. La logique de téléchargement, fournie par esp_https_ota en C, est à assembler en Rust. |
 | Bluetooth dans le simulateur | Un navigateur ne joue que le rôle central. Le rôle périphérique se teste sur la carte. |
 | Réseau dans le simulateur | Un navigateur n'ouvre pas de connexion TCP brute. Le code réseau partagé reste au niveau HTTP ou WebSocket. |
-| Simulateur | Il ne reflète ni la vitesse ni les limites de mémoire de la carte, et il ne teste pas les drivers. |
+| Simulateur | La cible WebAssembly de Slint ne reflète ni la vitesse ni les limites de mémoire de la carte, et elle ne teste pas les drivers. L'émulateur esp32sim teste les drivers et le firmware réel, mais il ne modélise ni le timing du cache ni la radio au niveau physique. |
 
 ## 9. Questions techniques à examiner
 
 - Vérifier la compatibilité des versions retenues d'esp-radio et de trouble avec ESP32-S3 et esp-hal.
 - Comparer les pilotes communautaires aux pilotes C de référence avant leur adoption. Mesurer la compatibilité no_std, le temps de calcul et la consommation de mémoire de sonora-aec3 sur l'ESP32-S3.
 - Vérifier la possibilité de remplacer un firmware C par un firmware Rust par OTA, et inversement.
+- Vérifier en phase 7 qu'un firmware esp-hal démarre dans esp32sim, et relever les écarts de câblage entre les modèles 1.75 et 1.75C.
 
 ## 10. Sources
 
@@ -189,3 +209,6 @@ Un service qui stocke les versions, connaît les cartes et expose le déploiemen
 - [EspHub](https://esphub.ai/)
 - [Licence de Slint](https://github.com/slint-ui/slint/blob/master/LICENSE.md)
 - [Modèle slint-esp-workshop](https://github.com/WilstonOreo/slint-esp-workshop)
+- [esp32sim](https://github.com/mikroverk/esp32sim) et [sa documentation des cartes](https://github.com/mikroverk/esp32sim/blob/main/docs/boards.md)
+- [Wokwi, simulation ESP32](https://docs.wokwi.com/guides/esp32) et [ses plans](https://wokwi.com/pricing)
+- [QEMU d'Espressif pour l'ESP32-S3](https://github.com/espressif/esp-toolchain-docs/blob/main/qemu/esp32s3/README.md)
