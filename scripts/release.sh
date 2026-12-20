@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Publie la release GitHub v<version> de board-esp (version lue dans Cargo.toml).
 #
-# Usage : scripts/release.sh [--features <liste>] [--notes <texte>] [--dry-run]
+# Usage : scripts/release.sh [--features <liste>] [--notes <texte>] [--dry-run] [--yes]
 #
 #   --features   fonctionnalités Cargo passées à la compilation (ex. ota-broken)
 #   --notes      texte de la release (par défaut : « Version <version> »), suivi des features
 #   --dry-run    compile et produit board-esp.bin, puis s'arrête avant gh
+#   --yes        publie sans poser la question : l'accord a été donné ailleurs (dans le chat)
 #
 # Le script exige un arbre Git propre et un commit déjà poussé. Il ne crée jamais la
-# release sans une confirmation tapée au clavier.
+# release sans une confirmation : la réponse « oui » tapée au clavier, ou --yes.
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
@@ -17,12 +18,14 @@ cd "$repo_root"
 features=""
 notes=""
 dry_run=0
+yes=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --features) features=${2:?"--features demande une liste"}; shift 2 ;;
     --notes) notes=${2:?"--notes demande un texte"}; shift 2 ;;
     --dry-run) dry_run=1; shift ;;
-    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+    --yes) yes=1; shift ;;
+    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
     *) echo "release.sh : option inconnue : $1" >&2; exit 2 ;;
   esac
 done
@@ -127,11 +130,15 @@ if ! command -v gh >/dev/null 2>&1; then
   echo "release.sh : gh est introuvable, impossible de publier." >&2
   exit 1
 fi
-printf "Publier %s sur GitHub au commit %s ? Tapez oui pour continuer : " "$tag" "$commit"
-read -r answer < /dev/tty || { echo; echo "release.sh : pas de terminal pour confirmer." >&2; exit 1; }
-if [ "$answer" != "oui" ]; then
-  echo "release.sh : publication annulée."
-  exit 1
+if [ "$yes" -eq 1 ]; then
+  echo "release.sh : --yes, publication de $tag au commit $commit."
+else
+  printf "Publier %s sur GitHub au commit %s ? Tapez oui pour continuer : " "$tag" "$commit"
+  read -r answer < /dev/tty || { echo; echo "release.sh : pas de terminal pour confirmer." >&2; exit 1; }
+  if [ "$answer" != "oui" ]; then
+    echo "release.sh : publication annulée."
+    exit 1
+  fi
 fi
 
 gh release create "$tag" "$out" --target "$commit" --title "$tag" --notes "$notes"
