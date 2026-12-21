@@ -1,0 +1,15 @@
+[package]
+name    = "board-esp-files-host"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+littlefs-rust = { git = "https://github.com/light-player/littlefs-rust", rev = "732d038b684803edb713a0f87d00b6878674276a" }
+
+# An empty workspace keeps this crate out of any parent workspace.
+[workspace]

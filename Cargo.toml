@@ -35,6 +35,7 @@ embassy-net = { version = "=0.9.1", features = ["dhcpv4", "dns", "tcp", "medium-
 embedded-tls = { version = "=0.19.0", default-features = false, features = ["log", "rsa", "p384", "alloc"] }
 sha2 = { version = "0.10.9", default-features = false }
 sequential-storage = "=8.0.2"
+littlefs-rust = { git = "https://github.com/light-player/littlefs-rust", rev = "732d038b684803edb713a0f87d00b6878674276a" }
 log                    = "0.4.27"
 
 es8311 = "=0.1.1"

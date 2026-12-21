@@ -84,6 +84,10 @@ mod clock;
 mod credentials;
 #[path = "main/digits.rs"]
 mod digits;
+// Later tasks of phase 15 use this module; the firmware does not call it yet.
+#[allow(dead_code, reason = "later tasks of phase 15 call this module")]
+#[path = "main/files.rs"]
+mod files;
 #[path = "main/frame_stats.rs"]
 mod frame_stats;
 #[path = "main/framebuffer.rs"]
