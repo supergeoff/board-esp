@@ -127,8 +127,9 @@ pub struct Soak {
     audio_refusals: u32,
     /// Last BLE state seen.
     ble_connected: bool,
-    /// Whether the user asked to stop.
-    stop_requested: bool,
+    /// Time the run ended, in milliseconds, frozen at the first stop, failure or deadline. `None`
+    /// while the run goes on.
+    ended_ms: Option<u64>,
 }
 
 impl Soak {
@@ -145,18 +146,20 @@ impl Soak {
             audio_incidents: 0,
             audio_refusals: 0,
             ble_connected: true,
-            stop_requested: false,
+            ended_ms: None,
         }
     }
 
     /// Takes the Wi-Fi loss total and counts the losses since the start.
     pub fn observe_wifi(&mut self, total_losses: u32) {
-        self.counters.wifi_losses = total_losses.saturating_sub(self.wifi_base);
+        let delta = total_losses.saturating_sub(self.wifi_base);
+        self.counters.wifi_losses = self.counters.wifi_losses.max(delta);
     }
 
     /// Takes the audio incident total and counts the incidents since the start.
     pub fn observe_audio(&mut self, total_incidents: u32) {
-        self.audio_incidents = total_incidents.saturating_sub(self.audio_base);
+        let delta = total_incidents.saturating_sub(self.audio_base);
+        self.audio_incidents = self.audio_incidents.max(delta);
         self.sync_audio_errors();
     }
 
@@ -208,25 +211,46 @@ impl Soak {
         self.counters.audio_cycles = self.counters.audio_cycles.saturating_add(1);
     }
 
-    /// Asks the test to stop at its next check.
-    pub fn stop(&mut self) {
-        self.stop_requested = true;
+    /// Ends the run at `now_ms`, or at the deadline when `now_ms` is later. The first end is kept:
+    /// a later call changes nothing.
+    pub fn stop(&mut self, now_ms: u64) {
+        if self.ended_ms.is_none() {
+            self.ended_ms = Some(now_ms.min(self.deadline_ms()));
+        }
+    }
+
+    /// Time of the deadline, in milliseconds.
+    fn deadline_ms(&self) -> u64 {
+        self.start_ms + DURATION_MS
+    }
+
+    /// Time the run counts up to at `now_ms`: the frozen end once there is one, else `now_ms`.
+    fn effective_ms(&self, now_ms: u64) -> u64 {
+        self.ended_ms.unwrap_or(now_ms)
+    }
+
+    /// Time run so far, in milliseconds, stopped at the frozen end or at the deadline.
+    pub fn elapsed_ms(&self, now_ms: u64) -> u64 {
+        self.effective_ms(now_ms)
+            .min(self.deadline_ms())
+            .saturating_sub(self.start_ms)
     }
 
     /// Time left before the end, in milliseconds.
     pub fn remaining_ms(&self, now_ms: u64) -> u64 {
-        (self.start_ms + DURATION_MS).saturating_sub(now_ms)
+        self.deadline_ms().saturating_sub(self.effective_ms(now_ms))
     }
 
     /// Verdict at `now_ms`. An incident fails the test at once, even before the end, and wins over
-    /// a stop. Without an incident, the full duration passes the test, and a stop interrupts it.
+    /// a stop. Without an incident, reaching the deadline passes the test, and an end before the
+    /// deadline interrupts it.
     pub fn verdict(&self, now_ms: u64) -> Verdict {
         let c = &self.counters;
         if c.wifi_losses > 0 || c.ble_drops > 0 || c.audio_errors > 0 {
             Verdict::Failed
         } else if self.remaining_ms(now_ms) == 0 {
             Verdict::Passed
-        } else if self.stop_requested {
+        } else if self.ended_ms.is_some() {
             Verdict::Interrupted
         } else {
             Verdict::Running
@@ -339,16 +363,69 @@ mod tests {
     #[test]
     fn stop_interrupts() {
         let mut soak = Soak::new(0, 0, 0);
-        soak.stop();
+        soak.stop(60_000);
         assert_eq!(soak.verdict(60_000), Verdict::Interrupted);
         assert!(soak.finished(60_000));
+    }
+
+    #[test]
+    fn stop_then_deadline_stays_interrupted() {
+        let mut soak = Soak::new(0, 0, 0);
+        soak.stop(60_000);
+        assert_eq!(soak.verdict(700_000), Verdict::Interrupted);
+        assert_eq!(soak.elapsed_ms(700_000), 60_000);
+        assert_eq!(soak.remaining_ms(700_000), 540_000);
+    }
+
+    #[test]
+    fn stop_keeps_first_end() {
+        let mut soak = Soak::new(0, 0, 0);
+        soak.stop(60_000);
+        soak.stop(90_000);
+        assert_eq!(soak.elapsed_ms(700_000), 60_000);
+    }
+
+    #[test]
+    fn failure_end_is_frozen() {
+        let mut soak = Soak::new(0, 0, 0);
+        soak.observe_ble(false);
+        soak.stop(90_000);
+        assert_eq!(soak.elapsed_ms(500_000), 90_000);
+        assert_eq!(soak.verdict(500_000), Verdict::Failed);
+    }
+
+    #[test]
+    fn audio_errors_sum_incidents_and_refusals() {
+        let mut soak = Soak::new(0, 0, 0);
+        soak.observe_audio(1);
+        soak.audio_refused();
+        assert_eq!(soak.counters.audio_errors, 2);
+    }
+
+    #[test]
+    fn heap_min_starts_at_max() {
+        let mut soak = Soak::new(0, 0, 0);
+        assert_eq!(soak.min_free, [usize::MAX; 2]);
+        soak.observe_heap([10, 20]);
+        assert_eq!(soak.min_free, [10, 20]);
+    }
+
+    #[test]
+    fn deltas_never_decrease() {
+        let mut soak = Soak::new(0, 0, 0);
+        soak.observe_wifi(5);
+        soak.observe_wifi(3);
+        assert_eq!(soak.counters.wifi_losses, 5);
+        soak.observe_audio(4);
+        soak.observe_audio(2);
+        assert_eq!(soak.counters.audio_errors, 4);
     }
 
     #[test]
     fn failure_wins_over_interruption() {
         let mut soak = Soak::new(0, 0, 0);
         soak.audio_refused();
-        soak.stop();
+        soak.stop(60_000);
         assert_eq!(soak.verdict(60_000), Verdict::Failed);
 
         let mut soak = Soak::new(0, 0, 0);

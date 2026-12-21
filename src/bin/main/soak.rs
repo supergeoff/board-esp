@@ -22,9 +22,7 @@ use crate::ble;
 use crate::ble_logic::BleStatus;
 use crate::mic::State;
 use crate::net::{self, Status};
-use crate::soak_logic::{
-    self, DURATION_MS, LOG_PERIOD_MS, REQUEST_PERIOD_MS, Refusal, SAMPLE_MS, Soak,
-};
+use crate::soak_logic::{self, LOG_PERIOD_MS, REQUEST_PERIOD_MS, Refusal, SAMPLE_MS, Soak};
 use crate::volume;
 
 /// Step of the waits and of the pauses, so that a finished test stops the branches promptly.
@@ -84,7 +82,8 @@ pub fn start() -> Result<(), Refusal> {
 
 /// Asks the running test to stop at its next check.
 pub fn stop() {
-    update(Soak::stop);
+    let now = now_ms();
+    update(|soak| soak.stop(now));
 }
 
 /// The current test, or the last finished one, with the present time in milliseconds.
@@ -141,13 +140,14 @@ async fn sample_loop() {
         sample();
         let now = now_ms();
         let Some(soak) = current() else { break };
-        let elapsed = elapsed_ms(&soak, now);
-        if elapsed >= logged_ms + LOG_PERIOD_MS {
+        if soak.elapsed_ms(now) >= logged_ms + LOG_PERIOD_MS {
             logged_ms += LOG_PERIOD_MS;
             log_progress(&soak, now);
         }
         Timer::after_millis(SAMPLE_MS).await;
     }
+    // A deadline passes without any update, so this branch freezes the end when it notices.
+    freeze(now_ms());
 }
 
 /// Takes one sample of each source into the stored test.
@@ -261,12 +261,26 @@ async fn pause(ms: u64) {
     }
 }
 
-/// Applies `f` to the stored test while it runs. A finished test stays as it is.
+/// Applies `f` to the stored test while it runs. A finished test stays as it is. When `f` ends
+/// the test, its end is frozen at this instant, so the verdict and the duration stop moving.
 fn update(f: impl FnOnce(&mut Soak)) {
     let now = now_ms();
     SOAK.lock(|cell| {
         if let Some(mut soak) = cell.get().filter(|soak| !soak.finished(now)) {
             f(&mut soak);
+            if soak.finished(now) {
+                soak.stop(now);
+            }
+            cell.set(Some(soak));
+        }
+    });
+}
+
+/// Freezes the end of the stored test at `now` when it has an outcome, such as the deadline.
+fn freeze(now: u64) {
+    SOAK.lock(|cell| {
+        if let Some(mut soak) = cell.get().filter(|soak| soak.finished(now)) {
+            soak.stop(now);
             cell.set(Some(soak));
         }
     });
@@ -277,9 +291,17 @@ fn current() -> Option<Soak> {
     SOAK.lock(|cell| cell.get())
 }
 
-/// Milliseconds since `now`, in the test's time, from the time left.
-fn elapsed_ms(soak: &Soak, now: u64) -> u64 {
-    DURATION_MS.saturating_sub(soak.remaining_ms(now))
+/// A minimum of free heap, shown as `-` while no region was sampled.
+struct Slot(usize);
+
+impl core::fmt::Display for Slot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.0 == usize::MAX {
+            f.write_str("-")
+        } else {
+            write!(f, "{}", self.0)
+        }
+    }
 }
 
 fn now_ms() -> u64 {
@@ -291,7 +313,7 @@ fn log_progress(soak: &Soak, now: u64) {
     let c = &soak.counters;
     info!(
         "Soak: t={}s wifi_losses={} https={}/{}/{} ble_drops={} audio={}/{} min_free=[{}, {}] min_fps={:?}",
-        elapsed_ms(soak, now) / 1000,
+        soak.elapsed_ms(now) / 1000,
         c.wifi_losses,
         c.https_ok,
         c.https_failed,
@@ -299,8 +321,8 @@ fn log_progress(soak: &Soak, now: u64) {
         c.ble_drops,
         c.audio_cycles,
         c.audio_errors,
-        soak.min_free[0],
-        soak.min_free[1],
+        Slot(soak.min_free[0]),
+        Slot(soak.min_free[1]),
         soak.min_fps,
     );
 }
@@ -313,7 +335,7 @@ fn log_summary(usage_start: usize) {
     info!(
         "Soak: verdict={:?} duration={}s wifi_losses={} https={}/{}/{} ble_drops={} audio={}/{} min_free=[{}, {}] min_fps={:?} max_usage_start={} max_usage_end={}",
         soak.verdict(now),
-        elapsed_ms(&soak, now) / 1000,
+        soak.elapsed_ms(now) / 1000,
         c.wifi_losses,
         c.https_ok,
         c.https_failed,
@@ -321,8 +343,8 @@ fn log_summary(usage_start: usize) {
         c.ble_drops,
         c.audio_cycles,
         c.audio_errors,
-        soak.min_free[0],
-        soak.min_free[1],
+        Slot(soak.min_free[0]),
+        Slot(soak.min_free[1]),
         soak.min_fps,
         usage_start,
         esp_alloc::HEAP.stats().max_usage,
