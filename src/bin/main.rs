@@ -107,6 +107,10 @@ mod nlms;
 mod ota;
 #[path = "main/ota_logic.rs"]
 mod ota_logic;
+// Later tasks of phase 15 use this module; the firmware does not call it yet.
+#[allow(dead_code, reason = "later tasks of phase 15 call this module")]
+#[path = "main/persist_logic.rs"]
+mod persist_logic;
 #[path = "main/release.rs"]
 mod release;
 #[path = "main/soak.rs"]
