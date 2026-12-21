@@ -109,6 +109,8 @@ mod ota;
 mod ota_logic;
 #[path = "main/release.rs"]
 mod release;
+#[path = "main/soak_logic.rs"]
+mod soak_logic;
 #[path = "main/store.rs"]
 mod store;
 #[path = "main/tilt.rs"]

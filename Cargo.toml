@@ -3,7 +3,7 @@ edition      = "2024"
 license      = "GPL-3.0-or-later"
 name         = "board-esp"
 rust-version = "1.100"
-version      = "0.3.1"
+version      = "0.4.0"
 
 [[bin]]
 name = "board-esp"
@@ -16,7 +16,7 @@ ota-broken = []
 
 [dependencies]
 libm = { version = "=0.2.16", optional = true }
-esp-alloc = { version = "0.12.0", default-features = false, features = ["esp32s3", "global-allocator", "compat"] }
+esp-alloc = { version = "0.12.0", default-features = false, features = ["esp32s3", "global-allocator", "compat", "internal-heap-stats"] }
 esp-hal = { version = "~1.3.0", features = ["esp32s3", "log-04", "unstable"] }
 esp-hal-co5300 = { path = "vendor/esp-hal-co5300" }
 slint = { version = "=1.19.1", default-features = false, features = [
