@@ -84,6 +84,11 @@ export component Phase3 inherits Window {
     in property <bool> update-failed;
     in property <string> update-notice;
     in property <bool> install-enabled;
+    // Soak test: the refusal of the last start, and the title and lines of its screen (4).
+    in property <string> soak-notice;
+    in property <string> soak-title;
+    in property <string> soak-lines;
+    in property <bool> soak-running;
     private property <int> page: 0;
     private property <bool> mic-gesture;
     callback play(int);
@@ -102,6 +107,9 @@ export component Phase3 inherits Window {
     callback check-update();
     callback install();
     callback close-update();
+    callback soak-start();
+    callback soak-stop();
+    callback soak-close();
 
     // Embeds the « ê » of the Rust text « Requête HTTPS ». Slint embeds only the characters of
     // string literals, and this text is shown by the status line, not by a literal.
@@ -116,6 +124,13 @@ export component Phase3 inherits Window {
     Text {
         visible: false;
         text: "Version disponible Dernière version inconnue installation annulée À jour Recherche… Non recherchée Téléchargement Vérification Redémarrage Échec : réseau TLS HTTP release image empreinte flash pas encore prêt Occupé, réessayer 0123456789 % (ota_0) (ota_1)";
+    }
+
+    // Embeds the glyphs of the soak test texts that the Rust side writes: the title, the refusals
+    // and the lines of the test screen.
+    Text {
+        visible: false;
+        text: "Essai : M:SS réussi échoué interrompu indisponible (nlms) Mise à jour en cours Wi-Fi non connecté Téléphone BLE non connecté Wi-Fi : perte HTTPS : ok, échec, sautée BLE : déconnexion Audio : cycles, erreur Mémoire libre min : / o Images/s min : — 0123456789";
     }
 
     changed screen => {
@@ -720,6 +735,76 @@ export component Phase3 inherits Window {
             caption: "Installer";
             active: root.install-enabled;
             clicked => { root.install(); }
+        }
+
+        Text {
+            x: 68px;
+            y: 268px;
+            width: 330px;
+            height: 20px;
+            text: root.soak-notice;
+            color: #ffb4a0;
+            font-size: 14px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        WifiButton {
+            x: 151px;
+            y: 300px;
+            width: 164px;
+            height: 34px;
+            caption: "Essai 10 min";
+            clicked => { root.soak-start(); }
+        }
+    }
+
+    // Soak test screen: title, one line per counter, and a dot that turns on a circle while the test
+    // runs. The dot reads animation-tick(), so Slint draws a frame each time it moves.
+    if root.screen == 4 : Rectangle {
+        Text {
+            x: 68px;
+            y: 128px;
+            width: 330px;
+            height: 26px;
+            text: root.soak-title;
+            color: #ffffff;
+            font-size: 18px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        Text {
+            x: 93px;
+            y: 168px;
+            width: 280px;
+            height: 120px;
+            text: root.soak-lines;
+            color: #cfe0f5;
+            font-size: 14px;
+            horizontal-alignment: center;
+            vertical-alignment: top;
+        }
+
+        if root.soak-running : Rectangle {
+            property <angle> turn: animation-tick() / 2s * 360deg;
+            x: 233px + 150px * cos(turn) - 7px;
+            y: 233px + 150px * sin(turn) - 7px;
+            width: 14px;
+            height: 14px;
+            border-radius: 7px;
+            background: #ffffff;
+        }
+
+        WifiButton {
+            x: 151px;
+            y: 400px;
+            width: 164px;
+            height: 34px;
+            caption: root.soak-running ? "Arrêter" : "Fermer";
+            clicked => {
+                if root.soak-running { root.soak-stop(); } else { root.soak-close(); }
+            }
         }
     }
 

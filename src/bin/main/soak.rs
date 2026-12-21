@@ -80,7 +80,8 @@ pub fn start() -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Asks the running test to stop at its next check.
+/// Ends the running test now: its end time is frozen at once, and the branches exit at their next
+/// check.
 pub fn stop() {
     let now = now_ms();
     update(|soak| soak.stop(now));
@@ -292,7 +293,7 @@ fn current() -> Option<Soak> {
 }
 
 /// A minimum of free heap, shown as `-` while no region was sampled.
-struct Slot(usize);
+pub struct Slot(pub usize);
 
 impl core::fmt::Display for Slot {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
