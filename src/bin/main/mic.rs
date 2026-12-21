@@ -1,7 +1,6 @@
 pub const MAX_SECONDS: u32 = 5;
 pub const FRAME_BYTES: usize = 4;
 
-#[cfg(any(test, not(feature = "nlms")))]
 pub const fn max_bytes(rate: u32) -> usize {
     rate as usize * MAX_SECONDS as usize * FRAME_BYTES
 }
@@ -22,7 +21,10 @@ pub enum Event {
     Cancel,
     Finished,
     Fault,
-    #[allow(dead_code, reason = "later tasks of phase 15 send the replay event")]
+    #[cfg_attr(
+        feature = "nlms",
+        allow(dead_code, reason = "the nlms build has no replay")
+    )]
     Replay,
 }
 

@@ -13,7 +13,7 @@ use core::{
 };
 
 use embassy_executor::Spawner;
-use embassy_futures::select::{Either3, select3};
+use embassy_futures::select::{Either4, select4};
 use embassy_net::{Config as NetConfig, DhcpConfig, Runner, Stack, StackResources};
 use embassy_sync::{
     blocking_mutex::{Mutex, raw::CriticalSectionRawMutex},
@@ -42,9 +42,11 @@ use crate::https_time;
 use crate::networks::{Auth, MAX_NETWORKS, Network, rank};
 use crate::ota::{self, SCREEN_READY, TOUCH_READY};
 use crate::ota_logic::{self, BootReport, CHECK_RETRY_SECS, VERIFY_SECS};
+use crate::persist::{self, Job, StorageState};
 use crate::release::{Release, Version};
 use crate::soak_logic::Outcome;
 use crate::store::Store;
+use crate::volume;
 
 /// Longest wait for the association, and for the DHCP address after it.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -258,6 +260,8 @@ pub fn start(spawner: Spawner, wifi: WIFI<'static>, flash: FLASH<'static>) {
 
 fn fail_radio() {
     set_status(Status::Failed(Failure::Radio));
+    // No control task runs, so nothing checks the storage: it stays unavailable.
+    persist::set_storage(StorageState::Unavailable);
 }
 
 fn set_status(status: Status) {
@@ -301,6 +305,8 @@ enum Trigger {
     Command(Command),
     LinkLost,
     Timer,
+    /// A flash job of the persistence: a volume or a clip to save, or a clip to load.
+    Job(Job),
 }
 
 /// State of the control task. Only that task touches the radio, the flash and the time.
@@ -340,6 +346,8 @@ impl Control {
             "Wi-Fi: saved network {}",
             if saved { "found" } else { "absent" }
         );
+        self.boot_volume().await;
+        self.check_storage();
         self.read_boot();
         self.dispatch(Event::Boot { saved }).await;
         loop {
@@ -364,7 +372,59 @@ impl Control {
                         self.dispatch(Event::Timer).await;
                     }
                 }
+                Trigger::Job(job) => self.job(job).await,
             }
+        }
+    }
+
+    /// Reads the volume saved in `nvs` and applies it. A missing or unreadable record keeps the
+    /// initial volume, which the persistence then treats as saved.
+    async fn boot_volume(&mut self) {
+        let stored = self.store.load_volume().await;
+        match stored {
+            Some(level) => info!("Volume: restored {level} from flash"),
+            None => info!("Volume: none saved, starting at {}", volume::INITIAL),
+        }
+        persist::restore_volume(stored);
+    }
+
+    /// Checks the `storage` partition at boot, and publishes its state for the screen.
+    fn check_storage(&mut self) {
+        // `check_files` disables the storage when it fails, so `publish_storage` reports it.
+        let _ = self.store.check_files();
+        self.publish_storage();
+    }
+
+    /// Publishes the usage of the `storage` partition, and whether a clip is saved. A clip never
+    /// counts in the `nlms` build, which has no ordinary capture to replay.
+    fn publish_storage(&mut self) {
+        let state = match self.store.usage() {
+            Some((used_kib, free_kib)) => StorageState::Ready {
+                used_kib,
+                free_kib,
+                clip: cfg!(not(feature = "nlms")) && self.store.clip_present(),
+            },
+            None => StorageState::Unavailable,
+        };
+        persist::set_storage(state);
+    }
+
+    /// Runs a flash job of the persistence. It leaves `BUSY` and the Wi-Fi state alone: a command
+    /// received meanwhile waits for the job to end.
+    async fn job(&mut self, job: Job) {
+        match job {
+            Job::SaveVolume(level) => {
+                if self.store.save_volume(level).await {
+                    info!("Volume: saved {level}");
+                }
+            }
+            Job::SaveClip(clip) => {
+                // The store logs a failed save. The state is published either way, so the usage
+                // shown follows the flash.
+                self.store.save_clip(&clip).await;
+                self.publish_storage();
+            }
+            Job::LoadClip => persist::load_finished(self.store.load_clip()),
         }
     }
 
@@ -399,10 +459,11 @@ impl Control {
                 None => core::future::pending::<()>().await,
             }
         };
-        match select3(COMMANDS.receive(), lost, timer).await {
-            Either3::First(command) => Trigger::Command(command),
-            Either3::Second(()) => Trigger::LinkLost,
-            Either3::Third(()) => Trigger::Timer,
+        match select4(COMMANDS.receive(), lost, timer, persist::next_job()).await {
+            Either4::First(command) => Trigger::Command(command),
+            Either4::Second(()) => Trigger::LinkLost,
+            Either4::Third(()) => Trigger::Timer,
+            Either4::Fourth(job) => Trigger::Job(job),
         }
     }
 

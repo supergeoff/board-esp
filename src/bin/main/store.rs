@@ -42,9 +42,8 @@ const KEY: u8 = 1;
 const KEY_VOLUME: u8 = 2;
 /// Data buffer for sequential-storage: one key byte and one record, rounded up to a 4-byte word.
 const BUFFER_BYTES: usize = 100;
-/// Most bytes of clip data, which is `mic::max_bytes(SAMPLE_RATE)`. That function exists only
-/// without `nlms`, so the same bound is computed here from its inputs.
-const CLIP_MAX_BYTES: usize = SAMPLE_RATE as usize * mic::MAX_SECONDS as usize * mic::FRAME_BYTES;
+/// Most bytes of clip data: one take of `mic::MAX_SECONDS` at the microphone rate.
+const CLIP_MAX_BYTES: usize = mic::max_bytes(SAMPLE_RATE);
 
 // The volume record must fit in the data buffer.
 const _: () = assert!(VOLUME_BYTES <= BUFFER_BYTES);
@@ -72,7 +71,6 @@ pub struct Store {
     table: &'static mut [u8; PARTITION_TABLE_MAX_LEN],
     nvs: PartitionEntry,
     /// The `storage` partition, or `None` when the partition table does not list it.
-    #[allow(dead_code, reason = "task 4 of phase 15 calls the storage methods")]
     storage: Option<PartitionEntry>,
     buffer: [u8; BUFFER_BYTES],
 }
@@ -143,7 +141,6 @@ impl Store {
     /// Returns the stored volume level, or `None` when none is stored or the record is not a level
     /// up to `volume::MAX`. A foreign `nvs` layout is erased, which also clears the saved Wi-Fi
     /// network (existing `nvs` policy).
-    #[allow(dead_code, reason = "task 4 of phase 15 calls this method")]
     pub async fn load_volume(&mut self) -> Option<u8> {
         self.fetch("load volume", KEY_VOLUME, |record| {
             decode_volume(record, volume::MAX)
@@ -153,7 +150,6 @@ impl Store {
 
     /// Replaces the stored volume level. Returns `false` when the flash write failed. A foreign
     /// `nvs` layout is erased, which also clears the saved Wi-Fi network (existing `nvs` policy).
-    #[allow(dead_code, reason = "task 4 of phase 15 calls this method")]
     pub async fn save_volume(&mut self, level: u8) -> bool {
         self.put("save volume", KEY_VOLUME, &encode_volume(level))
             .await
@@ -241,8 +237,7 @@ impl Store {
 }
 
 /// Saved clip and its checks, on the `storage` partition. Each method mounts the filesystem, does
-/// its work and unmounts it. The methods wait for task 4 of phase 15, which calls them.
-#[allow(dead_code, reason = "task 4 of phase 15 calls these methods")]
+/// its work and unmounts it.
 impl Store {
     /// Mounts the filesystem of the `storage` partition, formatting it when it holds none, and logs
     /// the mount time, the format and the free space. Gives `false` when the partition is missing,
@@ -476,7 +471,6 @@ fn decode_credentials(record: &[u8]) -> Option<Credentials> {
 
 /// The `storage` partition as littlefs sees it: block `n` is the `BLOCK_BYTES` bytes that start at
 /// `n * BLOCK_BYTES` in the partition, and the offsets of littlefs are relative to the block.
-#[allow(dead_code, reason = "task 4 of phase 15 calls the storage methods")]
 struct Blocks<'a> {
     region: FlashRegion<'a, 'static>,
 }
@@ -500,7 +494,6 @@ impl Storage for Blocks<'_> {
 }
 
 /// Address in the partition of `offset` bytes into `block`.
-#[allow(dead_code, reason = "task 4 of phase 15 calls the storage methods")]
 fn address(block: u32, offset: u32) -> Result<u32, FsError> {
     block
         .checked_mul(BLOCK_BYTES)
@@ -509,7 +502,6 @@ fn address(block: u32, offset: u32) -> Result<u32, FsError> {
 }
 
 /// Number of littlefs blocks in the partition `entry`.
-#[allow(dead_code, reason = "task 4 of phase 15 calls the storage methods")]
 fn block_count(entry: PartitionEntry) -> u32 {
     entry.len() / BLOCK_BYTES
 }
@@ -518,7 +510,6 @@ fn block_count(entry: PartitionEntry) -> u32 {
 /// filesystem is formatted first; this is for the boot check only. Without it, nothing is written,
 /// and a storage without a filesystem fails to mount. Errors are logged under `operation`. Gives
 /// `None` when the partition cannot be used or the filesystem cannot be mounted.
-#[allow(dead_code, reason = "task 4 of phase 15 calls the storage methods")]
 fn mount_logged<'a>(
     driver: &'a mut FlashStorage<'static>,
     entry: PartitionEntry,
@@ -558,7 +549,6 @@ fn mount_logged<'a>(
 
 /// Unmounts `fs`, and logs a failure under `operation`. Gives `false` when the unmount failed, so
 /// that a write is not taken as stored.
-#[allow(dead_code, reason = "task 4 of phase 15 calls the storage methods")]
 fn unmount<S: Storage>(fs: Filesystem<S>, operation: &str) -> bool {
     match fs.unmount() {
         Ok(_) => true,
@@ -571,7 +561,6 @@ fn unmount<S: Storage>(fs: Filesystem<S>, operation: &str) -> bool {
 
 /// Writes `data` as the clip. The chunks are written in turn, and the executor gets a turn between
 /// two chunks, so that the other tasks keep running during a long clip.
-#[allow(dead_code, reason = "task 4 of phase 15 calls the storage methods")]
 async fn write_clip<S: Storage>(fs: &Filesystem<S>, data: &[u8]) -> Result<(), FsError> {
     let mut writer = ClipWriter::begin(fs, SAMPLE_RATE, data)?;
     while !writer.step(fs, data)? {
@@ -581,7 +570,6 @@ async fn write_clip<S: Storage>(fs: &Filesystem<S>, data: &[u8]) -> Result<(), F
 }
 
 /// Logs a littlefs error by its kind. The message names no file and holds no content.
-#[allow(dead_code, reason = "task 4 of phase 15 calls the storage methods")]
 fn log_fs_error(operation: &str, err: &FsError) {
     error!("Store: {operation} failed: {err}");
 }

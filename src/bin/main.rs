@@ -84,8 +84,6 @@ mod clock;
 mod credentials;
 #[path = "main/digits.rs"]
 mod digits;
-// Later tasks of phase 15 use this module; the firmware does not call it yet.
-#[allow(dead_code, reason = "later tasks of phase 15 call this module")]
 #[path = "main/files.rs"]
 mod files;
 #[path = "main/frame_stats.rs"]
@@ -111,8 +109,8 @@ mod nlms;
 mod ota;
 #[path = "main/ota_logic.rs"]
 mod ota_logic;
-// Later tasks of phase 15 use this module; the firmware does not call it yet.
-#[allow(dead_code, reason = "later tasks of phase 15 call this module")]
+#[path = "main/persist.rs"]
+mod persist;
 #[path = "main/persist_logic.rs"]
 mod persist_logic;
 #[path = "main/release.rs"]
@@ -324,6 +322,11 @@ async fn main(spawner: Spawner) -> ! {
             ble::start(spawner, peripherals.BT);
             // Network tasks run in this executor (priority 0), next to Slint.
             net::start(spawner, peripherals.WIFI, peripherals.FLASH);
+            // Saves a changed volume. It starts once the control task has restored the saved one.
+            match persist::volume_task() {
+                Ok(token) => spawner.spawn(token),
+                Err(err) => error!("Volume: task allocation failed: {err}"),
+            }
             // The coexistence soak test runs in this executor too, started from the update screen.
             soak::spawn(spawner);
             if let Err(err) = run_slint(&mut display, framebuffer, bytes).await {
