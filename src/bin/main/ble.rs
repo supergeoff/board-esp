@@ -121,7 +121,7 @@ async fn ble_task(controller: ExternalController<BleConnector<'static>, 1>) {
         .set_random_address(board_address())
         .build();
     let mut peripheral = stack.peripheral();
-    let runner = stack.runner();
+    let mut runner = stack.runner();
     let server = match Server::new_with_config(GapConfig::Peripheral(PeripheralConfig {
         name: NAME,
         appearance: &appearance::UNKNOWN,
@@ -132,25 +132,30 @@ async fn ble_task(controller: ExternalController<BleConnector<'static>, 1>) {
             return set_status(BleStatus::Failed);
         }
     };
-    // The host restarts after each error, so `run_host` and this select never return.
-    select(
-        run_host(runner),
-        advertise_forever(&mut peripheral, &server),
-    )
-    .await;
+    // `run_host` returns only on an error (trouble 0.8.0). That error also ends the advertising,
+    // so the loop starts both again after `RETRY_DELAY`, and the next `run` resets the controller.
+    // Known limit: a fault during a connection may leave the single connection slot unusable
+    // until the next boot.
+    loop {
+        select(
+            run_host(&mut runner),
+            advertise_forever(&mut peripheral, &server),
+        )
+        .await;
+        set_status(BleStatus::Failed);
+        Timer::after(RETRY_DELAY).await;
+    }
 }
 
-/// Runs the host, and runs it again after each error. An error leaves `Failed` and waits
-/// `RETRY_DELAY` before the next run. Each run of trouble resets the controller first, so a
-/// restart recovers the controller after a fault. This never returns.
-async fn run_host<C: Controller, P: PacketPool>(mut runner: Runner<'_, C, P>) {
-    loop {
-        if let Err(err) = runner.run().await {
-            error!("BLE: host stopped, restarting: {err:?}");
-            set_status(BleStatus::Failed);
-            Timer::after(RETRY_DELAY).await;
-        }
+/// Runs the host once. An error is logged and returned, and `ble_task` restarts the link.
+async fn run_host<C: Controller, P: PacketPool>(
+    runner: &mut Runner<'_, C, P>,
+) -> Result<(), BleHostError<C::Error>> {
+    let result = runner.run().await;
+    if let Err(err) = &result {
+        error!("BLE: host stopped, restarting: {err:?}");
     }
+    result
 }
 
 /// Advertises, serves one connection, then advertises again when the phone disconnects. An
