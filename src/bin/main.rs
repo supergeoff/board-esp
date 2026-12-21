@@ -1333,39 +1333,40 @@ fn soak_lines(soak: &Soak) -> String {
         ),
         format!(
             "Mémoire libre min : {} / {} o",
-            soak::Slot(soak.min_free[0]),
-            soak::Slot(soak.min_free[1])
+            soak::free_text(soak.min_free[0]),
+            soak::free_text(soak.min_free[1])
         ),
         format!("Images/s min : {fps}"),
     ]
     .join("\n")
 }
 
-/// What the soak screen shows. It is written to Slint only when it changes.
-#[derive(PartialEq, Eq)]
-struct SoakView {
-    title: String,
-    lines: String,
-    running: bool,
+/// What the soak screen last showed. The state and the verdict are compared first, so the texts
+/// are formatted only when one of them changes.
+#[derive(PartialEq)]
+struct SoakKey {
+    soak: Soak,
+    seconds_left: u64,
+    verdict: Verdict,
 }
 
 /// Writes the soak screen when the test or the screen changed. Called only on the soak screen.
-fn show_soak(ui: &Phase3, shown: &mut Option<SoakView>) {
+fn show_soak(ui: &Phase3, shown: &mut Option<SoakKey>) {
     let Some((soak, now)) = soak::snapshot() else {
         return;
     };
-    let view = SoakView {
-        title: soak_title(&soak, now),
-        lines: soak_lines(&soak),
-        running: soak.verdict(now) == Verdict::Running,
+    let key = SoakKey {
+        soak,
+        seconds_left: soak.remaining_ms(now) / 1000,
+        verdict: soak.verdict(now),
     };
-    if shown.as_ref() == Some(&view) {
+    if shown.as_ref() == Some(&key) {
         return;
     }
-    ui.set_soak_title(view.title.as_str().into());
-    ui.set_soak_lines(view.lines.as_str().into());
-    ui.set_soak_running(view.running);
-    *shown = Some(view);
+    ui.set_soak_title(soak_title(&soak, now).as_str().into());
+    ui.set_soak_lines(soak_lines(&soak).as_str().into());
+    ui.set_soak_running(key.verdict == Verdict::Running);
+    *shown = Some(key);
 }
 
 async fn run_slint(
@@ -1401,7 +1402,7 @@ async fn run_slint(
     let mut window_start: Option<Instant> = None;
     let mut next_heartbeat = Instant::now();
     let mut ble_shown: Option<u8> = None;
-    let mut soak_shown: Option<SoakView> = None;
+    let mut soak_shown: Option<SoakKey> = None;
     loop {
         slint::platform::update_timers_and_animations();
         drain_button_events(&ui);

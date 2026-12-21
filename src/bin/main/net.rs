@@ -78,8 +78,9 @@ struct ScanResult {
 /// Status line for the screen. It starts as `Connecting`, since the board reads its record and joins.
 static STATUS: Mutex<CriticalSectionRawMutex, Cell<Status>> =
     Mutex::new(Cell::new(Status::Connecting));
-/// True from the moment a command is accepted until the control task has finished it.
-static BUSY: Mutex<CriticalSectionRawMutex, Cell<bool>> = Mutex::new(Cell::new(false));
+/// True from the moment a command is accepted until the control task has finished it. The soak
+/// test reads it through `read_cell`.
+pub(crate) static BUSY: Mutex<CriticalSectionRawMutex, Cell<bool>> = Mutex::new(Cell::new(false));
 /// Set once the control task runs. Before that, `request` refuses every command.
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// Link losses seen since boot. The coexistence soak test reads it.
@@ -142,24 +143,25 @@ fn time_ok_for(command: &Command, status: Status) -> bool {
     }
 }
 
+/// Copy of the value held by a critical-section cell, read without waiting. The soak test reads its
+/// own state through it too.
+pub(crate) fn read_cell<T: Copy>(cell: &Mutex<CriticalSectionRawMutex, Cell<T>>) -> T {
+    cell.lock(|cell| cell.get())
+}
+
 /// Status line for the screen, read without waiting.
 pub fn status() -> Status {
-    STATUS.lock(|status| status.get())
+    read_cell(&STATUS)
 }
 
 /// Version of the newest release, when it is newer than the running firmware. Read without waiting.
 pub fn available() -> Option<Version> {
-    AVAILABLE.lock(|cell| cell.get())
+    read_cell(&AVAILABLE)
 }
 
 /// Link losses seen since boot. Read without waiting.
 pub fn link_losses() -> u32 {
     LINK_LOSSES.load(Ordering::Relaxed)
-}
-
-/// True while a command is accepted or running. Read without waiting.
-pub fn busy() -> bool {
-    BUSY.lock(|busy| busy.get())
 }
 
 /// Asks for the time request of the soak test. `Skipped` whenever the control task refuses the

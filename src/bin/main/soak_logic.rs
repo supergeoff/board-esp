@@ -422,6 +422,23 @@ mod tests {
     }
 
     #[test]
+    fn each_wifi_loss_fails_the_test() {
+        let mut soak = Soak::new(0, 0, 0);
+        soak.observe_wifi(1);
+        assert_eq!(soak.counters.wifi_losses, 1);
+        assert_eq!(soak.verdict(1_000), Verdict::Failed);
+    }
+
+    #[test]
+    fn cycle_done_counts_one_cycle() {
+        let mut soak = Soak::new(0, 0, 0);
+        soak.cycle_done();
+        soak.cycle_done();
+        assert_eq!(soak.counters.audio_cycles, 2);
+        assert_eq!(soak.verdict(1_000), Verdict::Running);
+    }
+
+    #[test]
     fn failure_wins_over_interruption() {
         let mut soak = Soak::new(0, 0, 0);
         soak.audio_refused();

@@ -7,6 +7,7 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+use alloc::string::{String, ToString};
 use embassy_executor::Spawner;
 use embassy_futures::join::join3;
 use embassy_sync::{
@@ -69,7 +70,7 @@ pub fn start() -> Result<(), Refusal> {
         ACTIVE.load(Ordering::Relaxed) || current().is_some_and(|soak| !soak.finished(now));
     soak_logic::check_start(
         cfg!(feature = "nlms"),
-        net::busy() || running,
+        net::read_cell(&net::BUSY) || running,
         net::status() == Status::Ready,
         ble::status() == BleStatus::Connected,
     )?;
@@ -289,11 +290,11 @@ fn freeze(now: u64) {
 
 /// Copy of the stored test, or `None` when there is none.
 fn current() -> Option<Soak> {
-    SOAK.lock(|cell| cell.get())
+    net::read_cell(&SOAK)
 }
 
 /// A minimum of free heap, shown as `-` while no region was sampled.
-pub struct Slot(pub usize);
+struct Slot(usize);
 
 impl core::fmt::Display for Slot {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -303,6 +304,11 @@ impl core::fmt::Display for Slot {
             write!(f, "{}", self.0)
         }
     }
+}
+
+/// Text of one minimum of free heap: the byte count, or `-` while no region was sampled.
+pub fn free_text(free: usize) -> String {
+    Slot(free).to_string()
 }
 
 fn now_ms() -> u64 {
@@ -322,8 +328,8 @@ fn log_progress(soak: &Soak, now: u64) {
         c.ble_drops,
         c.audio_cycles,
         c.audio_errors,
-        Slot(soak.min_free[0]),
-        Slot(soak.min_free[1]),
+        free_text(soak.min_free[0]),
+        free_text(soak.min_free[1]),
         soak.min_fps,
     );
 }
@@ -344,8 +350,8 @@ fn log_summary(usage_start: usize) {
         c.ble_drops,
         c.audio_cycles,
         c.audio_errors,
-        Slot(soak.min_free[0]),
-        Slot(soak.min_free[1]),
+        free_text(soak.min_free[0]),
+        free_text(soak.min_free[1]),
         soak.min_fps,
         usage_start,
         esp_alloc::HEAP.stats().max_usage,
