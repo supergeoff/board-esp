@@ -427,6 +427,7 @@ impl MicInput {
             Err((err, tx, silence)) => {
                 DMA_START.signal(None);
                 self.silence = Some(silence);
+                incident();
                 error!("ES7210: clock start failed: {err:?}");
                 return (tx, Err(()));
             }
@@ -442,6 +443,7 @@ impl MicInput {
             }
             Err((err, rx, data)) => {
                 self.rx = Some((rx, data));
+                incident();
                 error!("ES7210: RX start failed: {err:?}");
                 Err(())
             }

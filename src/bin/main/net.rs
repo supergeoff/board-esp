@@ -162,8 +162,9 @@ pub fn busy() -> bool {
     BUSY.lock(|busy| busy.get())
 }
 
-/// Asks for the time request of the soak test. `Skipped` when the control task refuses the command,
-/// for example while it runs an update check. Otherwise waits for the result.
+/// Asks for the time request of the soak test. `Skipped` whenever the control task refuses the
+/// command: it is busy (an update check, for example), the status is not `Ready`, or the radio is
+/// not running. Otherwise waits for the result.
 pub async fn soak_request() -> Outcome {
     SOAK_TIME.reset();
     if !request(Command::SoakTime) {
