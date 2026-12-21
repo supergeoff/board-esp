@@ -584,8 +584,8 @@ async fn play_clip(
         }
     };
     if Instant::now() >= started + STALL || volume() == 0 || tx_failed() {
+        incident();
         if volume() != 0 {
-            incident();
             error!("Audio: clip DMA late or failed before playback");
         }
         let (tx, buffer) = transfer.stop();
@@ -723,6 +723,7 @@ async fn playback(
                     }
                     MIC_STATE.lock(|cell| cell.set((cell.get().0, false)));
                 } else {
+                    incident();
                     info!("Audio: tone rejected: mic busy at dequeue");
                 }
             }
