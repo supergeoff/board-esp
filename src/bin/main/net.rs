@@ -26,7 +26,7 @@ use esp_hal::{
 };
 use esp_radio::wifi::{
     AuthenticationMethod, AuthenticationMethodConfig, Config as RadioConfig, ConnectionError,
-    ControllerConfig, DisconnectReason, Interface, Password, Ssid, WifiController,
+    ControllerConfig, DisconnectReason, Interface, Password, PowerSaveMode, Ssid, WifiController,
     scan::{AccessPointInfo, ScanConfig},
     sta::StationConfig,
 };
@@ -168,13 +168,18 @@ pub fn start(spawner: Spawner, wifi: WIFI<'static>, flash: FLASH<'static>) {
         return fail_radio();
     };
     // The controller starts the radio. The random source is only usable after that.
-    let controller = match WifiController::new(wifi, ControllerConfig::default()) {
+    let mut controller = match WifiController::new(wifi, ControllerConfig::default()) {
         Ok(controller) => controller,
         Err(err) => {
             error!("Wi-Fi: controller unavailable: {err:?}");
             return fail_radio();
         }
     };
+    // Minimum power save, as in the esp-hal coex example, which shares the radio with BLE. A
+    // refusal is only logged: the Wi-Fi runs without power save.
+    if let Err(err) = controller.set_power_saving(PowerSaveMode::Minimum) {
+        warn!("Wi-Fi: power save mode not set: {err:?}");
+    }
     let Some(interface) = Interface::try_station() else {
         error!("Wi-Fi: station interface already taken");
         return fail_radio();

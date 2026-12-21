@@ -80,7 +80,10 @@ fn set_status(status: BleStatus) {
 #[allow(clippy::large_stack_frames)]
 pub fn start(spawner: Spawner, bt: BT<'static>) {
     info!("Heap before BLE init: {}", esp_alloc::HEAP.stats());
-    let connector = match BleConnector::new(bt, esp_radio::ble::Config::default()) {
+    // Modem sleep, as in the esp-hal coex example: the controller turns the radio off between
+    // its events, which lowers the power that the Wi-Fi and the BLE share.
+    let config = esp_radio::ble::Config::default().with_modem_sleep(true);
+    let connector = match BleConnector::new(bt, config) {
         Ok(connector) => connector,
         Err(err) => {
             error!("BLE: controller unavailable: {err:?}");
@@ -118,7 +121,7 @@ async fn ble_task(controller: ExternalController<BleConnector<'static>, 1>) {
         .set_random_address(board_address())
         .build();
     let mut peripheral = stack.peripheral();
-    let runner = stack.runner();
+    let mut runner = stack.runner();
     let server = match Server::new_with_config(GapConfig::Peripheral(PeripheralConfig {
         name: NAME,
         appearance: &appearance::UNKNOWN,
@@ -129,20 +132,30 @@ async fn ble_task(controller: ExternalController<BleConnector<'static>, 1>) {
             return set_status(BleStatus::Failed);
         }
     };
-    // The host returns only on an error. Then the link ends, and the advertising loop stops with it.
-    select(
-        run_host(runner),
-        advertise_forever(&mut peripheral, &server),
-    )
-    .await;
+    // `run_host` returns only on an error (trouble 0.8.0). That error also ends the advertising,
+    // so the loop starts both again after `RETRY_DELAY`, and the next `run` resets the controller.
+    // Known limit: a fault during a connection may leave the single connection slot unusable
+    // until the next boot.
+    loop {
+        select(
+            run_host(&mut runner),
+            advertise_forever(&mut peripheral, &server),
+        )
+        .await;
+        set_status(BleStatus::Failed);
+        Timer::after(RETRY_DELAY).await;
+    }
 }
 
-/// Runs the host until it fails. A failure leaves `Failed`.
-async fn run_host<C: Controller, P: PacketPool>(mut runner: Runner<'_, C, P>) {
-    if let Err(err) = runner.run().await {
-        error!("BLE: host stopped: {err:?}");
-        set_status(BleStatus::Failed);
+/// Runs the host once. An error is logged and returned, and `ble_task` restarts the link.
+async fn run_host<C: Controller, P: PacketPool>(
+    runner: &mut Runner<'_, C, P>,
+) -> Result<(), BleHostError<C::Error>> {
+    let result = runner.run().await;
+    if let Err(err) = &result {
+        error!("BLE: host stopped, restarting: {err:?}");
     }
+    result
 }
 
 /// Advertises, serves one connection, then advertises again when the phone disconnects. An
