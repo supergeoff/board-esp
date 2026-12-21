@@ -3,7 +3,7 @@ edition      = "2024"
 license      = "GPL-3.0-or-later"
 name         = "board-esp"
 rust-version = "1.100"
-version      = "0.2.3"
+version      = "0.3.0"
 
 [[bin]]
 name = "board-esp"
@@ -29,7 +29,8 @@ slint = { version = "=1.19.1", default-features = false, features = [
 esp-rtos = { version = "0.5.0", features = ["embassy", "esp32s3", "log-04", "esp-radio"] }
 
 esp-bootloader-esp-idf = { version = "0.7.0", features = ["esp32s3", "log-04", "unstable-hal", "embedded-storage"] }
-esp-radio = { version = "=1.0.0-rc.0", features = ["esp32s3", "wifi", "unstable", "log-04"] }
+esp-radio = { version = "=1.0.0-rc.0", features = ["esp32s3", "wifi", "ble", "coex", "unstable", "log-04"] }
+trouble-host = { version = "=0.8.0", default-features = false, features = ["peripheral", "gatt", "derive", "default-packet-pool", "log"] }
 embassy-net = { version = "=0.9.1", features = ["dhcpv4", "dns", "tcp", "medium-ethernet"] }
 embedded-tls = { version = "=0.19.0", default-features = false, features = ["log", "rsa", "p384", "alloc"] }
 sha2 = { version = "0.10.9", default-features = false }
