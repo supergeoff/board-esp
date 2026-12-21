@@ -71,10 +71,26 @@ fn set_status(status: BleStatus) {
     STATUS.store(status.code(), Ordering::Relaxed);
 }
 
-/// Starts the BLE host task in `spawner`, the main executor. A failure is logged and leaves
-/// `Failed`: the Wi-Fi, the OTA and the screen keep running.
+/// Creates the BLE controller and starts the host task in `spawner`, the main executor. The
+/// controller is created here, before the Wi-Fi controller, as in the esp-hal coex example. A
+/// failure is logged and leaves `Failed` without starting the task: the Wi-Fi, the OTA and the
+/// screen keep running.
+// `start` runs once at boot, on the stack of `main`. The lint measures the controller values
+// it holds, about 2.6 KB, before the task takes them over.
+#[allow(clippy::large_stack_frames)]
 pub fn start(spawner: Spawner, bt: BT<'static>) {
-    match ble_task(bt) {
+    info!("Heap before BLE init: {}", esp_alloc::HEAP.stats());
+    let connector = match BleConnector::new(bt, esp_radio::ble::Config::default()) {
+        Ok(connector) => connector,
+        Err(err) => {
+            error!("BLE: controller unavailable: {err:?}");
+            return set_status(BleStatus::Failed);
+        }
+    };
+    info!("Heap after BLE init: {}", esp_alloc::HEAP.stats());
+    let controller: ExternalController<BleConnector<'static>, 1> =
+        ExternalController::new(connector);
+    match ble_task(controller) {
         Ok(token) => spawner.spawn(token),
         Err(err) => {
             error!("BLE: task allocation failed: {err}");
@@ -95,18 +111,7 @@ fn board_address() -> Address {
 // The executor keeps the future of a task in the static storage of its task pool, not on a stack.
 #[allow(clippy::large_stack_frames)]
 #[embassy_executor::task]
-async fn ble_task(bt: BT<'static>) {
-    info!("Heap before BLE init: {}", esp_alloc::HEAP.stats());
-    let connector = match BleConnector::new(bt, esp_radio::ble::Config::default()) {
-        Ok(connector) => connector,
-        Err(err) => {
-            error!("BLE: controller unavailable: {err:?}");
-            return set_status(BleStatus::Failed);
-        }
-    };
-    info!("Heap after BLE init: {}", esp_alloc::HEAP.stats());
-    let controller: ExternalController<BleConnector<'static>, 1> =
-        ExternalController::new(connector);
+async fn ble_task(controller: ExternalController<BleConnector<'static>, 1>) {
     let mut resources: HostResources<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX> =
         HostResources::new();
     let stack = trouble_host::new(controller, &mut resources)
