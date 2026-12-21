@@ -1343,15 +1343,22 @@ fn soak_lines(soak: &Soak) -> String {
 
 /// What the soak screen last showed. The state and the verdict are compared first, so the texts
 /// are formatted only when one of them changes.
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 struct SoakKey {
     soak: Soak,
     seconds_left: u64,
     verdict: Verdict,
 }
 
+/// Last key written to the soak screen. A static rather than a local of `run_slint`, whose future
+/// would otherwise cross the `large_stack_frames` limit.
+static SOAK_SHOWN: embassy_sync::blocking_mutex::Mutex<
+    CriticalSectionRawMutex,
+    core::cell::Cell<Option<SoakKey>>,
+> = embassy_sync::blocking_mutex::Mutex::new(core::cell::Cell::new(None));
+
 /// Writes the soak screen when the test or the screen changed. Called only on the soak screen.
-fn show_soak(ui: &Phase3, shown: &mut Option<SoakKey>) {
+fn show_soak(ui: &Phase3) {
     let Some((soak, now)) = soak::snapshot() else {
         return;
     };
@@ -1360,13 +1367,13 @@ fn show_soak(ui: &Phase3, shown: &mut Option<SoakKey>) {
         seconds_left: soak.remaining_ms(now) / 1000,
         verdict: soak.verdict(now),
     };
-    if shown.as_ref() == Some(&key) {
+    if SOAK_SHOWN.lock(|shown| shown.get()) == Some(key) {
         return;
     }
     ui.set_soak_title(soak_title(&soak, now).as_str().into());
     ui.set_soak_lines(soak_lines(&soak).as_str().into());
     ui.set_soak_running(key.verdict == Verdict::Running);
-    *shown = Some(key);
+    SOAK_SHOWN.lock(|shown| shown.set(Some(key)));
 }
 
 async fn run_slint(
@@ -1402,7 +1409,6 @@ async fn run_slint(
     let mut window_start: Option<Instant> = None;
     let mut next_heartbeat = Instant::now();
     let mut ble_shown: Option<u8> = None;
-    let mut soak_shown: Option<SoakKey> = None;
     loop {
         slint::platform::update_timers_and_animations();
         drain_button_events(&ui);
@@ -1411,7 +1417,7 @@ async fn run_slint(
         show_ble_status(&ui, &mut ble_shown);
         wifi.borrow_mut().update(&ui);
         if ui.get_screen() == Screen::Soak as i32 {
-            show_soak(&ui, &mut soak_shown);
+            show_soak(&ui);
         }
         let mic_state = audio::mic_status();
         if ui.get_mic_state() != mic_state {
