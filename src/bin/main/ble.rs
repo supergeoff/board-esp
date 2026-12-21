@@ -80,7 +80,10 @@ fn set_status(status: BleStatus) {
 #[allow(clippy::large_stack_frames)]
 pub fn start(spawner: Spawner, bt: BT<'static>) {
     info!("Heap before BLE init: {}", esp_alloc::HEAP.stats());
-    let connector = match BleConnector::new(bt, esp_radio::ble::Config::default()) {
+    // Modem sleep, as in the esp-hal coex example: the controller turns the radio off between
+    // its events, which lowers the power that the Wi-Fi and the BLE share.
+    let config = esp_radio::ble::Config::default().with_modem_sleep(true);
+    let connector = match BleConnector::new(bt, config) {
         Ok(connector) => connector,
         Err(err) => {
             error!("BLE: controller unavailable: {err:?}");
@@ -129,7 +132,7 @@ async fn ble_task(controller: ExternalController<BleConnector<'static>, 1>) {
             return set_status(BleStatus::Failed);
         }
     };
-    // The host returns only on an error. Then the link ends, and the advertising loop stops with it.
+    // The host restarts after each error, so `run_host` and this select never return.
     select(
         run_host(runner),
         advertise_forever(&mut peripheral, &server),
@@ -137,11 +140,16 @@ async fn ble_task(controller: ExternalController<BleConnector<'static>, 1>) {
     .await;
 }
 
-/// Runs the host until it fails. A failure leaves `Failed`.
+/// Runs the host, and runs it again after each error. An error leaves `Failed` and waits
+/// `RETRY_DELAY` before the next run. Each run of trouble resets the controller first, so a
+/// restart recovers the controller after a fault. This never returns.
 async fn run_host<C: Controller, P: PacketPool>(mut runner: Runner<'_, C, P>) {
-    if let Err(err) = runner.run().await {
-        error!("BLE: host stopped: {err:?}");
-        set_status(BleStatus::Failed);
+    loop {
+        if let Err(err) = runner.run().await {
+            error!("BLE: host stopped, restarting: {err:?}");
+            set_status(BleStatus::Failed);
+            Timer::after(RETRY_DELAY).await;
+        }
     }
 }
 
