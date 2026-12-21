@@ -109,6 +109,8 @@ mod ota;
 mod ota_logic;
 #[path = "main/release.rs"]
 mod release;
+#[path = "main/soak.rs"]
+mod soak;
 #[path = "main/soak_logic.rs"]
 mod soak_logic;
 #[path = "main/store.rs"]
@@ -313,6 +315,8 @@ async fn main(spawner: Spawner) -> ! {
             ble::start(spawner, peripherals.BT);
             // Network tasks run in this executor (priority 0), next to Slint.
             net::start(spawner, peripherals.WIFI, peripherals.FLASH);
+            // The coexistence soak test runs in this executor too, started from the update screen.
+            soak::spawn(spawner);
             if let Err(err) = run_slint(&mut display, framebuffer, bytes).await {
                 error!("Slint: startup failed: {err}");
             }
