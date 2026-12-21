@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 use core::{
     cell::Cell,
-    sync::atomic::{AtomicBool, AtomicU8, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
 };
 
 use embassy_executor::Spawner;
@@ -157,6 +157,17 @@ fn rx_faults() -> [bool; 3] {
 
 static READY: AtomicBool = AtomicBool::new(false);
 
+// Counts audio cycles that failed or were cut short. The coexistence soak test reads it.
+static INCIDENTS: AtomicU32 = AtomicU32::new(0);
+
+fn incident() {
+    INCIDENTS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn incidents() -> u32 {
+    INCIDENTS.load(Ordering::Relaxed)
+}
+
 pub fn request(level: u8) {
     #[cfg(feature = "nlms")]
     if crate::nlms::CAMPAIGN_RUNNING.load(Ordering::Relaxed) {
@@ -166,8 +177,10 @@ pub fn request(level: u8) {
     if level == 0 {
         info!("Audio: tone rejected: muted");
     } else if !READY.load(Ordering::Relaxed) {
+        incident();
         info!("Audio: tone rejected: not ready");
     } else if !mic_idle() {
+        incident();
         info!("Audio: tone rejected: mic busy");
     } else {
         let request = tone::PlaybackRequest::new(level, Instant::now().as_micros());
@@ -178,7 +191,10 @@ pub fn request(level: u8) {
         };
         match PLAY.try_send(request) {
             Ok(()) => info!("Audio: tone queued level={level}/4"),
-            Err(_) => error!("Audio: tone rejected: queue full"),
+            Err(_) => {
+                incident();
+                error!("Audio: tone rejected: queue full");
+            }
         }
     }
 }
@@ -301,6 +317,10 @@ fn publish(state: State) {
 
 pub fn mic_status() -> i32 {
     MIC_STATE.lock(|cell| cell.get().0.map_or(0, |state| state as i32 + 1))
+}
+
+pub fn mic_state() -> Option<State> {
+    MIC_STATE.lock(|cell| cell.get().0)
 }
 
 pub fn press() -> bool {
@@ -430,6 +450,7 @@ impl MicInput {
         self.silence = Some(silence);
         // A release can win select() while a DMA fault is still pending.
         if rx_failed() || tx_failed() {
+            incident();
             error!("ES7210: discarded capture after DMA fault");
             return (tx, Err(()));
         }
@@ -453,6 +474,7 @@ impl MicInput {
                 break Ok((count, None));
             }
             if now >= progress + STALL || tx_failed() || (count != 0 && clocks.is_done()) {
+                incident();
                 error!("ES7210: capture stalled");
                 break Err(());
             }
@@ -482,6 +504,7 @@ impl MicInput {
         {
             Either::First(released) => return Ok(Some(released)),
             Either::Second(Ok(Err(err))) => {
+                incident();
                 error!("ES7210: RX DMA failed: {err:?}");
                 return Err(());
             }
@@ -554,6 +577,7 @@ async fn play_clip(
     let mut transfer = match tx.write(buffer) {
         Ok(transfer) => transfer,
         Err((err, tx, buffer)) => {
+            incident();
             error!("Audio: clip DMA failed to start: {err:?}");
             // Failed starts bypass HAL stop(), so explicitly clear the prefill cursor.
             return (tx, DmaTxStreamBuf::from_view(buffer.into_view()), false);
@@ -561,6 +585,7 @@ async fn play_clip(
     };
     if Instant::now() >= started + STALL || volume() == 0 || tx_failed() {
         if volume() != 0 {
+            incident();
             error!("Audio: clip DMA late or failed before playback");
         }
         let (tx, buffer) = transfer.stop();
@@ -574,6 +599,7 @@ async fn play_clip(
         Ok(gaps) => gaps,
         Err((reason, queued)) => {
             let (tx, buffer) = transfer.stop();
+            incident();
             if volume() != 0 {
                 error!(
                     "Audio: clip {channel:?} stopped: {reason}; queued={queued}/{padded_len} bytes, elapsed={elapsed} ms"
@@ -589,7 +615,10 @@ async fn play_clip(
             max_poll.as_millis(),
             max_refill.as_millis()
         ),
-        Err(err) => error!("Audio: clip {channel:?} DMA failed: {err:?}"),
+        Err(err) => {
+            incident();
+            error!("Audio: clip {channel:?} DMA failed: {err:?}");
+        }
     }
     (tx, buffer, result.is_ok())
 }
@@ -710,6 +739,7 @@ async fn play_tone(
 ) -> (Tx, DmaTxBuf) {
     MUTED.store(false, Ordering::Relaxed);
     if !request.is_fresh(Instant::now().as_micros()) {
+        incident();
         info!("Audio: tone expired before fill");
         return (tx, buffer);
     }
@@ -718,6 +748,7 @@ async fn play_tone(
         slots.copy_from_slice(&[low, high, low, high]);
     }
     if !request.is_fresh(Instant::now().as_micros()) {
+        incident();
         info!("Audio: tone expired before TX");
         return (tx, buffer);
     }
@@ -729,6 +760,7 @@ async fn play_tone(
         Ok(transfer) => transfer,
         Err((err, output, data)) => {
             amp.set_low();
+            incident();
             error!("Audio: tone TX start failed: {err:?}");
             return (output, data);
         }
@@ -743,6 +775,7 @@ async fn play_tone(
         return drain_tone(transfer, amp).await;
     };
     let stopped = transfer.stop();
+    incident();
     error!(
         "Audio: tone TX rejected: {reason}; GPIO46 latch={}",
         amp.is_set_high()
@@ -786,6 +819,7 @@ async fn drain_tone(
     if let Err(reason) = drained.unwrap_or(Err("timeout")) {
         let stopped = transfer.stop();
         trace();
+        incident();
         error!("Audio: tone TX stopped: {reason}");
         return stopped;
     }
@@ -794,7 +828,10 @@ async fn drain_tone(
     trace();
     match result {
         Ok(()) => info!("Audio: tone TX complete"),
-        Err(err) => error!("Audio: tone TX wait failed: {err:?}"),
+        Err(err) => {
+            incident();
+            error!("Audio: tone TX wait failed: {err:?}");
+        }
     }
     (tx, buffer)
 }
