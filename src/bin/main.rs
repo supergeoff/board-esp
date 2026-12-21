@@ -120,6 +120,10 @@ mod touch;
 #[path = "main/volume.rs"]
 mod volume;
 
+// The volume at boot is the one the button path starts from. Both constants stay equal, and a
+// change to either one fails the build here.
+const _: () = assert!(volume::INITIAL == tone::INITIAL);
+
 use button::{Button, Transition};
 use credentials::{Credentials, Entry};
 use frame_stats::FrameStats;
@@ -302,6 +306,9 @@ async fn main(spawner: Spawner) -> ! {
             }
             // The RWDT stays disarmed here. `ota::read_boot` arms it only while a self-test waits.
             ota::keep_watchdog(Rtc::new(peripherals.RTC_TIMER).rwdt);
+            // BLE comes first: its controller must exist before the Wi-Fi controller, as in the
+            // esp-hal coex example. Its tasks run in this executor (priority 0), next to Slint.
+            ble::start(spawner, peripherals.BT);
             // Network tasks run in this executor (priority 0), next to Slint.
             net::start(spawner, peripherals.WIFI, peripherals.FLASH);
             if let Err(err) = run_slint(&mut display, framebuffer, bytes).await {
@@ -638,9 +645,26 @@ fn drain_button_events(ui: &Phase3) {
             Key::Boot => ui.set_boot_count(ui.get_boot_count().saturating_add(1)),
             Key::Pwr => ui.set_pwr_count(ui.get_pwr_count().saturating_add(1)),
         }
-        let volume = tone::adjust(ui.get_volume() as u8, matches!(key, Key::Pwr));
-        audio::set_volume(volume);
-        ui.set_volume(i32::from(volume));
+        volume::set(tone::adjust(volume::get(), matches!(key, Key::Pwr)));
+    }
+}
+
+/// Applies the last volume change, whether a button or the BLE link made it, to the audio and to
+/// the screen.
+fn apply_volume(ui: &Phase3) {
+    if let Some(level) = volume::take_change() {
+        audio::set_volume(level);
+        ui.set_volume(i32::from(level));
+    }
+}
+
+/// Shows the BLE state on the screen when it changes. `shown` holds the code of the state that the
+/// screen shows, or `None` before the first one.
+fn show_ble_status(ui: &Phase3, shown: &mut Option<u8>) {
+    let status = ble::status();
+    if *shown != Some(status.code()) {
+        ui.set_ble_text(status.text().into());
+        *shown = Some(status.code());
     }
 }
 
@@ -1229,7 +1253,7 @@ async fn run_slint(
     slint::platform::set_platform(Box::new(DisplayPlatform(window.clone())))
         .map_err(|err| err.to_string())?;
     let ui = Phase3::new()?;
-    ui.set_volume(i32::from(tone::INITIAL));
+    ui.set_volume(i32::from(volume::get()));
     ui.set_nlms_mode(cfg!(feature = "nlms"));
     ui.on_play(|level| audio::request(level as u8));
     ui.on_mic_press(audio::press);
@@ -1252,10 +1276,13 @@ async fn run_slint(
     let mut stats = FrameStats::default();
     let mut window_start: Option<Instant> = None;
     let mut next_heartbeat = Instant::now();
+    let mut ble_shown: Option<u8> = None;
     loop {
         slint::platform::update_timers_and_animations();
         drain_button_events(&ui);
+        apply_volume(&ui);
         drain_touch_events(&ui);
+        show_ble_status(&ui, &mut ble_shown);
         wifi.borrow_mut().update(&ui);
         let mic_state = audio::mic_status();
         if ui.get_mic_state() != mic_state {

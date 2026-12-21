@@ -67,6 +67,8 @@ export component Phase3 inherits Window {
     // Wi-Fi menu: 0 main screen, 1 network list, 2 password, 3 update. Set by the Rust side.
     in property <int> screen: 0;
     in property <string> status-text;
+    // BLE link state, written by the Rust side: « BLE : annonce », « BLE : connecté », etc.
+    in property <string> ble-text;
     in property <[WifiRow]> networks;
     in property <string> network-name;
     in property <string> notice-text;
@@ -162,6 +164,18 @@ export component Phase3 inherits Window {
         height: 40px;
         text: "BOOT : \{root.boot-count}    PWR : \{root.pwr-count}";
         color: #ffffff;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    if root.screen == 0 : Text {
+        x: 63px;
+        y: 152px;
+        width: 340px;
+        height: 22px;
+        text: root.ble-text;
+        color: #cfe0f5;
+        font-size: 16px;
         horizontal-alignment: center;
         vertical-alignment: center;
     }

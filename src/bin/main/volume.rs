@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 /// Highest volume level.
 pub const MAX: u8 = 4;
 
-/// Level at boot. It equals `tone::INITIAL`, and a later task checks that at compile time.
+/// Level at boot. It equals `tone::INITIAL`, and `main.rs` checks that at compile time.
 pub const INITIAL: u8 = 1;
 
 static LEVEL: AtomicU8 = AtomicU8::new(INITIAL);
@@ -59,7 +59,7 @@ mod tests {
         assert_eq!(get(), 3);
         assert_eq!(take_change(), None);
 
-        // A write of the same value still marks a change.
+        // Bounds 0 and 4 are accepted.
         assert!(set(0));
         assert_eq!(take_change(), Some(0));
         assert!(set(4));
