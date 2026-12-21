@@ -130,6 +130,9 @@ pub struct Soak {
     /// Time the run ended, in milliseconds, frozen at the first stop, failure or deadline. `None`
     /// while the run goes on.
     ended_ms: Option<u64>,
+    /// Whether the next frame rate report is still to be skipped. The first report after the
+    /// start can cover seconds of the static update screen.
+    fps_skip_pending: bool,
 }
 
 impl Soak {
@@ -147,6 +150,7 @@ impl Soak {
             audio_refusals: 0,
             ble_connected: true,
             ended_ms: None,
+            fps_skip_pending: true,
         }
     }
 
@@ -188,8 +192,12 @@ impl Soak {
         self.min_free[1] = self.min_free[1].min(free[1]);
     }
 
-    /// Keeps the lowest frame rate.
+    /// Keeps the lowest frame rate. The first report after the start is skipped.
     pub fn observe_fps(&mut self, fps: f32) {
+        if self.fps_skip_pending {
+            self.fps_skip_pending = false;
+            return;
+        }
         self.min_fps = Some(match self.min_fps {
             Some(lowest) => lowest.min(fps),
             None => fps,
@@ -336,9 +344,34 @@ mod tests {
         soak.observe_heap([700, 18_000]);
         assert_eq!(soak.min_free, [500, 18_000]);
 
+        // The first report after the start is skipped, see `first_fps_after_start_is_ignored`.
+        soak.observe_fps(3.0);
         soak.observe_fps(21.0);
         soak.observe_fps(19.5);
         assert_eq!(soak.min_fps, Some(19.5));
+    }
+
+    #[test]
+    fn first_fps_after_start_is_ignored() {
+        let mut soak = Soak::new(0, 0, 0);
+        // A report can cover seconds of the static update screen, so it must not count.
+        soak.observe_fps(5.0);
+        assert_eq!(soak.min_fps, None);
+
+        soak.observe_fps(21.0);
+        assert_eq!(soak.min_fps, Some(21.0));
+    }
+
+    #[test]
+    fn fps_skip_applies_to_each_start() {
+        let mut soak = Soak::new(0, 0, 0);
+        soak.observe_fps(20.0);
+        soak.observe_fps(20.0);
+        assert_eq!(soak.min_fps, Some(20.0));
+
+        let mut next = Soak::new(700_000, 0, 0);
+        next.observe_fps(2.0);
+        assert_eq!(next.min_fps, None);
     }
 
     #[test]

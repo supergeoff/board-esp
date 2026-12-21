@@ -124,9 +124,11 @@ async fn run() {
     volume::set(soak_logic::test_volume(original));
     let usage_start = esp_alloc::HEAP.stats().max_usage;
     info!("Soak: started max_usage={usage_start}");
-    join3(sample_loop(), network_loop(), audio_loop()).await;
+    let (frozen, (), ()) = join3(sample_loop(), network_loop(), audio_loop()).await;
     volume::set(original);
-    log_summary(usage_start);
+    if let Some(soak) = frozen {
+        log_summary(&soak, now_ms(), usage_start);
+    }
     ACTIVE.store(false, Ordering::Relaxed);
 }
 
@@ -135,8 +137,10 @@ fn running() -> bool {
     current().is_some_and(|soak| !soak.finished(now_ms()))
 }
 
-/// Samples the heap, the BLE link and the counters until the test finishes, and logs them.
-async fn sample_loop() {
+/// Samples the heap, the BLE link and the counters until the test finishes, and logs them. Returns
+/// the frozen test, which is the summary's source even when `clear` runs before the other branches
+/// have returned.
+async fn sample_loop() -> Option<Soak> {
     let mut logged_ms = 0;
     while running() {
         sample();
@@ -150,6 +154,7 @@ async fn sample_loop() {
     }
     // A deadline passes without any update, so this branch freezes the end when it notices.
     freeze(now_ms());
+    current()
 }
 
 /// Takes one sample of each source into the stored test.
@@ -311,6 +316,14 @@ pub fn free_text(free: usize) -> String {
     Slot(free).to_string()
 }
 
+/// Text of the lowest frame rate, with one decimal, or `-` before the first report.
+pub fn fps_text(fps: Option<f32>) -> String {
+    match fps {
+        Some(fps) => alloc::format!("{fps:.1}"),
+        None => "-".to_string(),
+    }
+}
+
 fn now_ms() -> u64 {
     Instant::now().as_millis()
 }
@@ -319,7 +332,7 @@ fn now_ms() -> u64 {
 fn log_progress(soak: &Soak, now: u64) {
     let c = &soak.counters;
     info!(
-        "Soak: t={}s wifi_losses={} https={}/{}/{} ble_drops={} audio={}/{} min_free=[{}, {}] min_fps={:?}",
+        "Soak: t={}s wifi_losses={} https={}/{}/{} ble_drops={} audio={}/{} min_free=[{}, {}] min_fps={}",
         soak.elapsed_ms(now) / 1000,
         c.wifi_losses,
         c.https_ok,
@@ -330,17 +343,15 @@ fn log_progress(soak: &Soak, now: u64) {
         c.audio_errors,
         free_text(soak.min_free[0]),
         free_text(soak.min_free[1]),
-        soak.min_fps,
+        fps_text(soak.min_fps),
     );
 }
 
-/// Logs the verdict, the totals and the heap usage of the finished test.
-fn log_summary(usage_start: usize) {
-    let Some(soak) = current() else { return };
-    let now = now_ms();
+/// Logs the verdict, the totals and the heap usage of the finished test, from its frozen copy.
+fn log_summary(soak: &Soak, now: u64, usage_start: usize) {
     let c = &soak.counters;
     info!(
-        "Soak: verdict={:?} duration={}s wifi_losses={} https={}/{}/{} ble_drops={} audio={}/{} min_free=[{}, {}] min_fps={:?} max_usage_start={} max_usage_end={}",
+        "Soak: verdict={:?} duration={}s wifi_losses={} https={}/{}/{} ble_drops={} audio={}/{} min_free=[{}, {}] min_fps={} max_usage_start={} max_usage_end={}",
         soak.verdict(now),
         soak.elapsed_ms(now) / 1000,
         c.wifi_losses,
@@ -352,7 +363,7 @@ fn log_summary(usage_start: usize) {
         c.audio_errors,
         free_text(soak.min_free[0]),
         free_text(soak.min_free[1]),
-        soak.min_fps,
+        fps_text(soak.min_fps),
         usage_start,
         esp_alloc::HEAP.stats().max_usage,
     );
