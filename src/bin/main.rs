@@ -109,6 +109,10 @@ mod ota;
 mod ota_logic;
 #[path = "main/release.rs"]
 mod release;
+#[path = "main/soak.rs"]
+mod soak;
+#[path = "main/soak_logic.rs"]
+mod soak_logic;
 #[path = "main/store.rs"]
 mod store;
 #[path = "main/tilt.rs"]
@@ -132,6 +136,7 @@ use net::{Command, Failure, Status};
 use networks::{Auth, MAX_NETWORKS, Network};
 use ota::{BootInfo, UpdateStatus};
 use release::Version;
+use soak_logic::{Soak, Verdict};
 
 esp_bootloader_esp_idf::esp_app_desc!();
 slint::include_modules!();
@@ -311,6 +316,8 @@ async fn main(spawner: Spawner) -> ! {
             ble::start(spawner, peripherals.BT);
             // Network tasks run in this executor (priority 0), next to Slint.
             net::start(spawner, peripherals.WIFI, peripherals.FLASH);
+            // The coexistence soak test runs in this executor too, started from the update screen.
+            soak::spawn(spawner);
             if let Err(err) = run_slint(&mut display, framebuffer, bytes).await {
                 error!("Slint: startup failed: {err}");
             }
@@ -694,6 +701,7 @@ enum Screen {
     List = 1,
     Password = 2,
     Update = 3,
+    Soak = 4,
 }
 
 /// What the status line shows: the Paris time, or a text.
@@ -870,12 +878,15 @@ struct WifiScreen {
     line: Option<Line>,
     /// The update view that the screen shows, to write it again only when it changes.
     update_seen: Option<UpdateView>,
+    /// Refusal of the last soak start, shown on the update screen. Empty after a start.
+    soak_notice: &'static str,
 }
 
 impl WifiScreen {
     fn new() -> WifiScreen {
         WifiScreen {
             screen: Screen::Main,
+            soak_notice: "",
             // Placeholder for `take_scan`, which overwrites the first `count` entries.
             scanned: [Network::new(b"-", 0, Auth::Open).expect("a one-byte SSID is valid");
                 MAX_NETWORKS],
@@ -1018,7 +1029,7 @@ impl WifiScreen {
                 self.screen = Screen::List;
                 self.refused = None;
             }
-            Screen::Main => return,
+            Screen::Main | Screen::Soak => return,
         }
         self.error = "";
         self.dirty = true;
@@ -1042,6 +1053,7 @@ impl WifiScreen {
             self.screen = Screen::Update;
             self.error = "";
             self.refused = None;
+            self.soak_notice = "";
             self.dirty = true;
         }
     }
@@ -1079,6 +1091,38 @@ impl WifiScreen {
     fn close_update(&mut self) {
         if self.screen == Screen::Update {
             self.cancel();
+        }
+    }
+
+    /// « Essai 10 min » on the update screen. A refusal keeps the screen and shows its text, a start
+    /// opens the soak screen.
+    fn soak_start(&mut self) {
+        if self.screen != Screen::Update {
+            return;
+        }
+        match soak::start() {
+            Ok(()) => {
+                self.soak_notice = "";
+                self.screen = Screen::Soak;
+            }
+            Err(refusal) => self.soak_notice = refusal.text(),
+        }
+        self.dirty = true;
+    }
+
+    /// « Arrêter » on the soak screen while the test runs.
+    fn soak_stop(&mut self) {
+        if self.screen == Screen::Soak {
+            soak::stop();
+        }
+    }
+
+    /// « Fermer » on the soak screen once the test has an outcome: back to the update screen.
+    fn soak_close(&mut self) {
+        if self.screen == Screen::Soak {
+            soak::clear();
+            self.screen = Screen::Update;
+            self.dirty = true;
         }
     }
 
@@ -1167,7 +1211,8 @@ impl WifiScreen {
             ""
         };
         ui.set_update_notice(notice.into());
-        ui.set_install_enabled(view.installable());
+        ui.set_install_enabled(view.installable() && !soak_running());
+        ui.set_soak_notice(self.soak_notice.into());
     }
 
     /// True while the refusal of the last update command is the progress text. It holds until the
@@ -1242,6 +1287,93 @@ fn wire_wifi(ui: &Phase3, wifi: &Rc<RefCell<WifiScreen>>) {
     ui.on_install(move || state.borrow_mut().install());
     let state = wifi.clone();
     ui.on_close_update(move || state.borrow_mut().close_update());
+    let state = wifi.clone();
+    ui.on_soak_start(move || state.borrow_mut().soak_start());
+    let state = wifi.clone();
+    ui.on_soak_stop(move || state.borrow_mut().soak_stop());
+    let state = wifi.clone();
+    ui.on_soak_close(move || state.borrow_mut().soak_close());
+}
+
+/// Whether a soak test runs now. It holds the install off, since an update cannot run during a test.
+fn soak_running() -> bool {
+    soak::snapshot().is_some_and(|(soak, now)| soak.verdict(now) == Verdict::Running)
+}
+
+/// Title of the soak screen: the time left while the test runs, else its outcome.
+fn soak_title(soak: &Soak, now: u64) -> String {
+    match soak.verdict(now) {
+        Verdict::Running => {
+            let seconds = soak.remaining_ms(now) / 1000;
+            format!("Essai : {}:{:02}", seconds / 60, seconds % 60)
+        }
+        Verdict::Passed => "Essai réussi".to_string(),
+        Verdict::Failed => "Essai échoué".to_string(),
+        Verdict::Interrupted => "Essai interrompu".to_string(),
+    }
+}
+
+/// The six lines of the soak screen, one per source, joined with newlines.
+fn soak_lines(soak: &Soak) -> String {
+    let c = &soak.counters;
+    let fps = match soak.min_fps {
+        Some(fps) => format!("{fps:.1}"),
+        None => "—".to_string(),
+    };
+    [
+        format!("Wi-Fi : {} perte", c.wifi_losses),
+        format!(
+            "HTTPS : {} ok, {} échec, {} sautée",
+            c.https_ok, c.https_failed, c.https_skipped
+        ),
+        format!("BLE : {} déconnexion", c.ble_drops),
+        format!(
+            "Audio : {} cycles, {} erreur",
+            c.audio_cycles, c.audio_errors
+        ),
+        format!(
+            "Mémoire libre min : {} / {} o",
+            soak::free_text(soak.min_free[0]),
+            soak::free_text(soak.min_free[1])
+        ),
+        format!("Images/s min : {fps}"),
+    ]
+    .join("\n")
+}
+
+/// What the soak screen last showed. The state and the verdict are compared first, so the texts
+/// are formatted only when one of them changes.
+#[derive(Clone, Copy, PartialEq)]
+struct SoakKey {
+    soak: Soak,
+    seconds_left: u64,
+    verdict: Verdict,
+}
+
+/// Last key written to the soak screen. A static rather than a local of `run_slint`, whose future
+/// would otherwise cross the `large_stack_frames` limit.
+static SOAK_SHOWN: embassy_sync::blocking_mutex::Mutex<
+    CriticalSectionRawMutex,
+    core::cell::Cell<Option<SoakKey>>,
+> = embassy_sync::blocking_mutex::Mutex::new(core::cell::Cell::new(None));
+
+/// Writes the soak screen when the test or the screen changed. Called only on the soak screen.
+fn show_soak(ui: &Phase3) {
+    let Some((soak, now)) = soak::snapshot() else {
+        return;
+    };
+    let key = SoakKey {
+        soak,
+        seconds_left: soak.remaining_ms(now) / 1000,
+        verdict: soak.verdict(now),
+    };
+    if SOAK_SHOWN.lock(|shown| shown.get()) == Some(key) {
+        return;
+    }
+    ui.set_soak_title(soak_title(&soak, now).as_str().into());
+    ui.set_soak_lines(soak_lines(&soak).as_str().into());
+    ui.set_soak_running(key.verdict == Verdict::Running);
+    SOAK_SHOWN.lock(|shown| shown.set(Some(key)));
 }
 
 async fn run_slint(
@@ -1284,6 +1416,9 @@ async fn run_slint(
         drain_touch_events(&ui);
         show_ble_status(&ui, &mut ble_shown);
         wifi.borrow_mut().update(&ui);
+        if ui.get_screen() == Screen::Soak as i32 {
+            show_soak(&ui);
+        }
         let mic_state = audio::mic_status();
         if ui.get_mic_state() != mic_state {
             ui.set_mic_state(mic_state);
@@ -1330,6 +1465,7 @@ async fn run_slint(
                     );
                     if let Some(report) = stats.take_if_ready((completed - start).as_micros()) {
                         window_start = Some(completed);
+                        soak::observe_fps(report.fps as f32);
                         let target_status = if report.meets_fps_target() {
                             "met"
                         } else {

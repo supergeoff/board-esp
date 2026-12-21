@@ -9,7 +9,7 @@ mod state;
 use alloc::{boxed::Box, vec::Vec};
 use core::{
     cell::Cell,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use embassy_executor::Spawner;
@@ -18,6 +18,7 @@ use embassy_net::{Config as NetConfig, DhcpConfig, Runner, Stack, StackResources
 use embassy_sync::{
     blocking_mutex::{Mutex, raw::CriticalSectionRawMutex},
     channel::Channel,
+    signal::Signal,
 };
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use esp_hal::{
@@ -42,6 +43,7 @@ use crate::networks::{Auth, MAX_NETWORKS, Network, rank};
 use crate::ota::{self, SCREEN_READY, TOUCH_READY};
 use crate::ota_logic::{self, BootReport, CHECK_RETRY_SECS, VERIFY_SECS};
 use crate::release::{Release, Version};
+use crate::soak_logic::Outcome;
 use crate::store::Store;
 
 /// Longest wait for the association, and for the DHCP address after it.
@@ -63,6 +65,7 @@ pub enum Command {
     Forget,
     CheckUpdate,
     Install,
+    SoakTime,
 }
 
 /// Result of the last scan: the networks by signal, and how many are valid.
@@ -75,10 +78,15 @@ struct ScanResult {
 /// Status line for the screen. It starts as `Connecting`, since the board reads its record and joins.
 static STATUS: Mutex<CriticalSectionRawMutex, Cell<Status>> =
     Mutex::new(Cell::new(Status::Connecting));
-/// True from the moment a command is accepted until the control task has finished it.
-static BUSY: Mutex<CriticalSectionRawMutex, Cell<bool>> = Mutex::new(Cell::new(false));
+/// True from the moment a command is accepted until the control task has finished it. The soak
+/// test reads it through `read_cell`.
+pub(crate) static BUSY: Mutex<CriticalSectionRawMutex, Cell<bool>> = Mutex::new(Cell::new(false));
 /// Set once the control task runs. Before that, `request` refuses every command.
 static RUNNING: AtomicBool = AtomicBool::new(false);
+/// Link losses seen since boot. The coexistence soak test reads it.
+static LINK_LOSSES: AtomicU32 = AtomicU32::new(0);
+/// Result of the soak time request, signalled by the control task.
+static SOAK_TIME: Signal<CriticalSectionRawMutex, bool> = Signal::new();
 static COMMANDS: Channel<CriticalSectionRawMutex, Command, 1> = Channel::new();
 static SCAN: Mutex<CriticalSectionRawMutex, Cell<Option<ScanResult>>> = Mutex::new(Cell::new(None));
 /// Version of the newest release, when it is newer than the running firmware.
@@ -118,7 +126,11 @@ pub fn request(command: Command) -> bool {
 fn joinable(command: &Command) -> bool {
     match command {
         Command::Connect(_, auth) => !matches!(auth, Auth::Wpa3 | Auth::Unsupported),
-        Command::Scan | Command::Forget | Command::CheckUpdate | Command::Install => true,
+        Command::Scan
+        | Command::Forget
+        | Command::CheckUpdate
+        | Command::Install
+        | Command::SoakTime => true,
     }
 }
 
@@ -126,19 +138,45 @@ fn joinable(command: &Command) -> bool {
 /// depend on it. `Ready` is the status in which the link is up and the time is known.
 fn time_ok_for(command: &Command, status: Status) -> bool {
     match command {
-        Command::CheckUpdate | Command::Install => status == Status::Ready,
+        Command::CheckUpdate | Command::Install | Command::SoakTime => status == Status::Ready,
         Command::Scan | Command::Connect(_, _) | Command::Forget => true,
     }
 }
 
+/// Copy of the value held by a critical-section cell, read without waiting. The soak test reads its
+/// own state through it too.
+pub(crate) fn read_cell<T: Copy>(cell: &Mutex<CriticalSectionRawMutex, Cell<T>>) -> T {
+    cell.lock(|cell| cell.get())
+}
+
 /// Status line for the screen, read without waiting.
 pub fn status() -> Status {
-    STATUS.lock(|status| status.get())
+    read_cell(&STATUS)
 }
 
 /// Version of the newest release, when it is newer than the running firmware. Read without waiting.
 pub fn available() -> Option<Version> {
-    AVAILABLE.lock(|cell| cell.get())
+    read_cell(&AVAILABLE)
+}
+
+/// Link losses seen since boot. Read without waiting.
+pub fn link_losses() -> u32 {
+    LINK_LOSSES.load(Ordering::Relaxed)
+}
+
+/// Asks for the time request of the soak test. `Skipped` whenever the control task refuses the
+/// command: it is busy (an update check, for example), the status is not `Ready`, or the radio is
+/// not running. Otherwise waits for the result.
+pub async fn soak_request() -> Outcome {
+    SOAK_TIME.reset();
+    if !request(Command::SoakTime) {
+        return Outcome::Skipped;
+    }
+    if SOAK_TIME.wait().await {
+        Outcome::Ok
+    } else {
+        Outcome::Failed
+    }
 }
 
 /// Returns the last scan once, with its networks in `out` and their count. `None` when no new scan
@@ -316,6 +354,7 @@ impl Control {
                     BUSY.lock(|busy| busy.set(false));
                 }
                 Trigger::LinkLost => {
+                    LINK_LOSSES.fetch_add(1, Ordering::Relaxed);
                     self.link = false;
                     self.dispatch(Event::Lost).await;
                 }
@@ -399,6 +438,10 @@ impl Control {
                 self.check_update().await;
             }
             Command::Install => self.install().await,
+            Command::SoakTime => {
+                let ok = self.soak_time().await;
+                SOAK_TIME.signal(ok);
+            }
         }
     }
 
@@ -642,6 +685,26 @@ impl Control {
             Err(_) => {
                 warn!("HTTPS: no answer within 30 s");
                 Event::TimeFailed
+            }
+        }
+    }
+
+    /// Time request of the soak test. It only reports success: the state machine is not involved.
+    async fn soak_time(&mut self) -> bool {
+        let request = https_time::fetch_unix(self.stack, &mut self.trng);
+        match with_timeout(REQUEST_TIMEOUT, request).await {
+            Ok(Ok(unix)) => {
+                https_time::set_clock(unix);
+                info!("Soak: HTTPS: clock set");
+                true
+            }
+            Ok(Err(err)) => {
+                warn!("Soak: HTTPS: time request failed: {err:?}");
+                false
+            }
+            Err(_) => {
+                warn!("Soak: HTTPS: no answer within 30 s");
+                false
             }
         }
     }
