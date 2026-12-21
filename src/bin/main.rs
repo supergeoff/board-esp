@@ -70,6 +70,10 @@ use static_cell::{ConstStaticCell, StaticCell};
 mod audio;
 #[path = "../axp2101.rs"]
 mod axp2101;
+#[path = "main/ble.rs"]
+mod ble;
+#[path = "main/ble_logic.rs"]
+mod ble_logic;
 #[path = "main/board_bus.rs"]
 mod board_bus;
 #[path = "main/button.rs"]
@@ -113,6 +117,8 @@ mod tilt;
 mod tone;
 #[path = "main/touch.rs"]
 mod touch;
+#[path = "main/volume.rs"]
+mod volume;
 
 use button::{Button, Transition};
 use credentials::{Credentials, Entry};
