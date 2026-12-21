@@ -141,7 +141,8 @@ impl Store {
     }
 
     /// Returns the stored volume level, or `None` when none is stored or the record is not a level
-    /// up to `volume::MAX`.
+    /// up to `volume::MAX`. A foreign `nvs` layout is erased, which also clears the saved Wi-Fi
+    /// network (existing `nvs` policy).
     #[allow(dead_code, reason = "task 4 of phase 15 calls this method")]
     pub async fn load_volume(&mut self) -> Option<u8> {
         self.fetch("load volume", KEY_VOLUME, |record| {
@@ -150,7 +151,8 @@ impl Store {
         .await
     }
 
-    /// Replaces the stored volume level. Returns `false` when the flash write failed.
+    /// Replaces the stored volume level. Returns `false` when the flash write failed. A foreign
+    /// `nvs` layout is erased, which also clears the saved Wi-Fi network (existing `nvs` policy).
     #[allow(dead_code, reason = "task 4 of phase 15 calls this method")]
     pub async fn save_volume(&mut self, level: u8) -> bool {
         self.put("save volume", KEY_VOLUME, &encode_volume(level))
@@ -251,8 +253,8 @@ impl Store {
             return false;
         };
         let start = Instant::now();
-        let Some(fs) = mount_logged(self.driver, entry, "mount") else {
-            self.storage = None;
+        let Some(fs) = mount_logged(self.driver, entry, "mount", true) else {
+            self.disable_files();
             return false;
         };
         info!(
@@ -266,9 +268,15 @@ impl Store {
         if unmount(fs, "unmount") {
             true
         } else {
-            self.storage = None;
+            self.disable_files();
             false
         }
+    }
+
+    /// Marks the storage unavailable until the next boot, and logs it once.
+    fn disable_files(&mut self) {
+        self.storage = None;
+        warn!("Store: files unavailable until reboot");
     }
 
     /// Saves `data` as the clip at the sample rate of the microphones. The clip is written under a
@@ -279,7 +287,7 @@ impl Store {
             return false;
         };
         let start = Instant::now();
-        let Some(fs) = mount_logged(self.driver, entry, "clip save") else {
+        let Some(fs) = mount_logged(self.driver, entry, "clip save", false) else {
             return false;
         };
         let written = write_clip(&fs, data)
@@ -348,7 +356,7 @@ impl Store {
         f: impl FnOnce(&Filesystem<Blocks<'_>>) -> T,
     ) -> Option<T> {
         let entry = self.storage?;
-        let fs = mount_logged(self.driver, entry, operation)?;
+        let fs = mount_logged(self.driver, entry, operation, false)?;
         let value = f(&fs);
         unmount(fs, operation).then_some(value)
     }
@@ -486,9 +494,8 @@ impl Storage for Blocks<'_> {
 
     fn erase(&mut self, block: u32) -> Result<(), FsError> {
         let from = address(block, 0)?;
-        self.region
-            .erase(from, from + BLOCK_BYTES)
-            .map_err(|_| FsError::Io)
+        let to = address(block, BLOCK_BYTES)?;
+        self.region.erase(from, to).map_err(|_| FsError::Io)
     }
 }
 
@@ -507,14 +514,16 @@ fn block_count(entry: PartitionEntry) -> u32 {
     entry.len() / BLOCK_BYTES
 }
 
-/// Mounts the filesystem of the `storage` partition `entry`, formatting it when it holds none.
-/// Errors are logged under `operation`. Gives `None` when the partition cannot be used or the
-/// filesystem cannot be mounted.
+/// Mounts the filesystem of the `storage` partition `entry`. With `format`, a storage that holds no
+/// filesystem is formatted first; this is for the boot check only. Without it, nothing is written,
+/// and a storage without a filesystem fails to mount. Errors are logged under `operation`. Gives
+/// `None` when the partition cannot be used or the filesystem cannot be mounted.
 #[allow(dead_code, reason = "task 4 of phase 15 calls the storage methods")]
 fn mount_logged<'a>(
     driver: &'a mut FlashStorage<'static>,
     entry: PartitionEntry,
     operation: &str,
+    format: bool,
 ) -> Option<Filesystem<Blocks<'a>>> {
     let region = match entry.as_flash_region(driver) {
         Ok(region) => region,
@@ -523,7 +532,17 @@ fn mount_logged<'a>(
             return None;
         }
     };
-    match files::mount_or_format(Blocks { region }, files::config(block_count(entry))) {
+    let config = files::config(block_count(entry));
+    if !format {
+        return match Filesystem::mount(Blocks { region }, config) {
+            Ok(fs) => Some(fs),
+            Err((err, _)) => {
+                log_fs_error(operation, &err);
+                None
+            }
+        };
+    }
+    match files::mount_or_format(Blocks { region }, config) {
         Ok((fs, mounted)) => {
             if mounted == Mounted::Formatted {
                 warn!("Store: storage held no filesystem, formatted it");
