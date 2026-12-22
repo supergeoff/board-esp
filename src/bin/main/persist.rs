@@ -23,7 +23,6 @@ use crate::{audio, files::LoadError, mic::State, persist_logic::VolumeSaver, vol
 
 /// What the storage looks like to the screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code, reason = "task 5 of phase 15 reads the storage state")]
 pub enum StorageState {
     /// The control task has not checked the storage yet.
     Pending,
@@ -40,7 +39,6 @@ pub enum StorageState {
 
 /// Why a "Relire" did not play.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code, reason = "task 5 of phase 15 shows the notice")]
 pub enum ReplayNotice {
     None,
     /// The saved clip is missing, or fails a check.
@@ -87,13 +85,11 @@ pub fn set_storage(state: StorageState) {
 }
 
 /// Storage state for the screen, read without waiting.
-#[allow(dead_code, reason = "task 5 of phase 15 reads the storage state")]
 pub fn state() -> StorageState {
     STORAGE.lock(|cell| cell.get())
 }
 
 /// Returns the reason of the last "Relire" that did not play, and clears it.
-#[allow(dead_code, reason = "task 5 of phase 15 shows the notice")]
 pub fn take_notice() -> ReplayNotice {
     NOTICE.lock(|cell| cell.replace(ReplayNotice::None))
 }
@@ -173,10 +169,6 @@ pub async fn replay_ready() {
 /// Asks for the saved clip to be loaded for a replay. Gives `false` and changes nothing when no clip
 /// is saved, when the storage is unavailable, when a replay is already requested, or when the
 /// microphone is not idle.
-#[allow(
-    dead_code,
-    reason = "task 5 of phase 15 calls it from the replay button"
-)]
 pub fn request_replay() -> bool {
     let has_clip = matches!(state(), StorageState::Ready { clip: true, .. });
     if !has_clip || audio::mic_state() != Some(State::Idle) {

@@ -89,6 +89,11 @@ export component Phase3 inherits Window {
     in property <string> soak-title;
     in property <string> soak-lines;
     in property <bool> soak-running;
+    // Storage, written by the Rust side: the line of the update screen, and « Relire » with the
+    // notice under it on the recording screen.
+    in property <string> storage-line;
+    in property <bool> replay-enabled;
+    in property <string> replay-notice;
     private property <int> page: 0;
     private property <bool> mic-gesture;
     callback play(int);
@@ -110,6 +115,7 @@ export component Phase3 inherits Window {
     callback soak-start();
     callback soak-stop();
     callback soak-close();
+    callback replay();
 
     // Embeds the « ê » of the Rust text « Requête HTTPS ». Slint embeds only the characters of
     // string literals, and this text is shown by the status line, not by a literal.
@@ -131,6 +137,13 @@ export component Phase3 inherits Window {
     Text {
         visible: false;
         text: "Essai : M:SS réussi échoué interrompu indisponible (nlms) Mise à jour en cours Wi-Fi non connecté Téléphone BLE non connecté Wi-Fi : perte HTTPS : ok, échec, sautée BLE : déconnexion Audio : cycles, erreur Mémoire libre min : / o Images/s min : — 0123456789";
+    }
+
+    // Embeds the glyphs of the storage texts that the Rust side writes: the storage line and the
+    // notices of « Relire ». « Relire » itself is a literal of the button below.
+    Text {
+        visible: false;
+        text: "Stockage : Kio occupés, Kio libres Enregistrement illisible Stockage indisponible 0123456789";
     }
 
     changed screen => {
@@ -254,6 +267,30 @@ export component Phase3 inherits Window {
                 }
             }
         }
+    }
+
+    // « Relire » plays the saved take. It sits under the microphone, centred, and its notice under
+    // it, both inside the round display.
+    if root.screen == 0 : WifiButton {
+        x: 153px;
+        y: 380px;
+        width: 160px;
+        height: 34px;
+        caption: "Relire";
+        active: root.replay-enabled;
+        clicked => { root.replay(); }
+    }
+
+    if root.screen == 0 : Text {
+        x: 123px;
+        y: 416px;
+        width: 220px;
+        height: 18px;
+        text: root.replay-notice;
+        color: #ffb4a0;
+        font-size: 14px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
     }
 
     // Network list. The rows are the scan result, strongest signal first.
@@ -681,6 +718,20 @@ export component Phase3 inherits Window {
             text: root.update-latest;
             color: #cfe0f5;
             font-size: 16px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        // Storage line, between the latest release and the progress: « Stockage : … » or
+        // « Stockage indisponible », empty until the storage is checked.
+        Text {
+            x: 68px;
+            y: 174px;
+            width: 330px;
+            height: 20px;
+            text: root.storage-line;
+            color: #cfe0f5;
+            font-size: 14px;
             horizontal-alignment: center;
             vertical-alignment: center;
         }

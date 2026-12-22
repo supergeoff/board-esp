@@ -141,6 +141,7 @@ use framebuffer::{FRAME_HEIGHT, FRAME_WIDTH, FRAMEBUFFER_PIXELS};
 use net::{Command, Failure, Status};
 use networks::{Auth, MAX_NETWORKS, Network};
 use ota::{BootInfo, UpdateStatus};
+use persist::{ReplayNotice, StorageState};
 use release::Version;
 use soak_logic::{Soak, Verdict};
 
@@ -1387,6 +1388,72 @@ fn show_soak(ui: &Phase3) {
     SOAK_SHOWN.lock(|shown| shown.set(Some(key)));
 }
 
+/// Last storage state and « Relire » notice written to the screen. The texts are formatted only when
+/// one of them changes. Statics rather than locals of `run_slint`, as `SOAK_SHOWN`.
+static STORAGE_SHOWN: embassy_sync::blocking_mutex::Mutex<
+    CriticalSectionRawMutex,
+    core::cell::Cell<Option<StorageState>>,
+> = embassy_sync::blocking_mutex::Mutex::new(core::cell::Cell::new(None));
+static NOTICE_SHOWN: embassy_sync::blocking_mutex::Mutex<
+    CriticalSectionRawMutex,
+    core::cell::Cell<ReplayNotice>,
+> = embassy_sync::blocking_mutex::Mutex::new(core::cell::Cell::new(ReplayNotice::None));
+
+/// Text of the storage line of the update screen. It is empty until the storage is checked.
+fn storage_text(state: StorageState) -> String {
+    match state {
+        StorageState::Pending => String::new(),
+        StorageState::Unavailable => "Stockage indisponible".to_string(),
+        StorageState::Ready {
+            used_kib, free_kib, ..
+        } => format!("Stockage : {used_kib} Kio occupés, {free_kib} Kio libres"),
+    }
+}
+
+/// Text of the notice under « Relire ».
+fn notice_text(notice: ReplayNotice) -> &'static str {
+    match notice {
+        ReplayNotice::None => "",
+        ReplayNotice::Unreadable => "Enregistrement illisible",
+        ReplayNotice::Unavailable => "Stockage indisponible",
+    }
+}
+
+/// Writes the storage line, and « Relire » with its notice, once per frame. « Relire » is enabled
+/// only for a saved clip, with the microphone idle, no soak test running, and outside the `nlms`
+/// build. A notice stays while the microphone is idle, and a take or a replay that starts clears it.
+fn show_storage(ui: &Phase3) {
+    let state = persist::state();
+    if STORAGE_SHOWN.lock(|shown| shown.replace(Some(state))) != Some(state) {
+        ui.set_storage_line(storage_text(state).as_str().into());
+    }
+    let idle = audio::mic_state() == Some(mic::State::Idle);
+    let arrived = persist::take_notice();
+    let (previous, notice) = NOTICE_SHOWN.lock(|shown| {
+        let held = if idle {
+            shown.get()
+        } else {
+            ReplayNotice::None
+        };
+        let next = if arrived == ReplayNotice::None {
+            held
+        } else {
+            arrived
+        };
+        (shown.replace(next), next)
+    });
+    if previous != notice {
+        ui.set_replay_notice(notice_text(notice).into());
+    }
+    let enabled = !cfg!(feature = "nlms")
+        && idle
+        && !soak_running()
+        && matches!(state, StorageState::Ready { clip: true, .. });
+    if ui.get_replay_enabled() != enabled {
+        ui.set_replay_enabled(enabled);
+    }
+}
+
 async fn run_slint(
     display: &mut Co5300<'_>,
     framebuffer: &mut [Rgb565Pixel],
@@ -1406,6 +1473,9 @@ async fn run_slint(
         } else {
             audio::cancel();
         }
+    });
+    ui.on_replay(|| {
+        persist::request_replay();
     });
     let wifi = new_wifi_screen();
     wire_wifi(&ui, &wifi);
@@ -1434,6 +1504,7 @@ async fn run_slint(
         if ui.get_mic_state() != mic_state {
             ui.set_mic_state(mic_state);
         }
+        show_storage(&ui);
         drain_imu(&ui, &mut disk_position);
         #[cfg(feature = "nlms")]
         ui.set_diag_progress(nlms::DIAG_PROGRESS.load(Ordering::Relaxed) as i32);
