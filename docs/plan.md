@@ -80,7 +80,7 @@ Le schéma lu est le fichier hardware/schematic/ESP32-S3-Touch-AMOLED-1.75C-sche
 | Boutons BOOT et PWR | Entrées GPIO | Boutons dans la page |
 | Flash | esp-storage et un système de fichiers | Stockage du navigateur |
 | PSRAM 8 Mo | esp-alloc | Sans objet |
-| USB-C | Logs et flash en natif, mode périphérique de esp-hal | Sans objet |
+| USB-C | Logs et flash en natif | Sans objet |
 
 Toutes les crates de drivers sont des projets communautaires portés par une seule personne. Aucune n'est soutenue par Espressif ou Waveshare.
 
@@ -150,7 +150,7 @@ La phase 10 se termine par un essai d'annulation d'écho avec Sonora (dépôt di
 | --- | --- | --- | --- |
 | 15 | Flash | Mettre en place un système de fichiers pour les réglages et les données. | Un réglage survit au redémarrage et à une mise à jour à distance. |
 | 16 | Batterie et veille | Lire la charge, entrer en veille, se réveiller au toucher ou au bouton. | La carte s'endort, puis se réveille au toucher, par BOOT et par PWR. |
-| 17 | USB | Tester le mode périphérique USB. | Le PC voit la carte comme un périphérique série. |
+| 17 | USB (abandonnée) | Le mode périphérique USB n'est pas testé. La carte est déjà vue comme un port série par son contrôleur intégré, qui sert au flash et aux logs, et le mode périphérique couperait ce port pendant son utilisation. | Sans objet. |
 
 ### Lot F : clôture
 
@@ -180,6 +180,7 @@ Un service qui stocke les versions, connaît les cartes et expose le déploiemen
 | Annulation d'écho | Le C s'appuie sur ESP-SR, une bibliothèque d'Espressif livrée en binaire sans source. En Rust, le candidat est Sonora, un portage de l'algorithme AEC3 de WebRTC qui vise les ordinateurs et les téléphones. Son fonctionnement sur microcontrôleur n'est pas établi. |
 | Radio | esp-radio s'appuie sur les mêmes blocs binaires fermés d'Espressif que le C. |
 | Mise à jour à distance | Un firmware esp-hal reprend le chargeur de démarrage, la table de partitions et le format OTA d'ESP-IDF. La logique de téléchargement, fournie par esp_https_ota en C, est à assembler en Rust. |
+| USB | Le second contrôleur USB de l'ESP32-S3, qui permettrait à la carte de se présenter comme un clavier ou une carte son, n'est pas testé en Rust. `esp-hal` en fournit le pilote de base. |
 | Bluetooth dans le simulateur | Un navigateur ne joue que le rôle central. Le rôle périphérique se teste sur la carte. |
 | Réseau dans le simulateur | Un navigateur n'ouvre pas de connexion TCP brute. Le code réseau partagé reste au niveau HTTP ou WebSocket. |
 | Simulateur | La cible WebAssembly de Slint ne reflète ni la vitesse ni les limites de mémoire de la carte, et elle ne teste pas les drivers. L'émulateur esp32sim teste les drivers et le firmware réel, mais il ne modélise ni le timing du cache ni la radio au niveau physique. |
