@@ -48,6 +48,9 @@ if [ -n "$dirty" ]; then
   exit 1
 fi
 
+# Le dépôt est public : aucune donnée personnelle dans l'historique à publier.
+scripts/check-private.sh
+
 # 2. Étiquette absente, en local et sur GitHub.
 if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
   echo "release.sh : l'étiquette $tag existe déjà en local." >&2
@@ -85,7 +88,10 @@ export PATH="$xtensa_bin:$PATH"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/board-esp-mac-build}"
 
 # --locked : la compilation ne doit pas réécrire Cargo.lock après le contrôle d'arbre propre.
-cargo_args=(build --release --locked)
+# Les chemins gardés par les messages de panique perdent le dossier personnel. Le dossier du
+# dépôt vient en dernier : rustc applique la dernière règle qui correspond.
+remap="build.rustflags=[\"--remap-path-prefix=$HOME=/build\", \"--remap-path-prefix=$repo_root=/board-esp\"]"
+cargo_args=(build --release --locked --config "$remap")
 if [ -n "$features" ]; then
   cargo_args+=(--features "$features")
 fi
@@ -107,6 +113,8 @@ mkdir -p "$out_dir"
 out="$out_dir/board-esp.bin"
 echo "release.sh : $(espflash --version)"
 espflash save-image --chip esp32s3 "$elf" "$out"
+
+scripts/check-private.sh "$out"
 
 size=$(wc -c < "$out" | tr -d ' ')
 sha=$(shasum -a 256 "$out" | cut -d ' ' -f 1)
