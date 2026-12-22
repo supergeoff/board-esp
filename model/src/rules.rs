@@ -7,6 +7,7 @@ use crate::{
     net_state::Status,
     networks::Auth,
     power_logic::{self, Blocker},
+    release::Version,
 };
 
 /// The work that a command stands for, if it keeps the board awake.
@@ -130,6 +131,12 @@ pub fn confirm_sleep(blocker: Option<Blocker>, automatic: bool) -> Option<Result
         Some(blocker) => Some(Err(blocker)),
         None => Some(Ok(())),
     }
+}
+
+/// Whether a check offers `latest`: it is newer than the running version, and it is not the
+/// release that the bootloader rolled back.
+pub fn update_offered(latest: Version, running: Version, rejected: Option<Version>) -> bool {
+    latest > running && rejected != Some(latest)
 }
 
 #[cfg(test)]
@@ -398,5 +405,23 @@ mod tests {
             Some(Err(Blocker::Soak))
         );
         assert_eq!(confirm_sleep(None, false), Some(Ok(())));
+    }
+
+    fn version(minor: u16) -> Version {
+        Version {
+            major: 0,
+            minor,
+            patch: 0,
+        }
+    }
+
+    #[test]
+    fn a_newer_release_is_offered_unless_it_was_rolled_back() {
+        let running = version(6);
+        assert!(update_offered(version(7), running, None));
+        assert!(update_offered(version(7), running, Some(version(5))));
+        assert!(!update_offered(version(7), running, Some(version(7))));
+        assert!(!update_offered(version(6), running, None));
+        assert!(!update_offered(version(5), running, None));
     }
 }

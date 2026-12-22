@@ -19,6 +19,7 @@ use crate::{
     ota_logic,
     power_logic::battery_text,
     release::Version,
+    rules,
     soak_logic::{Soak, Verdict},
 };
 
@@ -253,14 +254,6 @@ fn notice_text(notice: ReplayNotice) -> &'static str {
     }
 }
 
-/// « Relire » needs a saved clip, no soak test and no replay already requested, with the
-/// microphone idle.
-fn replay_possible(board: &impl Board, idle: bool, state: StorageState) -> bool {
-    idle && !board.soak_active()
-        && !board.replay_pending()
-        && matches!(state, StorageState::Ready { clip: true, .. })
-}
-
 /// The notice under « Relire »: a new one replaces the shown one, which stays only while the
 /// microphone is idle.
 fn next_notice(shown: ReplayNotice, idle: bool, arrived: ReplayNotice) -> ReplayNotice {
@@ -320,13 +313,15 @@ impl Shown {
         if self.storage.replace(state) != Some(state) {
             ui.set_storage_line(storage_text(state).as_str().into());
         }
-        let idle = board.mic_state() == Some(mic::State::Idle);
+        let mic = board.mic_state();
+        let idle = mic == Some(mic::State::Idle);
         let arrived = board.take_replay_notice();
         let notice = next_notice(self.notice, idle, arrived);
         if core::mem::replace(&mut self.notice, notice) != notice {
             ui.set_replay_notice(notice_text(notice).into());
         }
-        let enabled = !nlms && replay_possible(board, idle, state);
+        let enabled = !nlms
+            && rules::replay_accepted(state, board.soak_active(), board.replay_pending(), mic);
         if ui.get_replay_enabled() != enabled {
             ui.set_replay_enabled(enabled);
         }
@@ -354,4 +349,101 @@ pub fn soak_running(board: &impl Board) -> bool {
     board
         .soak()
         .is_some_and(|(soak, now)| soak.verdict(now) == Verdict::Running)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ota_logic::{UpdateFailure, UpdateState};
+
+    fn view(status: UpdateStatus) -> UpdateView {
+        UpdateView {
+            status,
+            boot: BootInfo {
+                version: Version {
+                    major: 0,
+                    minor: 6,
+                    patch: 1,
+                },
+                slot: 0,
+                rolled_back: false,
+                rejected: None,
+            },
+            available: None,
+            pending: false,
+        }
+    }
+
+    const NEXT: Version = Version {
+        major: 0,
+        minor: 7,
+        patch: 2,
+    };
+
+    #[test]
+    fn update_state_follows_the_status() {
+        let table = [
+            (UpdateStatus::Idle, UpdateState::Idle),
+            (UpdateStatus::Checking, UpdateState::Checking),
+            (UpdateStatus::UpToDate, UpdateState::UpToDate),
+            (UpdateStatus::Available(NEXT), UpdateState::Available),
+            (UpdateStatus::Downloading(42), UpdateState::Downloading(42)),
+            (UpdateStatus::Verifying, UpdateState::Verifying),
+            (UpdateStatus::Restarting, UpdateState::Restarting),
+            (
+                UpdateStatus::Failed(UpdateFailure::Network),
+                UpdateState::Failed(UpdateFailure::Network),
+            ),
+            (
+                UpdateStatus::Rejected(NEXT),
+                UpdateState::Rejected((0, 7, 2)),
+            ),
+        ];
+        for (status, expected) in table {
+            assert_eq!(view(status).state(), expected, "{expected:?}");
+        }
+    }
+
+    #[test]
+    fn status_line_texts() {
+        let table = [
+            (
+                Status::Unconfigured,
+                None,
+                Line::Text("Wi-Fi non configuré"),
+            ),
+            (Status::Connecting, None, Line::Text("Connexion Wi-Fi")),
+            (Status::Fetching, Some(5), Line::Text("Requête HTTPS")),
+            (Status::Ready, Some(5), Line::Time(5)),
+            (Status::Ready, None, Line::Text("Heure indisponible")),
+            (Status::Failed(Failure::Time), Some(7), Line::Time(7)),
+            (
+                Status::Failed(Failure::Time),
+                None,
+                Line::Text("Heure indisponible"),
+            ),
+            (
+                Status::Failed(Failure::Radio),
+                Some(5),
+                Line::Text(RADIO_FAILED),
+            ),
+            (
+                Status::Failed(Failure::Auth),
+                None,
+                Line::Text(AUTH_REFUSED),
+            ),
+            (Status::Failed(Failure::Dhcp), None, Line::Text(DHCP_FAILED)),
+        ];
+        for (status, now, expected) in table {
+            assert!(status_line(status, now) == expected, "{status:?} {now:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_shows_text_or_the_paris_time() {
+        assert_eq!(Line::Text("abc").text(), "abc");
+        let text = Line::Time(1_700_000_000).text().to_string();
+        assert_eq!(text.len(), 8);
+        assert_eq!(text.matches(':').count(), 2);
+    }
 }

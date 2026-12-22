@@ -5,7 +5,7 @@
 
 pub use board_model::board::{Command, Work};
 use board_model::net_state as state;
-use board_model::rules::{command_accepted, work_of};
+use board_model::rules::{command_accepted, update_offered, work_of};
 
 use alloc::{boxed::Box, vec::Vec};
 use core::{
@@ -608,9 +608,8 @@ impl Control {
         let check = Box::pin(ota::check(self.stack, &mut self.trng));
         match check.await {
             Ok(release) => {
-                let running = ota::boot_info().version;
-                let newer = release.version > running;
-                let offered = newer && !ota::is_rejected(release.version);
+                let boot = ota::boot_info();
+                let offered = update_offered(release.version, boot.version, boot.rejected);
                 self.set_available(offered.then_some(release));
                 true
             }

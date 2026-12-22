@@ -75,6 +75,10 @@ struct State {
     notice: Cell<ReplayNotice>,
     soak: Cell<Option<(Soak, u64)>>,
     soak_ok: Cell<bool>,
+    /// What the screens asked of the board, in order.
+    calls: RefCell<Vec<String>>,
+    /// The refusal that `confirm_sleep` gives once.
+    late_refusal: Cell<Option<Blocker>>,
 }
 
 #[derive(Clone)]
@@ -98,11 +102,21 @@ impl Fake {
             notice: Cell::new(ReplayNotice::None),
             soak: Cell::new(None),
             soak_ok: Cell::new(false),
+            calls: RefCell::new(Vec::new()),
+            late_refusal: Cell::new(None),
         }))
     }
 
     fn commands(&self) -> Vec<String> {
         self.0.commands.borrow().clone()
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.0.calls.borrow().clone()
+    }
+
+    fn call(&self, text: String) {
+        self.0.calls.borrow_mut().push(text);
     }
 }
 
@@ -152,14 +166,19 @@ impl Board for Fake {
     fn awaiting_verdict(&self) -> bool {
         false
     }
-    fn play(&self, _level: u8) {}
+    fn play(&self, level: u8) {
+        self.call(format!("play {level}"));
+    }
     fn set_volume(&self, level: u8) {
         self.0.volumes.borrow_mut().push(level);
     }
     fn mic_press(&self) -> bool {
-        false
+        self.call("mic_press".into());
+        true
     }
-    fn mic_end(&self, _released: bool) {}
+    fn mic_end(&self, released: bool) {
+        self.call(format!("mic_end {released}"));
+    }
     fn mic_state(&self) -> Option<mic::State> {
         self.0.mic.get()
     }
@@ -172,7 +191,9 @@ impl Board for Fake {
     fn replay_pending(&self) -> bool {
         false
     }
-    fn request_replay(&self) {}
+    fn request_replay(&self) {
+        self.call("request_replay".into());
+    }
     fn take_battery_change(&self) -> Option<Battery> {
         None
     }
@@ -182,7 +203,8 @@ impl Board for Fake {
     fn sleep_blocker(&self) -> Option<Blocker> {
         self.0.blocker.get()
     }
-    fn request_sleep(&self, _automatic: bool) -> Result<(), Blocker> {
+    fn request_sleep(&self, automatic: bool) -> Result<(), Blocker> {
+        self.call(format!("request_sleep {automatic}"));
         match self.0.blocker.get() {
             Some(blocker) => Err(blocker),
             None => {
@@ -195,6 +217,9 @@ impl Board for Fake {
         self.0.sleep_requested.get()
     }
     fn confirm_sleep(&self) -> Option<Result<(), Blocker>> {
+        if let Some(blocker) = self.0.late_refusal.take() {
+            return Some(Err(blocker));
+        }
         self.0.sleep_requested.get().then_some(Ok(()))
     }
     fn soak_start(&self) -> Result<(), Refusal> {
@@ -204,8 +229,12 @@ impl Board for Fake {
             Err(Refusal::Nlms)
         }
     }
-    fn soak_stop(&self) {}
-    fn soak_clear(&self) {}
+    fn soak_stop(&self) {
+        self.call("soak_stop".into());
+    }
+    fn soak_clear(&self) {
+        self.call("soak_clear".into());
+    }
     fn soak_active(&self) -> bool {
         false
     }
@@ -452,4 +481,137 @@ fn storage_enables_replay_and_shows_notices() {
     step(&app, 40);
     assert_eq!(app.ui().get_replay_notice(), "");
     assert!(!app.ui().get_replay_enabled());
+}
+
+#[test]
+fn the_idle_delay_asks_for_an_automatic_sleep() {
+    let (app, fake, _guard) = app();
+    fake.0.on_battery.set(true);
+    step(&app, 0);
+    step(&app, 120_000);
+    assert_eq!(fake.calls(), ["request_sleep true"]);
+}
+
+#[test]
+fn the_sleep_button_asks_for_a_manual_sleep() {
+    let (app, fake, _guard) = app();
+    app.ui().invoke_open_wifi();
+    app.ui().invoke_open_update();
+    app.ui().invoke_sleep();
+    assert_eq!(fake.calls(), ["request_sleep false"]);
+}
+
+#[test]
+fn a_late_refusal_is_shown_as_a_notice() {
+    let (app, fake, _guard) = app();
+    app.ui().invoke_open_wifi();
+    app.ui().invoke_open_update();
+    fake.0.late_refusal.set(Some(Blocker::Playback));
+    assert_eq!(step(&app, 0), Step::Continue);
+    assert_eq!(app.ui().get_action_notice(), Blocker::Playback.text());
+}
+
+#[test]
+fn a_finger_held_on_the_screen_blocks_the_automatic_sleep() {
+    let (app, fake, _guard) = app();
+    fake.0.on_battery.set(true);
+    step_with(&app, 0, vec![touch::Event::Press(233, 233)], &[], None);
+    step(&app, 120_000);
+    step(&app, 240_000);
+    assert!(!fake.0.sleep_requested.get());
+    step_with(
+        &app,
+        240_010,
+        vec![touch::Event::Release(233, 233)],
+        &[],
+        None,
+    );
+    step(&app, 240_011);
+    assert!(!fake.0.sleep_requested.get());
+    step(&app, 360_020);
+    assert!(fake.0.sleep_requested.get());
+}
+
+#[test]
+fn the_audio_callbacks_reach_the_board() {
+    let (app, fake, _guard) = app();
+    app.ui().invoke_play(3);
+    assert!(app.ui().invoke_mic_press());
+    app.ui().invoke_mic_end(true);
+    app.ui().invoke_mic_end(false);
+    app.ui().invoke_replay();
+    assert_eq!(
+        fake.calls(),
+        [
+            "play 3",
+            "mic_press",
+            "mic_end true",
+            "mic_end false",
+            "request_replay"
+        ]
+    );
+}
+
+#[test]
+fn a_refused_update_command_says_why() {
+    let (app, fake, _guard) = app();
+    app.ui().invoke_open_wifi();
+    app.ui().invoke_open_update();
+    fake.0.accept.set(false);
+    app.ui().invoke_check_update();
+    step(&app, 0);
+    assert_eq!(app.ui().get_update_progress(), "Occupé, réessayer");
+    assert!(app.ui().get_update_failed());
+    fake.0.status.set(Status::Connecting);
+    fake.0.update.set(UpdateStatus::Checking);
+    app.ui().invoke_install();
+    step(&app, 10);
+    assert_eq!(fake.commands(), ["Scan", "CheckUpdate", "Install"]);
+    assert!(app.ui().get_update_failed());
+    assert_ne!(app.ui().get_update_progress(), "Occupé, réessayer");
+}
+
+#[test]
+fn an_update_command_is_ignored_off_the_update_screen() {
+    let (app, fake, _guard) = app();
+    app.ui().invoke_check_update();
+    assert!(fake.commands().is_empty());
+}
+
+#[test]
+fn back_from_the_update_screen_returns_to_the_list() {
+    let (app, _fake, _guard) = app();
+    app.ui().invoke_open_wifi();
+    app.ui().invoke_open_update();
+    step(&app, 0);
+    assert_eq!(app.ui().get_screen(), 3);
+    app.ui().invoke_close_update();
+    step(&app, 10);
+    assert_eq!(app.ui().get_screen(), 1);
+    app.ui().invoke_close_update();
+    step(&app, 20);
+    assert_eq!(app.ui().get_screen(), 1);
+}
+
+#[test]
+fn the_soak_buttons_stop_and_close_the_test() {
+    let (app, fake, _guard) = app();
+    fake.0.soak_ok.set(true);
+    app.ui().invoke_soak_stop();
+    app.ui().invoke_soak_close();
+    assert!(
+        fake.calls().is_empty(),
+        "nothing happens off the soak screen"
+    );
+    app.ui().invoke_open_wifi();
+    app.ui().invoke_open_update();
+    app.ui().invoke_soak_start();
+    step(&app, 0);
+    assert_eq!(app.ui().get_screen(), 4);
+    app.ui().invoke_soak_stop();
+    assert_eq!(fake.calls(), ["soak_stop"]);
+    app.ui().invoke_soak_close();
+    step(&app, 10);
+    assert_eq!(fake.calls(), ["soak_stop", "soak_clear"]);
+    assert_eq!(app.ui().get_screen(), 3);
 }
