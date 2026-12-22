@@ -1,0 +1,28 @@
+# Démo de la carte
+
+Ce document décrit un tour de deux minutes qui montre chaque composant de la carte avec le firmware 0.6.1. Le firmware ne change pas : les écrans sont ceux de tous les jours, et un geste suffit pour chaque composant. Les mêmes écrans tournent dans une page web, qui reprend le code du firmware et simule le matériel.
+
+**Sur la carte.** Branchez-la en USB et attendez l'écran principal, qui affiche la ligne de batterie, la ligne d'état Wi-Fi, les compteurs BOOT et PWR, la ligne BLE, le disque jaune et les boutons « Jouer », du micro et « Relire ».
+
+**Dans la page.** Lancez `scripts/web.sh`, qui compile la page puis la sert sur `http://127.0.0.1:8765/`. L'adresse locale est nécessaire, car les navigateurs refusent le micro ailleurs. Les réseaux de la page sont fictifs : `demo` (ouvert), `Voisin` (protégé, mot de passe `demo1234`) et `Bureau` (non pris en charge).
+
+## Le tour
+
+| Étape | Geste | Composant | Résultat attendu | Dans la page web |
+| --- | --- | --- | --- | --- |
+| 1 | Poser un doigt sur l'écran, puis le déplacer | Écran CO5300, PSRAM, tactile CST9217 | Un point blanc suit le doigt. Toute l'interface est dessinée dans un tampon en PSRAM. | Souris ou doigt sur le canevas. La PSRAM n'a pas d'objet. |
+| 2 | Incliner la carte | Inertie QMI8658 (accéléromètre) | Le disque jaune glisse du côté incliné. | Curseurs « Gauche / droite » et « Haut / bas » du bloc « Inclinaison ». |
+| 3 | Appuyer sur PWR, puis sur BOOT | Boutons PWR et BOOT | « PWR : 1 » puis « BOOT : 1 ». PWR monte le volume et BOOT le baisse, entre 0 et 4, et « Jouer (n/4) » suit le niveau. | Boutons « BOOT » et « PWR » de la page. |
+| 4 | Toucher « Jouer » | Codec ES8311 et haut-parleur | Un son sort au volume affiché. | Audio du navigateur. |
+| 5 | Maintenir « Maintenir pour parler », parler, relâcher | ADC ES7210 et deux micros | Le bouton passe par « Enregistrement », « Relâcher pour écouter », « Écoute micro A », puis « Écoute micro B ». | Cliquer d'abord sur « Activer le micro », qui utilise le micro de l'ordinateur. Sans lui, le bouton affiche « Micros indisponibles ». |
+| 6 | Toucher « Relire » | Flash (stockage) | La prise enregistrée est rejouée. Après un redémarrage, elle et le volume sont encore là. | La prise et le volume restent dans le stockage du navigateur. « Réinitialiser » les efface. |
+| 7 | Toucher la ligne d'état, choisir un réseau, saisir le mot de passe, « Connecter » | Wi-Fi, heure HTTPS | La ligne d'état passe par « Connexion Wi-Fi » et « Requête HTTPS », puis affiche l'heure de Paris. | Réseau simulé : choisir `Voisin` avec `demo1234`, ou `demo` sans mot de passe. |
+| 8 | Lire la ligne BLE. Facultatif : se connecter depuis un téléphone avec une application comme nRF Connect, puis changer le volume | Bluetooth LE | La ligne affiche « BLE : annonce », puis « BLE : connecté » avec un téléphone. Le volume réglé depuis le téléphone apparaît dans « Jouer (n/4) ». | Liste « Bluetooth (BLE) » : « En attente » ou « Connecté ». L'état est simulé, et le volume ne vient pas d'un téléphone. |
+| 9 | Dans la liste des réseaux, toucher « Mise à jour », puis « Rechercher » | Recherche de mise à jour (Wi-Fi) | L'écran affiche la version installée et la dernière version connue (« À jour » ou « Version … disponible », reprise en bannière sur l'écran principal). | Liste « Mise à jour » : « Nouvelle version », « Échec du téléchargement » ou « Installation annulée ». |
+| 10 | Lire la ligne de batterie, puis toucher « Veille » sur l'écran de mise à jour | Alimentation AXP2101 et batterie | La ligne affiche « Batterie n % » (avec « , en charge » sur USB). La carte s'éteint. Un toucher ou un bouton la réveille, sans être compté. | Curseur « Charge » et cases « Batterie présente » et « USB branché ». La page affiche « La carte dort » pendant la veille. |
+
+## Ce que la démo laisse de côté
+
+- **Le gyroscope du QMI8658** n'est lu que dans le journal série. Aucun écran ne l'affiche.
+- **Le signal de synchronisation LCD_TE** de l'écran n'est pas utilisé.
+- **Le mode périphérique USB** a été abandonné en phase 17.

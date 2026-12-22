@@ -33,4 +33,4 @@ CARGO_TARGET_DIR=$HOME/.cache/board-esp-host cargo +1.100.1 test --manifest-path
 
 ## Pour aller plus loin
 
-Le plan et les objectifs sont dans `docs/plan.md`, et chaque phase a sa spécification dans `docs/phases/`. La publication d'une version passe par `scripts/release.sh`.
+Le plan et les objectifs sont dans `docs/plan.md`, et chaque phase a sa spécification dans `docs/phases/`. La publication d'une version passe par `scripts/release.sh`. Un tour de deux minutes qui montre chaque composant de la carte, sur la carte et dans la page web, est décrit dans [docs/demo.md](docs/demo.md).
