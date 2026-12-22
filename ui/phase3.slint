@@ -113,6 +113,7 @@ export component Phase3 inherits Window {
     callback install();
     callback close-update();
     callback soak-start();
+    callback sleep();
     callback soak-stop();
     callback soak-close();
     callback replay();
@@ -801,12 +802,21 @@ export component Phase3 inherits Window {
         }
 
         WifiButton {
-            x: 151px;
+            x: 68px;
             y: 300px;
-            width: 164px;
+            width: 160px;
             height: 34px;
             caption: "Essai 10 min";
             clicked => { root.soak-start(); }
+        }
+
+        WifiButton {
+            x: 238px;
+            y: 300px;
+            width: 160px;
+            height: 34px;
+            caption: "Veille";
+            clicked => { root.sleep(); }
         }
     }
 

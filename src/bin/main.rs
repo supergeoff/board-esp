@@ -31,10 +31,10 @@ use esp_hal::{
     Blocking,
     clock::CpuClock,
     dma_rx_buffer, dma_tx_buffer,
-    gpio::{Input, InputConfig, Level, Output, OutputConfig},
+    gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull},
     i2c::master::{Config as I2cConfig, I2c, SoftwareTimeout},
     i2s::master::{I2s, TdmConfig},
-    peripherals::{GPIO0, GPIO1, GPIO2, GPIO3, GPIO11},
+    peripherals::{GPIO0, GPIO1, GPIO2, GPIO3, GPIO11, LPWR},
     psram::{Psram, PsramConfig, PsramMode, SpiRamFreq},
     rtc_cntl::Rtc,
     spi::{
@@ -113,6 +113,8 @@ mod ota_logic;
 mod persist;
 #[path = "main/persist_logic.rs"]
 mod persist_logic;
+#[path = "main/power.rs"]
+mod power;
 #[path = "main/power_logic.rs"]
 mod power_logic;
 #[path = "main/release.rs"]
@@ -332,8 +334,14 @@ async fn main(spawner: Spawner) -> ! {
             }
             // The coexistence soak test runs in this executor too, started from the update screen.
             soak::spawn(spawner);
-            if let Err(err) = run_slint(&mut display, framebuffer, bytes).await {
-                error!("Slint: startup failed: {err}");
+            match power::report_wake() {
+                Ok(token) => spawner.spawn(token),
+                Err(err) => error!("Wake: task allocation failed: {err}"),
+            }
+            // `run_slint` returns `Ok` only for a requested sleep.
+            match run_slint(&mut display, framebuffer, bytes).await {
+                Ok(()) => go_to_sleep(&mut display, peripherals.LPWR).await,
+                Err(err) => error!("Slint: startup failed: {err}"),
             }
         }
     } else {
@@ -344,6 +352,18 @@ async fn main(spawner: Spawner) -> ! {
         info!("Waveshare Rust: PSRAM={bytes} bytes");
         Timer::after_secs(1).await;
     }
+}
+
+/// Switches the panel off and puts it to sleep, then enters the deep sleep. A panel error is
+/// logged and does not stop the sequence.
+async fn go_to_sleep(display: &mut Co5300<'_>, lpwr: LPWR<'static>) -> ! {
+    if let Err(err) = display.display_off() {
+        error!("CO5300: display off failed: {err:?}");
+    }
+    if let Err(err) = display.sleep_in() {
+        error!("CO5300: sleep in failed: {err:?}");
+    }
+    power::enter(lpwr).await
 }
 
 fn start_io_tasks(
@@ -361,8 +381,16 @@ fn start_io_tasks(
             .with_priority(1)
             .spawn(move || {
                 IO_EXECUTOR.init_with(Executor::new).run(|spawner| {
+                    let irq = Input::new(irq, InputConfig::default().with_pull(Pull::Up));
+                    let boot = Input::new(boot, InputConfig::default());
+                    let pwr = Input::new(pwr, InputConfig::default());
+                    power::record_wake(power::pin_that_woke(&irq, &boot, &pwr));
                     if let Some(i2c) = i2c {
                         let bus = I2C_BUS.init(Mutex::new(i2c.into_async()));
+                        match power::bus_task(I2cDevice::new(bus)) {
+                            Ok(token) => spawner.spawn(token),
+                            Err(err) => error!("Sleep: task allocation failed: {err}"),
+                        }
                         match poll_axp2101(I2cDevice::new(bus)) {
                             Ok(token) => spawner.spawn(token),
                             Err(err) => error!("AXP2101: task allocation failed: {err}"),
@@ -372,14 +400,11 @@ fn start_io_tasks(
                             Err(err) => error!("QMI8658: task allocation failed: {err}"),
                         }
                         let reset = Output::new(reset, Level::High, OutputConfig::default());
-                        let irq = Input::new(irq, InputConfig::default());
                         match read_touch(I2cDevice::new(bus), reset, irq) {
                             Ok(token) => spawner.spawn(token),
                             Err(err) => error!("CST92xx: task allocation failed: {err}"),
                         }
                     }
-                    let boot = Input::new(boot, InputConfig::default());
-                    let pwr = Input::new(pwr, InputConfig::default());
                     match read_buttons(boot, pwr) {
                         Ok(token) => spawner.spawn(token),
                         Err(err) => error!("Buttons: task allocation failed: {err}"),
@@ -1126,6 +1151,13 @@ impl WifiScreen {
         self.dirty = true;
     }
 
+    /// « Veille » on the update screen: asks for a deep sleep.
+    fn sleep(&mut self) {
+        if self.screen == Screen::Update {
+            power::request();
+        }
+    }
+
     /// « Arrêter » on the soak screen while the test runs.
     fn soak_stop(&mut self) {
         if self.screen == Screen::Soak {
@@ -1309,6 +1341,8 @@ fn wire_wifi(ui: &Phase3, wifi: &Rc<RefCell<WifiScreen>>) {
     ui.on_soak_stop(move || state.borrow_mut().soak_stop());
     let state = wifi.clone();
     ui.on_soak_close(move || state.borrow_mut().soak_close());
+    let state = wifi.clone();
+    ui.on_sleep(move || state.borrow_mut().sleep());
 }
 
 /// Whether a soak test runs now. It holds the install off, since an update cannot run during a test.
@@ -1497,6 +1531,9 @@ async fn run_slint(
     let mut next_heartbeat = Instant::now();
     let mut ble_shown: Option<u8> = None;
     loop {
+        if power::requested() {
+            return Ok(());
+        }
         slint::platform::update_timers_and_animations();
         drain_button_events(&ui);
         apply_volume(&ui);
@@ -1568,6 +1605,7 @@ async fn run_slint(
                     window_start = Some(completed);
                     info!("CO5300: first Slint frame sent ({FRAME_WIDTH}x{FRAME_HEIGHT})");
                     ota::SCREEN_READY.store(true, Ordering::Relaxed);
+                    power::first_frame(completed.as_millis());
                 }
             });
         }

@@ -3,9 +3,9 @@
 //!
 //! This file uses `core` only, so `rustc --test` runs its tests on the Mac.
 
-// The firmware uses these items from later tasks of phase 16, so the first build reports them as
-// unused.
-#![allow(dead_code, reason = "used by the sleep tasks of phase 16")]
+// The firmware uses these items from tasks 4 and 5 of phase 16, so the build reports them as
+// unused until then.
+#![allow(dead_code, reason = "used by tasks 4 and 5 of phase 16")]
 
 /// Milliseconds without activity after which the board sleeps on battery.
 pub const IDLE_MS: u64 = 120_000;

@@ -78,18 +78,8 @@ impl fmt::Display for Telemetry {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error<E> {
-    Read {
-        register: u8,
-        source: E,
-    },
-    #[allow(
-        dead_code,
-        reason = "first constructed by set_aldo1, used from phase 16 task 2"
-    )]
-    Write {
-        register: u8,
-        source: E,
-    },
+    Read { register: u8, source: E },
+    Write { register: u8, source: E },
     UnexpectedId(u8),
     InvalidBatteryPercent(u8),
 }
@@ -153,7 +143,6 @@ pub async fn sample<E>(
 /// Switches ALDO1 (bit 0 of register 0x90) and keeps the other bits. Writes only when the bit
 /// changes, and tells whether it wrote. The write goes through the same transport, with an empty
 /// read buffer.
-#[allow(dead_code, reason = "used by the sleep sequence of phase 16 task 2")]
 pub async fn set_aldo1<E>(
     transport: &mut impl AsyncFnMut(u8, &[u8], &mut [u8]) -> Result<(), E>,
     on: bool,

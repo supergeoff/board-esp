@@ -201,7 +201,21 @@ pub fn request(level: u8) {
 }
 
 pub async fn init_codec(i2c: &mut I2c<'static, Blocking>) -> bool {
-    let mut read = async |addr, write: &[u8], data: &mut [u8]| i2c.write_read(addr, write, data);
+    // An empty read buffer is a plain write, which `set_aldo1` uses.
+    let mut read = async |addr, write: &[u8], data: &mut [u8]| {
+        if data.is_empty() {
+            i2c.write(addr, write)
+        } else {
+            i2c.write_read(addr, write, data)
+        }
+    };
+    // ALDO1 is off after a deep sleep: switch it on before the check below. A failure is logged,
+    // and `tone::powered` then keeps the audio off.
+    match axp2101::set_aldo1(&mut read, true).await {
+        Ok(true) => Timer::after_millis(10).await,
+        Ok(false) => {}
+        Err(err) => error!("Audio: could not switch ALDO1 on: {err:?}"),
+    }
     let power = async {
         axp2101::probe(&mut read).await?;
         axp2101::sample(&mut read).await
