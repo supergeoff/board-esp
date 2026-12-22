@@ -41,7 +41,7 @@ notes="${notes:-"Version $version"}
 Features : ${features:-aucune}"
 
 # 1. Arbre Git propre. Les dossiers locaux non suivis ne comptent pas.
-dirty=$(git status --porcelain -- . ':(exclude).git-before-per-34' ':(exclude).superpowers')
+dirty=$(git status --porcelain -- . ':(exclude).superpowers')
 if [ -n "$dirty" ]; then
   echo "release.sh : l'arbre Git contient des modifications non committées :" >&2
   echo "$dirty" >&2

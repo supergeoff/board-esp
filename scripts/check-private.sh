@@ -2,6 +2,11 @@
 # Refuse une donnée personnelle dans l'historique de HEAD, ou dans les fichiers donnés.
 #
 # Usage : scripts/check-private.sh [fichier...]
+#         scripts/check-private.sh --pre-push   (appelé par le hook pre-push de Git)
+#
+# Le hook s'installe dans le dossier Git de chaque machine, dans hooks/pre-push :
+#   #!/bin/sh
+#   exec "<dossier-du-depot>/scripts/check-private.sh" --pre-push
 #
 # Les mots privés vivent hors du dépôt, une expression régulière étendue par ligne, dans
 # ~/.config/board-esp/private-words. Le contrôle échoue si ce fichier manque.
@@ -27,12 +32,22 @@ refuse_if_found() {
   esac
 }
 
+# Toute l'histoire du commit est lue : un ancien historique ne peut pas repartir par erreur.
+check_history() {
+  git log -p --format='%an <%ae>%n%cn <%ce>%n%B' "$1" -- > "$history"
+  refuse_if_found "$history" "l'historique de $1"
+}
+
+history=$(mktemp)
+trap 'rm -f "$history"' EXIT
 if [ $# -eq 0 ]; then
-  history=$(mktemp)
-  trap 'rm -f "$history"' EXIT
-  git log -p --format='%an <%ae>%n%cn <%ce>%n%B' HEAD > "$history"
-  refuse_if_found "$history" "l'historique de HEAD"
+  check_history HEAD
+elif [ "$1" = --pre-push ]; then
+  # Git donne une ligne par référence ; un identifiant fait de zéros est une suppression.
+  while read -r _ sha _ _; do
+    case $sha in *[!0]*) check_history "$sha" ;; esac
+  done
 else
   for file in "$@"; do refuse_if_found "$file" "$file"; done
 fi
-echo "check-private.sh : aucune donnée personnelle trouvée."
+echo "check-private.sh : aucune donnée personnelle trouvée." >&2
