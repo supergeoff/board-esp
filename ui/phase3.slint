@@ -69,6 +69,7 @@ export component Phase3 inherits Window {
     in property <string> status-text;
     // BLE link state, written by the Rust side: « BLE : annonce », « BLE : connecté », etc.
     in property <string> ble-text;
+    in property <string> battery-text;
     in property <[WifiRow]> networks;
     in property <string> network-name;
     in property <string> notice-text;
@@ -84,8 +85,8 @@ export component Phase3 inherits Window {
     in property <bool> update-failed;
     in property <string> update-notice;
     in property <bool> install-enabled;
-    // Soak test: the refusal of the last start, and the title and lines of its screen (4).
-    in property <string> soak-notice;
+    // The refusal of the last soak start or sleep request, and the title and lines of its screen (4).
+    in property <string> action-notice;
     in property <string> soak-title;
     in property <string> soak-lines;
     in property <bool> soak-running;
@@ -113,6 +114,7 @@ export component Phase3 inherits Window {
     callback install();
     callback close-update();
     callback soak-start();
+    callback sleep();
     callback soak-stop();
     callback soak-close();
     callback replay();
@@ -139,6 +141,13 @@ export component Phase3 inherits Window {
         text: "Essai : M:SS réussi échoué interrompu indisponible (nlms) Mise à jour en cours Wi-Fi non connecté Téléphone BLE non connecté Wi-Fi : perte HTTPS : ok, échec, sautée BLE : déconnexion Audio : cycles, erreur Mémoire libre min : / o Images/s min : — 0123456789";
     }
 
+    // Embeds the glyphs of the sleep refusals that the Rust side writes: why the board does not
+    // sleep.
+    Text {
+        visible: false;
+        text: "Mise à jour en cours Autotest Enregistrement Lecture Essai Connexion Wi-Fi";
+    }
+
     // Embeds the glyphs of the storage texts that the Rust side writes: the storage line and the
     // notices of « Relire ». « Relire » itself is a literal of the button below.
     Text {
@@ -146,8 +155,26 @@ export component Phase3 inherits Window {
         text: "Stockage : Kio occupés, Kio libres Enregistrement illisible Stockage indisponible 0123456789";
     }
 
+    // Embeds the glyphs of the battery line that the Rust side writes.
+    Text {
+        visible: false;
+        text: "Batterie inconnue Sans batterie en charge 0123456789 %,";
+    }
+
     changed screen => {
         root.page = 0;
+    }
+
+    if root.screen == 0 : Text {
+        x: 133px;
+        y: 22px;
+        width: 200px;
+        height: 18px;
+        text: root.battery-text;
+        color: #cfe0f5;
+        font-size: 14px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
     }
 
     if root.screen == 0 : Rectangle {
@@ -793,7 +820,7 @@ export component Phase3 inherits Window {
             y: 268px;
             width: 330px;
             height: 20px;
-            text: root.soak-notice;
+            text: root.action-notice;
             color: #ffb4a0;
             font-size: 14px;
             horizontal-alignment: center;
@@ -801,12 +828,21 @@ export component Phase3 inherits Window {
         }
 
         WifiButton {
-            x: 151px;
+            x: 68px;
             y: 300px;
-            width: 164px;
+            width: 160px;
             height: 34px;
             caption: "Essai 10 min";
             clicked => { root.soak-start(); }
+        }
+
+        WifiButton {
+            x: 238px;
+            y: 300px;
+            width: 160px;
+            height: 34px;
+            caption: "Veille";
+            clicked => { root.sleep(); }
         }
     }
 

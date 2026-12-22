@@ -31,10 +31,10 @@ use esp_hal::{
     Blocking,
     clock::CpuClock,
     dma_rx_buffer, dma_tx_buffer,
-    gpio::{Input, InputConfig, Level, Output, OutputConfig},
+    gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull},
     i2c::master::{Config as I2cConfig, I2c, SoftwareTimeout},
     i2s::master::{I2s, TdmConfig},
-    peripherals::{GPIO0, GPIO1, GPIO2, GPIO3, GPIO11},
+    peripherals::{GPIO0, GPIO1, GPIO2, GPIO3, GPIO11, LPWR},
     psram::{Psram, PsramConfig, PsramMode, SpiRamFreq},
     rtc_cntl::Rtc,
     spi::{
@@ -51,6 +51,7 @@ use esp_rtos::{
     thread::{Stack, ThreadSpawner},
 };
 use log::{error, info};
+use power_logic::{IdleTimer, battery_text};
 use qmi8658::{
     DeviceAddress, Qmi8658Async,
     config::{AccelConfig, GyroConfig},
@@ -113,6 +114,10 @@ mod ota_logic;
 mod persist;
 #[path = "main/persist_logic.rs"]
 mod persist_logic;
+#[path = "main/power.rs"]
+mod power;
+#[path = "main/power_logic.rs"]
+mod power_logic;
 #[path = "main/release.rs"]
 mod release;
 #[path = "main/soak.rs"]
@@ -330,8 +335,14 @@ async fn main(spawner: Spawner) -> ! {
             }
             // The coexistence soak test runs in this executor too, started from the update screen.
             soak::spawn(spawner);
-            if let Err(err) = run_slint(&mut display, framebuffer, bytes).await {
-                error!("Slint: startup failed: {err}");
+            match power::report_wake() {
+                Ok(token) => spawner.spawn(token),
+                Err(err) => error!("Wake: task allocation failed: {err}"),
+            }
+            // `run_slint` returns `Ok` only for a requested sleep.
+            match run_slint(&mut display, framebuffer, bytes).await {
+                Ok(()) => go_to_sleep(&mut display, peripherals.LPWR).await,
+                Err(err) => error!("Slint: startup failed: {err}"),
             }
         }
     } else {
@@ -342,6 +353,19 @@ async fn main(spawner: Spawner) -> ! {
         info!("Waveshare Rust: PSRAM={bytes} bytes");
         Timer::after_secs(1).await;
     }
+}
+
+/// Saves what is pending, switches the panel off and puts it to sleep, then enters the deep sleep.
+/// A panel error is logged and does not stop the sequence.
+async fn go_to_sleep(display: &mut Co5300<'_>, lpwr: LPWR<'static>) -> ! {
+    net::prepare_sleep().await;
+    if let Err(err) = display.display_off() {
+        error!("CO5300: display off failed: {err:?}");
+    }
+    if let Err(err) = display.sleep_in() {
+        error!("CO5300: sleep in failed: {err:?}");
+    }
+    power::enter(lpwr).await
 }
 
 fn start_io_tasks(
@@ -359,8 +383,16 @@ fn start_io_tasks(
             .with_priority(1)
             .spawn(move || {
                 IO_EXECUTOR.init_with(Executor::new).run(|spawner| {
+                    let irq = Input::new(irq, InputConfig::default().with_pull(Pull::Up));
+                    let boot = Input::new(boot, InputConfig::default());
+                    let pwr = Input::new(pwr, InputConfig::default());
+                    power::record_wake(power::pin_that_woke(&irq, &boot, &pwr));
                     if let Some(i2c) = i2c {
                         let bus = I2C_BUS.init(Mutex::new(i2c.into_async()));
+                        match power::bus_task(I2cDevice::new(bus), bus) {
+                            Ok(token) => spawner.spawn(token),
+                            Err(err) => error!("Sleep: task allocation failed: {err}"),
+                        }
                         match poll_axp2101(I2cDevice::new(bus)) {
                             Ok(token) => spawner.spawn(token),
                             Err(err) => error!("AXP2101: task allocation failed: {err}"),
@@ -370,14 +402,11 @@ fn start_io_tasks(
                             Err(err) => error!("QMI8658: task allocation failed: {err}"),
                         }
                         let reset = Output::new(reset, Level::High, OutputConfig::default());
-                        let irq = Input::new(irq, InputConfig::default());
                         match read_touch(I2cDevice::new(bus), reset, irq) {
                             Ok(token) => spawner.spawn(token),
                             Err(err) => error!("CST92xx: task allocation failed: {err}"),
                         }
                     }
-                    let boot = Input::new(boot, InputConfig::default());
-                    let pwr = Input::new(pwr, InputConfig::default());
                     match read_buttons(boot, pwr) {
                         Ok(token) => spawner.spawn(token),
                         Err(err) => error!("Buttons: task allocation failed: {err}"),
@@ -395,11 +424,13 @@ async fn read_buttons(boot: Input<'static>, pwr: Input<'static>) {
 async fn watch_button(mut pin: Input<'static>, key: Key) {
     let initial_high = pin.is_high();
     info!("Button {key:?}: initial high={initial_high}");
-    // shortcut: PWR learns idle at boot until its polarity is verified on the board.
-    let mut button = Button::new(match key {
+    // BOOT idles high and PWR idles low. A button held at boot starts from its level, so its
+    // release is not mistaken for a press.
+    let idle_high = match key {
         Key::Boot => true,
-        Key::Pwr => initial_high,
-    });
+        Key::Pwr => false,
+    };
+    let mut button = Button::starting(idle_high, initial_high);
     loop {
         if button.target_high() {
             pin.wait_for_high().await;
@@ -437,6 +468,8 @@ async fn poll_imu(mut device: Device) {
         error!("QMI8658: no matching device at 0x6A or 0x6B");
         return;
     };
+    // A previous sleep leaves the IMU with its oscillator off, which blocks the soft reset of init.
+    power::imu_wake(&mut device, address.as_u8()).await;
     let mut imu = Qmi8658Async::new_i2c(device, address, Delay);
     let config = qmi8658::config::Config::new()
         .with_accel(
@@ -511,13 +544,20 @@ async fn poll_axp2101(mut i2c: Device) {
         Ok(id) => info!("AXP2101: addr=0x34 id=0x{id:02X}"),
         Err(err) => {
             error!("AXP2101: probe failed: {err:?}");
+            power::publish(None);
             return;
         }
     }
     loop {
         match axp2101::sample(&mut transport).await {
-            Ok(sample) => info!("AXP2101: {sample}"),
-            Err(err) => error!("AXP2101: sample failed: {err:?}"),
+            Ok(sample) => {
+                info!("AXP2101: {sample}");
+                power::publish(Some(&sample));
+            }
+            Err(err) => {
+                error!("AXP2101: sample failed: {err:?}");
+                power::publish(None);
+            }
         }
         Timer::after_secs(5).await;
     }
@@ -628,11 +668,14 @@ fn init_display(
     Ok(display)
 }
 
-fn drain_touch_events(ui: &Phase3) {
+/// Handles the queued touch events and tells whether there was one.
+fn drain_touch_events(ui: &Phase3) -> bool {
+    let mut seen = false;
     for _ in 0..TOUCH_QUEUE_DEPTH {
         let Ok(event) = TOUCH_EVENTS.try_receive() else {
             break;
         };
+        seen = true;
         match event {
             touch::Event::Press(x, y) | touch::Event::Move(x, y) => {
                 ui.set_touch_x(f32::from(x));
@@ -645,6 +688,7 @@ fn drain_touch_events(ui: &Phase3) {
             error!("Slint: pointer dispatch failed: {err}");
         }
     }
+    seen
 }
 
 fn drain_imu(ui: &Phase3, position: &mut [f32; 2]) {
@@ -655,16 +699,61 @@ fn drain_imu(ui: &Phase3, position: &mut [f32; 2]) {
     }
 }
 
-fn drain_button_events(ui: &Phase3) {
+/// Handles the queued button events and tells whether there was one.
+fn drain_button_events(ui: &Phase3) -> bool {
+    let mut seen = false;
     for _ in 0..BUTTON_QUEUE_DEPTH {
         let Ok(key) = BUTTON_EVENTS.try_receive() else {
             break;
         };
+        seen = true;
         match key {
             Key::Boot => ui.set_boot_count(ui.get_boot_count().saturating_add(1)),
             Key::Pwr => ui.set_pwr_count(ui.get_pwr_count().saturating_add(1)),
         }
         volume::set(tone::adjust(volume::get(), matches!(key, Key::Pwr)));
+    }
+    seen
+}
+
+/// Handles the button and touch events and the volume, and tells whether the user did something.
+/// A finger held on the screen counts, even without new events.
+#[inline(never)]
+fn drain_inputs(ui: &Phase3) -> bool {
+    let mut active = drain_button_events(ui);
+    apply_volume(ui);
+    active |= drain_touch_events(ui);
+    active | ui.get_touch_active()
+}
+
+/// The idle delay. It lives here and not in `run_slint`, whose stack frame is near its limit.
+static IDLE: embassy_sync::blocking_mutex::Mutex<
+    CriticalSectionRawMutex,
+    core::cell::Cell<IdleTimer>,
+> = embassy_sync::blocking_mutex::Mutex::new(core::cell::Cell::new(IdleTimer::new()));
+
+/// Counts the idle time and asks for a sleep when it ends.
+#[inline(never)]
+fn auto_sleep(active: bool) {
+    let blocked = power::current_blocker().is_some();
+    let now_ms = Instant::now().as_millis();
+    let expired = IDLE.lock(|cell| {
+        let mut idle = cell.get();
+        let expired = idle.step(now_ms, active, blocked, power::on_battery());
+        cell.set(idle);
+        expired
+    });
+    if expired && !power::requested() {
+        // A refusal is silent: the blocker was checked just above.
+        let _ = power::request_automatic();
+    }
+}
+
+/// Writes the battery line when the gauge reading changed.
+#[inline(never)]
+fn show_battery(ui: &Phase3) {
+    if let Some(battery) = power::take_battery_change() {
+        ui.set_battery_text(battery_text(battery).as_str().into());
     }
 }
 
@@ -890,15 +979,16 @@ struct WifiScreen {
     line: Option<Line>,
     /// The update view that the screen shows, to write it again only when it changes.
     update_seen: Option<UpdateView>,
-    /// Refusal of the last soak start, shown on the update screen. Empty after a start.
-    soak_notice: &'static str,
+    /// Refusal of the last soak start or sleep request, shown on the update screen. Empty after an
+    /// accepted one.
+    action_notice: &'static str,
 }
 
 impl WifiScreen {
     fn new() -> WifiScreen {
         WifiScreen {
             screen: Screen::Main,
-            soak_notice: "",
+            action_notice: "",
             // Placeholder for `take_scan`, which overwrites the first `count` entries.
             scanned: [Network::new(b"-", 0, Auth::Open).expect("a one-byte SSID is valid");
                 MAX_NETWORKS],
@@ -1065,7 +1155,7 @@ impl WifiScreen {
             self.screen = Screen::Update;
             self.error = "";
             self.refused = None;
-            self.soak_notice = "";
+            self.action_notice = "";
             self.dirty = true;
         }
     }
@@ -1114,11 +1204,29 @@ impl WifiScreen {
         }
         match soak::start() {
             Ok(()) => {
-                self.soak_notice = "";
+                self.action_notice = "";
                 self.screen = Screen::Soak;
             }
-            Err(refusal) => self.soak_notice = refusal.text(),
+            Err(refusal) => self.action_notice = refusal.text(),
         }
+        self.dirty = true;
+    }
+
+    /// Shows `text` in the action notice of the update screen.
+    fn show_notice(&mut self, text: &'static str) {
+        self.action_notice = text;
+        self.dirty = true;
+    }
+
+    /// « Veille » on the update screen: asks for a deep sleep.
+    fn sleep(&mut self) {
+        if self.screen != Screen::Update {
+            return;
+        }
+        self.action_notice = match power::request() {
+            Ok(()) => "",
+            Err(blocker) => blocker.text(),
+        };
         self.dirty = true;
     }
 
@@ -1224,7 +1332,7 @@ impl WifiScreen {
         };
         ui.set_update_notice(notice.into());
         ui.set_install_enabled(view.installable() && !soak_running());
-        ui.set_soak_notice(self.soak_notice.into());
+        ui.set_action_notice(self.action_notice.into());
     }
 
     /// True while the refusal of the last update command is the progress text. It holds until the
@@ -1305,6 +1413,8 @@ fn wire_wifi(ui: &Phase3, wifi: &Rc<RefCell<WifiScreen>>) {
     ui.on_soak_stop(move || state.borrow_mut().soak_stop());
     let state = wifi.clone();
     ui.on_soak_close(move || state.borrow_mut().soak_close());
+    let state = wifi.clone();
+    ui.on_sleep(move || state.borrow_mut().sleep());
 }
 
 /// Whether a soak test runs now. It holds the install off, since an update cannot run during a test.
@@ -1493,10 +1603,15 @@ async fn run_slint(
     let mut next_heartbeat = Instant::now();
     let mut ble_shown: Option<u8> = None;
     loop {
+        match power::confirm_request() {
+            Some(Ok(())) => return Ok(()),
+            Some(Err(blocker)) => wifi.borrow_mut().show_notice(blocker.text()),
+            None => {}
+        }
         slint::platform::update_timers_and_animations();
-        drain_button_events(&ui);
-        apply_volume(&ui);
-        drain_touch_events(&ui);
+        let active = drain_inputs(&ui);
+        auto_sleep(active);
+        show_battery(&ui);
         show_ble_status(&ui, &mut ble_shown);
         wifi.borrow_mut().update(&ui);
         if ui.get_screen() == Screen::Soak as i32 {
@@ -1564,6 +1679,7 @@ async fn run_slint(
                     window_start = Some(completed);
                     info!("CO5300: first Slint frame sent ({FRAME_WIDTH}x{FRAME_HEIGHT})");
                     ota::SCREEN_READY.store(true, Ordering::Relaxed);
+                    power::first_frame(completed.as_millis());
                 }
             });
         }

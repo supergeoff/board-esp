@@ -3,7 +3,7 @@ edition      = "2024"
 license      = "GPL-3.0-or-later"
 name         = "board-esp"
 rust-version = "1.100"
-version      = "0.5.1"
+version      = "0.6.0"
 
 [[bin]]
 name = "board-esp"
@@ -37,6 +37,7 @@ sha2 = { version = "0.10.9", default-features = false }
 sequential-storage = "=8.0.2"
 littlefs-rust = { git = "https://github.com/light-player/littlefs-rust", rev = "732d038b684803edb713a0f87d00b6878674276a" }
 log                    = "0.4.27"
+critical-section = "=1.2.0"
 
 es8311 = "=0.1.1"
 es7210 = "=0.1.0"

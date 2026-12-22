@@ -77,6 +77,9 @@ const AUDIO_PRIORITY: usize = 1;
 type QueuedPlayback = tone::PlaybackRequest;
 #[cfg(feature = "nlms")]
 type QueuedPlayback = (tone::PlaybackRequest, u32);
+/// Tones queued or playing: one may play while another waits. Counted from the moment a tone is
+/// queued until `playback` has dealt with it, refusal included.
+static TONES: AtomicU8 = AtomicU8::new(0);
 static PLAY: Channel<CriticalSectionRawMutex, QueuedPlayback, 1> = Channel::new();
 static DMA_START: Signal<CriticalSectionRawMutex, Option<Instant>> = Signal::new();
 static VOLUME: AtomicU8 = AtomicU8::new(tone::INITIAL);
@@ -169,6 +172,11 @@ pub fn incidents() -> u32 {
     INCIDENTS.load(Ordering::Relaxed)
 }
 
+/// Whether a tone is queued or playing.
+pub fn tone_active() -> bool {
+    TONES.load(Ordering::Relaxed) != 0
+}
+
 pub fn request(level: u8) {
     #[cfg(feature = "nlms")]
     if crate::nlms::CAMPAIGN_RUNNING.load(Ordering::Relaxed) {
@@ -190,9 +198,11 @@ pub fn request(level: u8) {
             info!("NLMS: request rejected: muted");
             return;
         };
+        TONES.fetch_add(1, Ordering::Relaxed);
         match PLAY.try_send(request) {
             Ok(()) => info!("Audio: tone queued level={level}/4"),
             Err(_) => {
+                TONES.fetch_sub(1, Ordering::Relaxed);
                 incident();
                 error!("Audio: tone rejected: queue full");
             }
@@ -201,8 +211,25 @@ pub fn request(level: u8) {
 }
 
 pub async fn init_codec(i2c: &mut I2c<'static, Blocking>) -> bool {
-    let mut read = async |addr, write: &[u8], data: &mut [u8]| i2c.write_read(addr, write, data);
+    // An empty read buffer is a plain write, which `set_aldo1` uses.
+    let mut read = async |addr, write: &[u8], data: &mut [u8]| {
+        if data.is_empty() {
+            i2c.write(addr, write)
+        } else {
+            i2c.write_read(addr, write, data)
+        }
+    };
     let power = async {
+        // ALDO1 is off after a deep sleep: switch it on before the check below. A failure is
+        // logged, and `tone::powered` then keeps the audio off.
+        match axp2101::set_aldo1(&mut read, true).await {
+            Ok(true) => {
+                info!("Audio: ALDO1 switched back on");
+                Timer::after_millis(10).await;
+            }
+            Ok(false) => {}
+            Err(err) => error!("Audio: could not switch ALDO1 on: {err:?}"),
+        }
         axp2101::probe(&mut read).await?;
         axp2101::sample(&mut read).await
     }
@@ -835,6 +862,7 @@ async fn playback(
                     incident();
                     info!("Audio: tone rejected: mic busy at dequeue");
                 }
+                TONES.fetch_sub(1, Ordering::Relaxed);
             }
         }
     }

@@ -10,10 +10,20 @@ pub struct Button {
 }
 
 impl Button {
+    #[cfg(test)]
     pub fn new(idle_high: bool) -> Self {
         Self {
             idle_high,
             confirmed_high: idle_high,
+        }
+    }
+
+    /// A button that starts from the level read at boot. A button held at boot first reports its
+    /// release, so the held press does not count.
+    pub fn starting(idle_high: bool, high: bool) -> Self {
+        Self {
+            idle_high,
+            confirmed_high: high,
         }
     }
 
@@ -76,5 +86,16 @@ mod tests {
         assert_eq!(pwr.confirm(false), Some(Release));
         assert_eq!(boot.confirm(false), None);
         assert_eq!(boot.confirm(true), Some(Release));
+    }
+
+    #[test]
+    fn held_at_start_is_not_a_press() {
+        for idle in [false, true] {
+            let mut held = Button::starting(idle, !idle);
+            assert!(held.target_high() == idle);
+            assert_eq!(held.confirm(!idle), None);
+            assert_eq!(held.confirm(idle), Some(Release));
+            assert_eq!(held.confirm(!idle), Some(Press));
+        }
     }
 }

@@ -66,6 +66,9 @@ static NOTICE: Mutex<CriticalSectionRawMutex, Cell<ReplayNotice>> =
 static SAVER: Mutex<CriticalSectionRawMutex, RefCell<VolumeSaver>> =
     Mutex::new(RefCell::new(VolumeSaver::new()));
 static RESTORED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// True while the control task runs a flash job.
+static JOB_RUNNING: AtomicBool = AtomicBool::new(false);
+static JOB_ENDED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static VOLUME_JOB: Signal<CriticalSectionRawMutex, u8> = Signal::new();
 /// Copy of a fresh take, waiting for the control task. A newer take replaces it.
 static CLIP_SLOT: Mutex<CriticalSectionRawMutex, Cell<Option<Vec<u8>>>> =
@@ -78,6 +81,24 @@ static REPLAY_WANTED: AtomicBool = AtomicBool::new(false);
 static REPLAY_SLOT: Mutex<CriticalSectionRawMutex, Cell<Option<Vec<u8>>>> =
     Mutex::new(Cell::new(None));
 static REPLAY_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// Marks the start or the end of a flash job. The control task calls it around every job.
+pub fn set_job_running(running: bool) {
+    JOB_RUNNING.store(running, Ordering::Relaxed);
+    if !running {
+        JOB_ENDED.signal(());
+    }
+}
+
+/// Waits until the flash job in progress has ended, and returns at once when none runs.
+pub async fn job_done() {
+    while JOB_RUNNING.load(Ordering::Relaxed) {
+        JOB_ENDED.reset();
+        if JOB_RUNNING.load(Ordering::Relaxed) {
+            JOB_ENDED.wait().await;
+        }
+    }
+}
 
 /// Records the storage state that the screen reads.
 pub fn set_storage(state: StorageState) {

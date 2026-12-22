@@ -29,3 +29,8 @@ target/
 
 # Notes de travail locales des agents (briefs, rapports, suivi)
 .superpowers/
+
+# Référence C de la veille : sortie de compilation et configuration générée
+reference-c/veille/build/
+reference-c/veille/sdkconfig
+reference-c/veille/sdkconfig.old

@@ -33,6 +33,28 @@ pub struct Telemetry {
     pub charge_stage: ChargeStage,
     pub aldo1_enabled: bool,
     pub aldo1_setpoint_mv: Option<u16>,
+    pub usb_present: bool,
+    pub flow: Flow,
+}
+
+/// Direction of the battery current, from register 0x01 bits 6 and 5.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flow {
+    Standby,
+    Charging,
+    Discharging,
+    Unknown,
+}
+
+impl Flow {
+    fn from_status(status: u8) -> Self {
+        match (status >> 5) & 3 {
+            0 => Self::Standby,
+            1 => Self::Charging,
+            2 => Self::Discharging,
+            _ => Self::Unknown,
+        }
+    }
 }
 
 impl fmt::Display for Telemetry {
@@ -57,6 +79,7 @@ impl fmt::Display for Telemetry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error<E> {
     Read { register: u8, source: E },
+    Write { register: u8, source: E },
     UnexpectedId(u8),
     InvalidBatteryPercent(u8),
 }
@@ -96,7 +119,10 @@ pub async fn sample<E>(
     } else {
         None
     };
-    let charge_stage = ChargeStage::from_status(read_register(read, 1).await?);
+    let usb_present = status & 0x20 != 0;
+    let charge_register = read_register(read, 1).await?;
+    let charge_stage = ChargeStage::from_status(charge_register);
+    let flow = Flow::from_status(charge_register);
     let aldo1_enabled = read_register(read, 0x90).await? & 1 != 0;
     let code = read_register(read, 0x92).await? & 0x1f;
     let aldo1_setpoint_mv = if code < 31 {
@@ -109,7 +135,31 @@ pub async fn sample<E>(
         charge_stage,
         aldo1_enabled,
         aldo1_setpoint_mv,
+        usb_present,
+        flow,
     })
+}
+
+/// Switches ALDO1 (bit 0 of register 0x90) and keeps the other bits. Writes only when the bit
+/// changes, and tells whether it wrote. The write goes through the same transport, with an empty
+/// read buffer.
+pub async fn set_aldo1<E>(
+    transport: &mut impl AsyncFnMut(u8, &[u8], &mut [u8]) -> Result<(), E>,
+    on: bool,
+) -> Result<bool, Error<E>> {
+    const REGISTER: u8 = 0x90;
+    let current = read_register(transport, REGISTER).await?;
+    let wanted = (current & !1) | u8::from(on);
+    if wanted == current {
+        return Ok(false);
+    }
+    transport(ADDRESS, &[REGISTER, wanted], &mut [])
+        .await
+        .map_err(|source| Error::Write {
+            register: REGISTER,
+            source,
+        })?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -158,6 +208,8 @@ mod tests {
             charge_stage: ChargeStage::ConstantVoltage,
             aldo1_enabled: true,
             aldo1_setpoint_mv: Some(3300),
+            usb_present: false,
+            flow: Flow::Standby,
         };
         assert_eq!(
             sample.to_string(),
@@ -208,7 +260,9 @@ mod tests {
                 battery_percent: None,
                 charge_stage: ChargeStage::Stopped,
                 aldo1_enabled: false,
-                aldo1_setpoint_mv: Some(3300)
+                aldo1_setpoint_mv: Some(3300),
+                usb_present: false,
+                flow: Flow::Standby
             }
         );
     }
@@ -316,7 +370,9 @@ mod tests {
                     battery_percent: Some(73),
                     charge_stage: stage,
                     aldo1_enabled: true,
-                    aldo1_setpoint_mv: Some(3300)
+                    aldo1_setpoint_mv: Some(3300),
+                    usb_present: false,
+                    flow: Flow::Unknown
                 }
             );
         }
@@ -328,5 +384,96 @@ mod tests {
                 mv
             );
         }
+    }
+
+    #[test]
+    fn status_decodes_usb_and_flow() {
+        let value = read_sample(&[
+            (0, Ok(0x28)),
+            (0xa4, Ok(50)),
+            (1, Ok(0x23)),
+            (0x90, Ok(0)),
+            (0x92, Ok(28)),
+        ])
+        .unwrap();
+        assert!(value.usb_present);
+        assert_eq!(value.battery_percent, Some(50));
+        assert_eq!(value.flow, Flow::Charging);
+        assert_eq!(value.charge_stage, ChargeStage::ConstantVoltage);
+
+        let value = read_sample(&[
+            (0, Ok(0x08)),
+            (0xa4, Ok(50)),
+            (1, Ok(0x45)),
+            (0x90, Ok(0)),
+            (0x92, Ok(28)),
+        ])
+        .unwrap();
+        assert!(!value.usb_present);
+        assert_eq!(value.flow, Flow::Discharging);
+        assert_eq!(value.charge_stage, ChargeStage::Stopped);
+    }
+
+    #[test]
+    fn flow_codes() {
+        for (bits, flow) in [
+            (0x00, Flow::Standby),
+            (0x20, Flow::Charging),
+            (0x40, Flow::Discharging),
+            (0x60, Flow::Unknown),
+        ] {
+            assert_eq!(Flow::from_status(bits | 0x1f), flow);
+        }
+    }
+
+    /// Runs `set_aldo1` on a transport that serves `read` for register 0x90 and records the write.
+    fn run_aldo1(
+        initial: u8,
+        on: bool,
+        write_fault: Option<Fault>,
+    ) -> (Result<bool, Error<Fault>>, Option<[u8; 2]>) {
+        let mut written = None;
+        let result = ready(set_aldo1(
+            &mut async |addr, write: &[u8], read: &mut [u8]| {
+                assert_eq!(addr, 0x34);
+                if read.is_empty() {
+                    written = Some([write[0], write[1]]);
+                    return write_fault.map_or(Ok(()), Err);
+                }
+                assert_eq!(write, [0x90]);
+                read[0] = initial;
+                Ok(())
+            },
+            on,
+        ));
+        (result, written)
+    }
+
+    #[test]
+    fn aldo1_off_keeps_other_bits() {
+        assert_eq!(run_aldo1(0xbf, false, None), (Ok(true), Some([0x90, 0xbe])));
+    }
+
+    #[test]
+    fn aldo1_on_keeps_other_bits() {
+        assert_eq!(run_aldo1(0x80, true, None), (Ok(true), Some([0x90, 0x81])));
+    }
+
+    #[test]
+    fn aldo1_unchanged_writes_nothing() {
+        assert_eq!(run_aldo1(0x01, true, None), (Ok(false), None));
+        assert_eq!(run_aldo1(0x80, false, None), (Ok(false), None));
+    }
+
+    #[test]
+    fn aldo1_write_fault_is_reported() {
+        let (result, _) = run_aldo1(0x01, false, Some(Fault::Nack));
+        assert_eq!(
+            result,
+            Err(Error::Write {
+                register: 0x90,
+                source: Fault::Nack
+            })
+        );
     }
 }
