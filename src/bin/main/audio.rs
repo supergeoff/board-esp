@@ -345,10 +345,6 @@ fn publish(state: State) {
     MIC_STATE.lock(|cell| cell.set((Some(state), false)));
 }
 
-pub fn mic_status() -> i32 {
-    MIC_STATE.lock(|cell| cell.get().0.map_or(0, |state| state as i32 + 1))
-}
-
 pub fn mic_state() -> Option<State> {
     MIC_STATE.lock(|cell| cell.get().0)
 }

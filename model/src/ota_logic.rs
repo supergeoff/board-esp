@@ -1,7 +1,8 @@
 //! Decisions of the OTA updater: what the firmware reports at boot, the verdict of its self-test,
 //! the check of an ESP image header, the version of an image, and the byte counter of a download.
 //!
-//! This file uses `core` only, so `rustc --test` runs its tests on the Mac. `ota.rs` uses it.
+//! This file uses `core` only, so `cargo test` in `model/` runs its tests on the Mac. The firmware's `ota.rs` uses it through
+//! the `board-model` crate.
 
 use crate::digits::version_triplet;
 

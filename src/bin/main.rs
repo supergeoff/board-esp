@@ -4,15 +4,8 @@
 
 extern crate alloc;
 
-use alloc::{
-    boxed::Box,
-    format,
-    rc::Rc,
-    string::{String, ToString},
-    vec::Vec,
-};
+use alloc::{boxed::Box, rc::Rc, string::ToString};
 use core::{
-    cell::RefCell,
     sync::atomic::{AtomicU32, Ordering},
     time::Duration,
 };
@@ -51,16 +44,15 @@ use esp_rtos::{
     thread::{Stack, ThreadSpawner},
 };
 use log::{error, info};
-use power_logic::{IdleTimer, battery_text};
 use qmi8658::{
     DeviceAddress, Qmi8658Async,
     config::{AccelConfig, GyroConfig},
     registers::{AccelOdr, AccelRange, GyroRange, LpfMode, Odr, WHO_AM_I_VALUE},
 };
 use slint::{
-    ComponentHandle, LogicalPosition, ModelRc, PhysicalSize, SharedString, VecModel, Window,
+    ComponentHandle, PhysicalSize,
     platform::{
-        Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent,
+        Platform, PlatformError, WindowAdapter,
         software_renderer::{MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel},
     },
 };
@@ -68,6 +60,7 @@ use slint::{
 use static_cell::{ConstStaticCell, StaticCell};
 
 use board_model::{
+    app::{App, Inputs, Step},
     ble_logic,
     board::{Key, TiltSample},
     button, clock, credentials, digits, mic, networks, ota_logic, persist_logic, power_logic,
@@ -88,6 +81,8 @@ mod files;
 mod frame_stats;
 #[path = "main/framebuffer.rs"]
 mod framebuffer;
+#[path = "main/hardware.rs"]
+mod hardware;
 #[path = "main/http.rs"]
 mod http;
 #[path = "main/https.rs"]
@@ -111,18 +106,11 @@ mod soak;
 mod store;
 
 use button::{Button, Transition};
-use credentials::{Credentials, Entry};
 use frame_stats::FrameStats;
 use framebuffer::{FRAME_HEIGHT, FRAME_WIDTH, FRAMEBUFFER_PIXELS};
-use net::{Command, Failure, Status};
-use networks::{Auth, MAX_NETWORKS, Network};
-use ota::{BootInfo, UpdateStatus};
-use persist::{ReplayNotice, StorageState};
-use release::Version;
-use soak_logic::{Soak, Verdict};
+use hardware::Hardware;
 
 esp_bootloader_esp_idf::esp_app_desc!();
-slint::include_modules!();
 
 type Bus = I2c<'static, esp_hal::Async>;
 type Device = I2cDevice<'static, CriticalSectionRawMutex, Bus>;
@@ -587,30 +575,6 @@ async fn read_touch(device: Device, reset: Output<'static>, mut irq: Input<'stat
     join(watch_irq, read_reports).await;
 }
 
-fn dispatch_touch(window: &Window, event: touch::Event) -> Result<(), PlatformError> {
-    let position = |x, y| LogicalPosition::new(f32::from(x), f32::from(y));
-    let button = PointerEventButton::Left;
-    let pointer_event = match event {
-        touch::Event::Press(x, y) => WindowEvent::PointerPressed {
-            position: position(x, y),
-            button,
-        },
-        touch::Event::Move(x, y) => WindowEvent::PointerMoved {
-            position: position(x, y),
-        },
-        touch::Event::Release(x, y) => WindowEvent::PointerReleased {
-            position: position(x, y),
-            button,
-        },
-        touch::Event::Cancel => WindowEvent::PointerExited,
-    };
-    window.dispatch_event_with_result(pointer_event)?;
-    if matches!(event, touch::Event::Release(..)) {
-        window.dispatch_event_with_result(WindowEvent::PointerExited)?;
-    }
-    Ok(())
-}
-
 fn init_display(
     spi: SpiDma<'static, Blocking>,
     reset: GPIO1<'static>,
@@ -626,114 +590,6 @@ fn init_display(
         .init()
         .map_err(|err| error!("CO5300: panel initialization failed: {err:?}"))?;
     Ok(display)
-}
-
-/// Handles the queued touch events and tells whether there was one.
-fn drain_touch_events(ui: &Phase3) -> bool {
-    let mut seen = false;
-    for _ in 0..TOUCH_QUEUE_DEPTH {
-        let Ok(event) = TOUCH_EVENTS.try_receive() else {
-            break;
-        };
-        seen = true;
-        match event {
-            touch::Event::Press(x, y) | touch::Event::Move(x, y) => {
-                ui.set_touch_x(f32::from(x));
-                ui.set_touch_y(f32::from(y));
-                ui.set_touch_active(true);
-            }
-            touch::Event::Release(..) | touch::Event::Cancel => ui.set_touch_active(false),
-        }
-        if let Err(err) = dispatch_touch(ui.window(), event) {
-            error!("Slint: pointer dispatch failed: {err}");
-        }
-    }
-    seen
-}
-
-fn drain_imu(ui: &Phase3, position: &mut [f32; 2]) {
-    if let Some(sample) = TILT.try_take() {
-        *position = tilt::disk_step(*position, sample.accel_g, sample.bias_g);
-        ui.set_disk_x(position[0]);
-        ui.set_disk_y(position[1]);
-    }
-}
-
-/// Handles the queued button events and tells whether there was one.
-fn drain_button_events(ui: &Phase3) -> bool {
-    let mut seen = false;
-    for _ in 0..BUTTON_QUEUE_DEPTH {
-        let Ok(key) = BUTTON_EVENTS.try_receive() else {
-            break;
-        };
-        seen = true;
-        match key {
-            Key::Boot => ui.set_boot_count(ui.get_boot_count().saturating_add(1)),
-            Key::Pwr => ui.set_pwr_count(ui.get_pwr_count().saturating_add(1)),
-        }
-        volume::set(tone::adjust(volume::get(), matches!(key, Key::Pwr)));
-    }
-    seen
-}
-
-/// Handles the button and touch events and the volume, and tells whether the user did something.
-/// A finger held on the screen counts, even without new events.
-#[inline(never)]
-fn drain_inputs(ui: &Phase3) -> bool {
-    let mut active = drain_button_events(ui);
-    apply_volume(ui);
-    active |= drain_touch_events(ui);
-    active | ui.get_touch_active()
-}
-
-/// The idle delay. It lives here and not in `run_slint`, whose stack frame is near its limit.
-static IDLE: embassy_sync::blocking_mutex::Mutex<
-    CriticalSectionRawMutex,
-    core::cell::Cell<IdleTimer>,
-> = embassy_sync::blocking_mutex::Mutex::new(core::cell::Cell::new(IdleTimer::new()));
-
-/// Counts the idle time and asks for a sleep when it ends.
-#[inline(never)]
-fn auto_sleep(active: bool) {
-    let blocked = power::current_blocker().is_some();
-    let now_ms = Instant::now().as_millis();
-    let expired = IDLE.lock(|cell| {
-        let mut idle = cell.get();
-        let expired = idle.step(now_ms, active, blocked, power::on_battery());
-        cell.set(idle);
-        expired
-    });
-    if expired && !power::requested() {
-        // A refusal is silent: the blocker was checked just above.
-        let _ = power::request_automatic();
-    }
-}
-
-/// Writes the battery line when the gauge reading changed.
-#[inline(never)]
-fn show_battery(ui: &Phase3) {
-    if let Some(battery) = power::take_battery_change() {
-        ui.set_battery_text(battery_text(battery).as_str().into());
-    }
-}
-
-/// Applies the last volume change, whether a button or the BLE link made it, to the audio and to
-/// the screen.
-fn apply_volume(ui: &Phase3) {
-    if let Some(level) = volume::take_change() {
-        audio::set_volume(level);
-        ui.set_volume(i32::from(level));
-    }
-}
-
-/// Shows the BLE state on the screen when it changes. `shown` holds the code of the state that the
-/// screen shows, or `None` before the first one.
-fn show_ble_status(ui: &Phase3, shown: &mut Option<u8>) {
-    let status = ble::status();
-    if *shown != Some(status.code()) {
-        ui.set_ble_text(status.text().into());
-        *shown = Some(status.code());
-    }
 }
 
 // C4 of the diagnostic campaign: sends the framebuffer as it is, without rendering it.
@@ -755,775 +611,10 @@ fn resend_frame(display: &mut Co5300<'_>, framebuffer: &[Rgb565Pixel]) {
     nlms::TRANSFERS.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Screens of the Wi-Fi menu, numbered as the `screen` property of `Phase3`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Screen {
-    Main = 0,
-    List = 1,
-    Password = 2,
-    Update = 3,
-    Soak = 4,
-}
-
-/// What the status line shows: the Paris time, or a text.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Line {
-    Time(u64),
-    Text(&'static str),
-}
-
-impl Line {
-    fn text(self) -> SharedString {
-        match self {
-            Line::Time(unix) => {
-                let hms = clock::paris_hms(unix);
-                SharedString::from(core::str::from_utf8(&hms).unwrap_or("--:--:--"))
-            }
-            Line::Text(text) => SharedString::from(text),
-        }
-    }
-}
-
-const SCANNING: &str = "Recherche…";
-const CONNECTING: &str = "Connexion…";
-const BUSY_TEXT: &str = "Occupé, réessayer";
-const UNSUPPORTED: &str = "Réseau non pris en charge";
-const AUTH_REFUSED: &str = "Mot de passe refusé";
-const DHCP_FAILED: &str = "Échec de connexion";
-const RADIO_FAILED: &str = "Wi-Fi indisponible";
-/// Characters of the password shown in the field: the last ones typed. The field is 202 px wide,
-/// and the widest printable ASCII glyph (W) is 19.7 px in 20 px Inter: 10 fit, 14 would elide.
-const FIELD_CHARS: usize = 10;
-/// Wait before the screen trusts a failure it reads without having seen `Connecting`. An attempt
-/// that fails at once can end between two frames, so the screen may never read `Connecting`.
-const SETTLE: embassy_time::Duration = embassy_time::Duration::from_secs(1);
-
-/// Text of the status line for a radio status. The Paris time replaces the text once it is known.
-fn status_line(status: Status, now: Option<u64>) -> Line {
-    match status {
-        Status::Unconfigured => Line::Text("Wi-Fi non configuré"),
-        Status::Connecting => Line::Text("Connexion Wi-Fi"),
-        Status::Fetching => Line::Text("Requête HTTPS"),
-        Status::Ready | Status::Failed(Failure::Time) => match now {
-            Some(unix) => Line::Time(unix),
-            None => Line::Text("Heure indisponible"),
-        },
-        Status::Failed(Failure::Radio) => Line::Text(RADIO_FAILED),
-        Status::Failed(Failure::Auth) => Line::Text(AUTH_REFUSED),
-        Status::Failed(Failure::Dhcp) => Line::Text(DHCP_FAILED),
-    }
-}
-
-/// Signal bars of a network, from its RSSI in dBm.
-fn signal_bars(rssi: i8) -> i32 {
-    if rssi >= -55 {
-        4
-    } else if rssi >= -67 {
-        3
-    } else if rssi >= -78 {
-        2
-    } else {
-        1
-    }
-}
-
-/// SSID as text. Bytes that are not UTF-8 show as the replacement character.
-fn ssid_text(network: &Network) -> SharedString {
-    SharedString::from(&*String::from_utf8_lossy(network.ssid()))
-}
-
-/// A connection requested from the password screen.
-#[derive(Clone, Copy)]
-struct Attempt {
-    started: Instant,
-    /// The status `Connecting` has been read at least once, so the statuses after it are its own.
-    connecting: bool,
-}
-
-/// What the update screen and the banner show. It is read from the update and the boot each frame,
-/// and the screen is written only when it changes.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct UpdateView {
-    status: UpdateStatus,
-    boot: BootInfo,
-    available: Option<Version>,
-    /// The running image waits for its self-test, so « Installer » stays off.
-    pending: bool,
-}
-
-impl UpdateView {
-    fn now() -> UpdateView {
-        UpdateView {
-            status: ota::status(),
-            boot: ota::boot_info(),
-            available: net::available(),
-            pending: ota::awaiting_verdict(),
-        }
-    }
-
-    /// Banner of the main screen, under the status line. Empty when no newer release exists.
-    fn banner(&self) -> String {
-        self.available
-            .map(|version| format!("Version {version} disponible"))
-            .unwrap_or_default()
-    }
-
-    fn version_line(&self) -> String {
-        let slot = match self.boot.slot {
-            1 => "ota_1",
-            _ => "ota_0",
-        };
-        format!("Version {} ({slot})", self.boot.version)
-    }
-
-    /// Stage of the update, without the version that an available release carries.
-    fn state(&self) -> ota_logic::UpdateState {
-        match self.status {
-            UpdateStatus::Idle => ota_logic::UpdateState::Idle,
-            UpdateStatus::Checking => ota_logic::UpdateState::Checking,
-            UpdateStatus::UpToDate => ota_logic::UpdateState::UpToDate,
-            UpdateStatus::Available(_) => ota_logic::UpdateState::Available,
-            UpdateStatus::Downloading(percent) => ota_logic::UpdateState::Downloading(percent),
-            UpdateStatus::Verifying => ota_logic::UpdateState::Verifying,
-            UpdateStatus::Restarting => ota_logic::UpdateState::Restarting,
-            UpdateStatus::Failed(failure) => ota_logic::UpdateState::Failed(failure),
-            UpdateStatus::Rejected(version) => {
-                ota_logic::UpdateState::Rejected((version.major, version.minor, version.patch))
-            }
-        }
-    }
-
-    /// Text of the « Dernière version » line.
-    fn latest_line(&self) -> ota_logic::Text {
-        let latest = self
-            .available
-            .map(|version| (version.major, version.minor, version.patch));
-        ota_logic::latest_line(latest, self.state())
-    }
-
-    /// Progress of the update, or the failure of its last step. The flag tells a failure.
-    fn progress_line(&self) -> (ota_logic::Text, bool) {
-        ota_logic::progress_line(self.state())
-    }
-
-    /// « Installer » is enabled when a newer release exists, no step of the update runs, and the
-    /// running image is not waiting for its self-test.
-    fn installable(&self) -> bool {
-        ota_logic::installable(self.available.is_some(), self.state(), self.pending)
-    }
-}
-
-/// Wi-Fi menu. The callbacks change this state. `update`, called once per frame, takes the radio
-/// results and writes the changes to the Slint properties, so only the loop writes them.
-///
-/// Credentials typed here stay in `entry` until `net::request` takes a copy. Nothing logs them.
-struct WifiScreen {
-    screen: Screen,
-    /// Networks of the last scan. Only the first `count` entries are valid.
-    scanned: [Network; MAX_NETWORKS],
-    count: usize,
-    scanning: bool,
-    /// Network picked for the password screen.
-    chosen: Option<Network>,
-    entry: Entry,
-    shown: bool,
-    /// Error of the last action. It replaces the notice while it is set.
-    error: &'static str,
-    /// Status of the update when its last command was refused. The refusal replaces the progress
-    /// line while the update keeps this status.
-    refused: Option<UpdateStatus>,
-    /// Connection requested from the password screen, until its result is known.
-    attempt: Option<Attempt>,
-    /// Set by a change of the fields above, so that `update` writes them once.
-    dirty: bool,
-    line: Option<Line>,
-    /// The update view that the screen shows, to write it again only when it changes.
-    update_seen: Option<UpdateView>,
-    /// Refusal of the last soak start or sleep request, shown on the update screen. Empty after an
-    /// accepted one.
-    action_notice: &'static str,
-}
-
-impl WifiScreen {
-    fn new() -> WifiScreen {
-        WifiScreen {
-            screen: Screen::Main,
-            action_notice: "",
-            // Placeholder for `take_scan`, which overwrites the first `count` entries.
-            scanned: [Network::new(b"-", 0, Auth::Open).expect("a one-byte SSID is valid");
-                MAX_NETWORKS],
-            count: 0,
-            scanning: false,
-            chosen: None,
-            entry: Entry::new(),
-            shown: false,
-            error: "",
-            refused: None,
-            attempt: None,
-            dirty: true,
-            line: None,
-            update_seen: None,
-        }
-    }
-
-    /// Keys reach the password only while no connection runs.
-    fn typing(&self) -> bool {
-        self.screen == Screen::Password && self.attempt.is_none()
-    }
-
-    /// The status line was tapped.
-    fn open_list(&mut self) {
-        if self.screen == Screen::Main {
-            self.screen = Screen::List;
-            self.scan();
-        }
-    }
-
-    /// The « Actualiser » button.
-    fn rescan(&mut self) {
-        if self.screen == Screen::List {
-            self.scan();
-        }
-    }
-
-    fn scan(&mut self) {
-        self.scanning = net::request(Command::Scan);
-        self.error = if self.scanning { "" } else { BUSY_TEXT };
-        self.dirty = true;
-    }
-
-    /// A tap on a network row. An open network connects at once, a protected one opens the
-    /// password screen, and a network the radio cannot join only shows a message.
-    fn pick(&mut self, index: usize) {
-        if self.screen != Screen::List || index >= self.count {
-            return;
-        }
-        let network = self.scanned[index];
-        self.error = "";
-        match network.auth {
-            Auth::Open => {
-                let accepted = Credentials::new(network.ssid(), b"").is_some_and(|credentials| {
-                    net::request(Command::Connect(credentials, Auth::Open))
-                });
-                if accepted {
-                    // The status line shows the attempt, and its failure too.
-                    self.screen = Screen::Main;
-                } else {
-                    self.error = BUSY_TEXT;
-                }
-            }
-            Auth::Wpa2 | Auth::Wpa2Wpa3 => {
-                self.chosen = Some(network);
-                self.entry.clear();
-                self.shown = false;
-                self.screen = Screen::Password;
-            }
-            Auth::Wpa3 | Auth::Unsupported => self.error = UNSUPPORTED,
-        }
-        self.dirty = true;
-    }
-
-    /// One character of the on-screen keyboard. Only printable ASCII is kept.
-    fn key(&mut self, text: &str) {
-        if !self.typing() {
-            return;
-        }
-        let byte = text.chars().next().and_then(|c| u8::try_from(c).ok());
-        if let Some(byte) = byte
-            && self.entry.push(byte)
-        {
-            self.error = "";
-            self.dirty = true;
-        }
-    }
-
-    fn erase(&mut self) {
-        if self.typing() {
-            self.entry.pop();
-            self.error = "";
-            self.dirty = true;
-        }
-    }
-
-    fn toggle_shown(&mut self) {
-        if self.screen == Screen::Password {
-            self.shown = !self.shown;
-            self.dirty = true;
-        }
-    }
-
-    /// « Connecter ». A refused request keeps the screen and the typed text.
-    fn connect(&mut self) {
-        if !self.typing() || !self.entry.can_connect(true) {
-            return;
-        }
-        let Some(network) = self.chosen else {
-            return;
-        };
-        let Some(credentials) = Credentials::new(network.ssid(), self.entry.as_bytes()) else {
-            return;
-        };
-        if net::request(Command::Connect(credentials, network.auth)) {
-            self.attempt = Some(Attempt {
-                started: Instant::now(),
-                connecting: false,
-            });
-            self.error = "";
-        } else {
-            self.error = BUSY_TEXT;
-        }
-        self.dirty = true;
-    }
-
-    /// « Retour » on the list, « Annuler » on the password screen, « Retour » on the update screen.
-    /// Nothing on the main screen. « Annuler » works during an attempt too: the attempt is no longer
-    /// followed here, and the status line shows its outcome.
-    fn cancel(&mut self) {
-        match self.screen {
-            Screen::List => self.screen = Screen::Main,
-            Screen::Password => {
-                self.entry.clear();
-                self.shown = false;
-                self.attempt = None;
-                self.screen = Screen::Main;
-            }
-            Screen::Update => {
-                self.screen = Screen::List;
-                self.refused = None;
-            }
-            Screen::Main | Screen::Soak => return,
-        }
-        self.error = "";
-        self.dirty = true;
-    }
-
-    /// « Oublier » erases the saved network. The status line then shows « Wi-Fi non configuré ».
-    fn forget(&mut self) {
-        if self.screen == Screen::List {
-            self.error = if net::request(Command::Forget) {
-                ""
-            } else {
-                BUSY_TEXT
-            };
-            self.dirty = true;
-        }
-    }
-
-    /// « Mise à jour » on the list: opens the update screen.
-    fn open_update(&mut self) {
-        if self.screen == Screen::List {
-            self.screen = Screen::Update;
-            self.error = "";
-            self.refused = None;
-            self.action_notice = "";
-            self.dirty = true;
-        }
-    }
-
-    /// « Rechercher » and « Installer » on the update screen.
-    fn check_update(&mut self) {
-        self.update_request(Command::CheckUpdate);
-    }
-
-    fn install(&mut self) {
-        self.update_request(Command::Install);
-    }
-
-    /// Sends an update command. A refusal before the network time is known gives the failure that
-    /// the update reports for the same case, and a refusal while the radio is busy gives « Occupé ».
-    /// The refusal keeps the status that the update has at that moment, see `write`.
-    fn update_request(&mut self, command: Command) {
-        if self.screen != Screen::Update {
-            return;
-        }
-        self.error = "";
-        self.refused = None;
-        if !net::request(command) {
-            self.error = if net::status() == Status::Ready {
-                BUSY_TEXT
-            } else {
-                ota_logic::failure_text(ota_logic::UpdateFailure::NotReady)
-            };
-            self.refused = Some(ota::status());
-        }
-        self.dirty = true;
-    }
-
-    /// « Retour » on the update screen: back to the list.
-    fn close_update(&mut self) {
-        if self.screen == Screen::Update {
-            self.cancel();
-        }
-    }
-
-    /// « Essai 10 min » on the update screen. A refusal keeps the screen and shows its text, a start
-    /// opens the soak screen.
-    fn soak_start(&mut self) {
-        if self.screen != Screen::Update {
-            return;
-        }
-        match soak::start() {
-            Ok(()) => {
-                self.action_notice = "";
-                self.screen = Screen::Soak;
-            }
-            Err(refusal) => self.action_notice = refusal.text(),
-        }
-        self.dirty = true;
-    }
-
-    /// Shows `text` in the action notice of the update screen.
-    fn show_notice(&mut self, text: &'static str) {
-        self.action_notice = text;
-        self.dirty = true;
-    }
-
-    /// « Veille » on the update screen: asks for a deep sleep.
-    fn sleep(&mut self) {
-        if self.screen != Screen::Update {
-            return;
-        }
-        self.action_notice = match power::request() {
-            Ok(()) => "",
-            Err(blocker) => blocker.text(),
-        };
-        self.dirty = true;
-    }
-
-    /// « Arrêter » on the soak screen while the test runs.
-    fn soak_stop(&mut self) {
-        if self.screen == Screen::Soak {
-            soak::stop();
-        }
-    }
-
-    /// « Fermer » on the soak screen once the test has an outcome: back to the update screen.
-    fn soak_close(&mut self) {
-        if self.screen == Screen::Soak {
-            soak::clear();
-            self.screen = Screen::Update;
-            self.dirty = true;
-        }
-    }
-
-    /// Called once per frame: takes the scan result, follows the attempt, then writes the changes.
-    fn update(&mut self, ui: &Phase3) {
-        if let Some(count) = net::take_scan(&mut self.scanned) {
-            self.count = count;
-            self.scanning = false;
-            self.dirty = true;
-            // The list model changes only with a scan result, not with each frame of an update.
-            ui.set_networks(self.rows());
-        }
-        let status = net::status();
-        self.settle(status);
-        let line = status_line(status, https_time::now_unix());
-        if self.line != Some(line) {
-            self.line = Some(line);
-            ui.set_status_text(line.text());
-        }
-        let view = UpdateView::now();
-        if self.dirty || self.update_seen != Some(view) {
-            self.dirty = false;
-            self.update_seen = Some(view);
-            self.write(ui, view);
-        }
-    }
-
-    /// Follows the attempt from the password screen. Its result is a status read after `Connecting`:
-    /// `Fetching` or `Ready` means the link has an address, and a failure means the attempt failed.
-    /// A failure is also taken once `SETTLE` has passed without `Connecting`.
-    fn settle(&mut self, status: Status) {
-        let Some(attempt) = self.attempt.as_mut() else {
-            return;
-        };
-        if status == Status::Connecting {
-            attempt.connecting = true;
-        }
-        let settled = attempt.connecting || attempt.started.elapsed() >= SETTLE;
-        let outcome = match status {
-            Status::Fetching | Status::Ready | Status::Failed(Failure::Time)
-                if attempt.connecting =>
-            {
-                Ok(())
-            }
-            Status::Failed(Failure::Auth) if settled => Err(AUTH_REFUSED),
-            Status::Failed(Failure::Dhcp) if settled => Err(DHCP_FAILED),
-            Status::Failed(Failure::Radio) if settled => Err(RADIO_FAILED),
-            _ => return,
-        };
-        self.attempt = None;
-        self.dirty = true;
-        match outcome {
-            Ok(()) => {
-                // The typed network is saved now, so the screen closes.
-                self.entry.clear();
-                self.shown = false;
-                self.screen = Screen::Main;
-                self.error = "";
-            }
-            Err(text) => self.error = text,
-        }
-    }
-
-    fn write(&self, ui: &Phase3, view: UpdateView) {
-        ui.set_screen(self.screen as i32);
-        ui.set_network_name(self.chosen.as_ref().map(ssid_text).unwrap_or_default());
-        ui.set_notice_text(self.notice().into());
-        ui.set_error_text(self.error.into());
-        ui.set_password_text(self.password_text());
-        ui.set_password_shown(self.shown);
-        ui.set_connect_enabled(self.entry.can_connect(true));
-        ui.set_update_banner(view.banner().into());
-        ui.set_update_version(view.version_line().into());
-        ui.set_update_latest(view.latest_line().as_str().into());
-        let (progress, failed): (SharedString, bool) = if self.refusal_shown(view) {
-            (self.error.into(), true)
-        } else {
-            let (line, failed) = view.progress_line();
-            (line.as_str().into(), failed)
-        };
-        ui.set_update_progress(progress);
-        ui.set_update_failed(failed);
-        let notice = if view.boot.rolled_back {
-            "Dernière installation annulée"
-        } else {
-            ""
-        };
-        ui.set_update_notice(notice.into());
-        ui.set_install_enabled(view.installable() && !soak_running());
-        ui.set_action_notice(self.action_notice.into());
-    }
-
-    /// True while the refusal of the last update command is the progress text. It holds until the
-    /// update leaves the status that it had when the command was refused.
-    fn refusal_shown(&self, view: UpdateView) -> bool {
-        !self.error.is_empty() && self.refused == Some(view.status)
-    }
-
-    fn rows(&self) -> ModelRc<WifiRow> {
-        let rows: Vec<WifiRow> = self.scanned[..self.count]
-            .iter()
-            .map(|network| WifiRow {
-                name: ssid_text(network),
-                bars: signal_bars(network.rssi),
-                locked: network.auth != Auth::Open,
-            })
-            .collect();
-        ModelRc::new(VecModel::from(rows))
-    }
-
-    /// Notice under the title: the scan or the connection in progress.
-    fn notice(&self) -> &'static str {
-        match self.screen {
-            Screen::List if self.scanning => SCANNING,
-            Screen::Password if self.attempt.is_some() => CONNECTING,
-            _ => "",
-        }
-    }
-
-    /// The last characters typed, as dots unless the password is shown.
-    fn password_text(&self) -> SharedString {
-        let typed = self.entry.as_bytes();
-        let visible = &typed[typed.len().saturating_sub(FIELD_CHARS)..];
-        if self.shown {
-            SharedString::from(core::str::from_utf8(visible).unwrap_or(""))
-        } else {
-            SharedString::from("●".repeat(visible.len()).as_str())
-        }
-    }
-}
-
-/// Builds the Wi-Fi menu on its own, so that the value is not a local of the async `run_slint`.
-fn new_wifi_screen() -> Rc<RefCell<WifiScreen>> {
-    Rc::new(RefCell::new(WifiScreen::new()))
-}
-
-/// Connects the callbacks of the Wi-Fi menu. Outside `run_slint`, so that its frame stays small.
-fn wire_wifi(ui: &Phase3, wifi: &Rc<RefCell<WifiScreen>>) {
-    let state = wifi.clone();
-    ui.on_open_wifi(move || state.borrow_mut().open_list());
-    let state = wifi.clone();
-    ui.on_rescan(move || state.borrow_mut().rescan());
-    let state = wifi.clone();
-    ui.on_pick(move |index| state.borrow_mut().pick(index as usize));
-    let state = wifi.clone();
-    ui.on_key(move |text| state.borrow_mut().key(&text));
-    let state = wifi.clone();
-    ui.on_erase(move || state.borrow_mut().erase());
-    let state = wifi.clone();
-    ui.on_toggle_shown(move || state.borrow_mut().toggle_shown());
-    let state = wifi.clone();
-    ui.on_connect(move || state.borrow_mut().connect());
-    let state = wifi.clone();
-    ui.on_cancel(move || state.borrow_mut().cancel());
-    let state = wifi.clone();
-    ui.on_forget(move || state.borrow_mut().forget());
-    let state = wifi.clone();
-    ui.on_open_update(move || state.borrow_mut().open_update());
-    let state = wifi.clone();
-    ui.on_check_update(move || state.borrow_mut().check_update());
-    let state = wifi.clone();
-    ui.on_install(move || state.borrow_mut().install());
-    let state = wifi.clone();
-    ui.on_close_update(move || state.borrow_mut().close_update());
-    let state = wifi.clone();
-    ui.on_soak_start(move || state.borrow_mut().soak_start());
-    let state = wifi.clone();
-    ui.on_soak_stop(move || state.borrow_mut().soak_stop());
-    let state = wifi.clone();
-    ui.on_soak_close(move || state.borrow_mut().soak_close());
-    let state = wifi.clone();
-    ui.on_sleep(move || state.borrow_mut().sleep());
-}
-
-/// Whether a soak test runs now. It holds the install off, since an update cannot run during a test.
-fn soak_running() -> bool {
-    soak::snapshot().is_some_and(|(soak, now)| soak.verdict(now) == Verdict::Running)
-}
-
-/// Title of the soak screen: the time left while the test runs, else its outcome.
-fn soak_title(soak: &Soak, now: u64) -> String {
-    match soak.verdict(now) {
-        Verdict::Running => {
-            let seconds = soak.remaining_ms(now) / 1000;
-            format!("Essai : {}:{:02}", seconds / 60, seconds % 60)
-        }
-        Verdict::Passed => "Essai réussi".to_string(),
-        Verdict::Failed => "Essai échoué".to_string(),
-        Verdict::Interrupted => "Essai interrompu".to_string(),
-    }
-}
-
-/// The six lines of the soak screen, one per source, joined with newlines.
-fn soak_lines(soak: &Soak) -> String {
-    let c = &soak.counters;
-    let fps = match soak.min_fps {
-        Some(fps) => format!("{fps:.1}"),
-        None => "—".to_string(),
-    };
-    [
-        format!("Wi-Fi : {} perte", c.wifi_losses),
-        format!(
-            "HTTPS : {} ok, {} échec, {} sautée",
-            c.https_ok, c.https_failed, c.https_skipped
-        ),
-        format!("BLE : {} déconnexion", c.ble_drops),
-        format!(
-            "Audio : {} cycles, {} erreur",
-            c.audio_cycles, c.audio_errors
-        ),
-        format!(
-            "Mémoire libre min : {} / {} o",
-            soak::free_text(soak.min_free[0]),
-            soak::free_text(soak.min_free[1])
-        ),
-        format!("Images/s min : {fps}"),
-    ]
-    .join("\n")
-}
-
-/// What the soak screen last showed. The state and the verdict are compared first, so the texts
-/// are formatted only when one of them changes.
-#[derive(Clone, Copy, PartialEq)]
-struct SoakKey {
-    soak: Soak,
-    seconds_left: u64,
-    verdict: Verdict,
-}
-
-/// Last key written to the soak screen. A static rather than a local of `run_slint`, whose future
-/// would otherwise cross the `large_stack_frames` limit.
-static SOAK_SHOWN: embassy_sync::blocking_mutex::Mutex<
-    CriticalSectionRawMutex,
-    core::cell::Cell<Option<SoakKey>>,
-> = embassy_sync::blocking_mutex::Mutex::new(core::cell::Cell::new(None));
-
-/// Writes the soak screen when the test or the screen changed. Called only on the soak screen.
-fn show_soak(ui: &Phase3) {
-    let Some((soak, now)) = soak::snapshot() else {
-        return;
-    };
-    let key = SoakKey {
-        soak,
-        seconds_left: soak.remaining_ms(now) / 1000,
-        verdict: soak.verdict(now),
-    };
-    if SOAK_SHOWN.lock(|shown| shown.get()) == Some(key) {
-        return;
-    }
-    ui.set_soak_title(soak_title(&soak, now).as_str().into());
-    ui.set_soak_lines(soak_lines(&soak).as_str().into());
-    ui.set_soak_running(key.verdict == Verdict::Running);
-    SOAK_SHOWN.lock(|shown| shown.set(Some(key)));
-}
-
-/// Last storage state and « Relire » notice written to the screen. The texts are formatted only when
-/// one of them changes. Statics rather than locals of `run_slint`, as `SOAK_SHOWN`.
-static STORAGE_SHOWN: embassy_sync::blocking_mutex::Mutex<
-    CriticalSectionRawMutex,
-    core::cell::Cell<Option<StorageState>>,
-> = embassy_sync::blocking_mutex::Mutex::new(core::cell::Cell::new(None));
-static NOTICE_SHOWN: embassy_sync::blocking_mutex::Mutex<
-    CriticalSectionRawMutex,
-    core::cell::Cell<ReplayNotice>,
-> = embassy_sync::blocking_mutex::Mutex::new(core::cell::Cell::new(ReplayNotice::None));
-
-/// Text of the storage line of the update screen. It is empty until the storage is checked.
-fn storage_text(state: StorageState) -> String {
-    match state {
-        StorageState::Pending => String::new(),
-        StorageState::Unavailable => "Stockage indisponible".to_string(),
-        StorageState::Ready {
-            used_kib, free_kib, ..
-        } => format!("Stockage : {used_kib} Kio occupés, {free_kib} Kio libres"),
-    }
-}
-
-/// Text of the notice under « Relire ».
-fn notice_text(notice: ReplayNotice) -> &'static str {
-    match notice {
-        ReplayNotice::None => "",
-        ReplayNotice::Unreadable => "Enregistrement illisible",
-        ReplayNotice::Unavailable => "Stockage indisponible",
-    }
-}
-
-/// Writes the storage line, and « Relire » with its notice, once per frame. « Relire » is enabled
-/// only for a saved clip, with the microphone idle, no soak test running, no replay already
-/// requested, and outside the `nlms` build. A notice stays while the microphone is idle, and a take
-/// or a replay that starts clears it.
-fn show_storage(ui: &Phase3) {
-    let state = persist::state();
-    if STORAGE_SHOWN.lock(|shown| shown.replace(Some(state))) != Some(state) {
-        ui.set_storage_line(storage_text(state).as_str().into());
-    }
-    let idle = audio::mic_state() == Some(mic::State::Idle);
-    let arrived = persist::take_notice();
-    let (previous, notice) = NOTICE_SHOWN.lock(|shown| {
-        let held = if idle {
-            shown.get()
-        } else {
-            ReplayNotice::None
-        };
-        let next = if arrived == ReplayNotice::None {
-            held
-        } else {
-            arrived
-        };
-        (shown.replace(next), next)
-    });
-    if previous != notice {
-        ui.set_replay_notice(notice_text(notice).into());
-    }
-    let enabled = !cfg!(feature = "nlms")
-        && idle
-        && !soak::active()
-        && !persist::replay_pending()
-        && matches!(state, StorageState::Ready { clip: true, .. });
-    if ui.get_replay_enabled() != enabled {
-        ui.set_replay_enabled(enabled);
-    }
+/// Builds the application on the heap, outside `run_slint`, so that its frame stays small.
+#[inline(never)]
+fn new_app() -> Result<Box<App<Hardware>>, PlatformError> {
+    App::new(Hardware, cfg!(feature = "nlms")).map(Box::new)
 }
 
 async fn run_slint(
@@ -1534,55 +625,27 @@ async fn run_slint(
     let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
     slint::platform::set_platform(Box::new(DisplayPlatform(window.clone())))
         .map_err(|err| err.to_string())?;
-    let ui = Phase3::new()?;
-    ui.set_volume(i32::from(volume::get()));
-    ui.set_nlms_mode(cfg!(feature = "nlms"));
-    ui.on_play(|level| audio::request(level as u8));
-    ui.on_mic_press(audio::press);
-    ui.on_mic_end(|released| {
-        if released {
-            audio::release();
-        } else {
-            audio::cancel();
-        }
-    });
-    ui.on_replay(|| {
-        persist::request_replay();
-    });
-    let wifi = new_wifi_screen();
-    wire_wifi(&ui, &wifi);
+    let app = new_app()?;
+    let ui = app.ui();
     window.set_size(PhysicalSize::new(
         u32::from(FRAME_WIDTH),
         u32::from(FRAME_HEIGHT),
     ));
     ui.show()?;
 
-    let mut disk_position = [0.0; 2];
     let mut stats = FrameStats::default();
     let mut window_start: Option<Instant> = None;
     let mut next_heartbeat = Instant::now();
-    let mut ble_shown: Option<u8> = None;
     loop {
-        match power::confirm_request() {
-            Some(Ok(())) => return Ok(()),
-            Some(Err(blocker)) => wifi.borrow_mut().show_notice(blocker.text()),
-            None => {}
+        let now_ms = Instant::now().as_millis();
+        let inputs = Inputs {
+            touch: &mut || TOUCH_EVENTS.try_receive().ok(),
+            key: &mut || BUTTON_EVENTS.try_receive().ok(),
+            tilt: TILT.try_take(),
+        };
+        if app.step(now_ms, inputs) == Step::Sleep {
+            return Ok(());
         }
-        slint::platform::update_timers_and_animations();
-        let active = drain_inputs(&ui);
-        auto_sleep(active);
-        show_battery(&ui);
-        show_ble_status(&ui, &mut ble_shown);
-        wifi.borrow_mut().update(&ui);
-        if ui.get_screen() == Screen::Soak as i32 {
-            show_soak(&ui);
-        }
-        let mic_state = audio::mic_status();
-        if ui.get_mic_state() != mic_state {
-            ui.set_mic_state(mic_state);
-        }
-        show_storage(&ui);
-        drain_imu(&ui, &mut disk_position);
         #[cfg(feature = "nlms")]
         ui.set_diag_progress(nlms::DIAG_PROGRESS.load(Ordering::Relaxed) as i32);
         #[cfg(feature = "nlms")]

@@ -1,0 +1,388 @@
+//! Tests of `App` over a fake board. This file is its own test process: the Slint platform is
+//! installed once, and the volume is a global that every test resets first.
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    rc::Rc,
+};
+
+use board_model::{
+    app::{App, Inputs, Step},
+    ble_logic::BleStatus,
+    board::{Board, BootInfo, Command, Key, ReplayNotice, StorageState, TiltSample, UpdateStatus},
+    mic,
+    net_state::{Failure, Status},
+    networks::{Auth, MAX_NETWORKS, Network},
+    power_logic::{Battery, Blocker},
+    release::Version,
+    soak_logic::{Refusal, Soak},
+    touch, volume,
+};
+use slint::{
+    ComponentHandle, PhysicalSize, PlatformError,
+    platform::{
+        Platform, WindowAdapter,
+        software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+    },
+};
+
+struct TestPlatform;
+
+impl Platform for TestPlatform {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        window.set_size(PhysicalSize::new(466, 466));
+        Ok(window)
+    }
+}
+
+thread_local! {
+    static INSTALLED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn install_platform() {
+    INSTALLED.with(|done| {
+        if !done.replace(true) {
+            slint::platform::set_platform(Box::new(TestPlatform)).expect("platform");
+        }
+    });
+}
+
+const V0_6_0: Version = Version {
+    major: 0,
+    minor: 6,
+    patch: 0,
+};
+
+struct State {
+    commands: RefCell<Vec<String>>,
+    accept: Cell<bool>,
+    status: Cell<Status>,
+    scan: RefCell<Option<Vec<Network>>>,
+    available: Cell<Option<Version>>,
+    update: Cell<UpdateStatus>,
+    on_battery: Cell<bool>,
+    blocker: Cell<Option<Blocker>>,
+    sleep_requested: Cell<bool>,
+    volumes: RefCell<Vec<u8>>,
+}
+
+#[derive(Clone)]
+struct Fake(Rc<State>);
+
+impl Fake {
+    fn new() -> Fake {
+        Fake(Rc::new(State {
+            commands: RefCell::new(Vec::new()),
+            accept: Cell::new(true),
+            status: Cell::new(Status::Ready),
+            scan: RefCell::new(None),
+            available: Cell::new(None),
+            update: Cell::new(UpdateStatus::Idle),
+            on_battery: Cell::new(false),
+            blocker: Cell::new(None),
+            sleep_requested: Cell::new(false),
+            volumes: RefCell::new(Vec::new()),
+        }))
+    }
+
+    fn commands(&self) -> Vec<String> {
+        self.0.commands.borrow().clone()
+    }
+}
+
+fn tag(command: &Command) -> String {
+    match command {
+        Command::Scan => "Scan".into(),
+        Command::Connect(credentials, _) => {
+            format!("Connect {}", String::from_utf8_lossy(credentials.ssid()))
+        }
+        Command::Forget => "Forget".into(),
+        Command::CheckUpdate => "CheckUpdate".into(),
+        Command::Install => "Install".into(),
+        Command::SoakTime => "SoakTime".into(),
+    }
+}
+
+impl Board for Fake {
+    fn request(&self, command: Command) -> bool {
+        self.0.commands.borrow_mut().push(tag(&command));
+        self.0.accept.get()
+    }
+    fn network_status(&self) -> Status {
+        self.0.status.get()
+    }
+    fn take_scan(&self, out: &mut [Network; MAX_NETWORKS]) -> Option<usize> {
+        let found = self.0.scan.borrow_mut().take()?;
+        out[..found.len()].copy_from_slice(&found);
+        Some(found.len())
+    }
+    fn available(&self) -> Option<Version> {
+        self.0.available.get()
+    }
+    fn now_unix(&self) -> Option<u64> {
+        None
+    }
+    fn update_status(&self) -> UpdateStatus {
+        self.0.update.get()
+    }
+    fn boot_info(&self) -> BootInfo {
+        BootInfo {
+            version: V0_6_0,
+            slot: 0,
+            rolled_back: false,
+            rejected: None,
+        }
+    }
+    fn awaiting_verdict(&self) -> bool {
+        false
+    }
+    fn play(&self, _level: u8) {}
+    fn set_volume(&self, level: u8) {
+        self.0.volumes.borrow_mut().push(level);
+    }
+    fn mic_press(&self) -> bool {
+        false
+    }
+    fn mic_end(&self, _released: bool) {}
+    fn mic_state(&self) -> Option<mic::State> {
+        Some(mic::State::Idle)
+    }
+    fn storage(&self) -> StorageState {
+        StorageState::Pending
+    }
+    fn take_replay_notice(&self) -> ReplayNotice {
+        ReplayNotice::None
+    }
+    fn replay_pending(&self) -> bool {
+        false
+    }
+    fn request_replay(&self) {}
+    fn take_battery_change(&self) -> Option<Battery> {
+        None
+    }
+    fn on_battery(&self) -> bool {
+        self.0.on_battery.get()
+    }
+    fn sleep_blocker(&self) -> Option<Blocker> {
+        self.0.blocker.get()
+    }
+    fn request_sleep(&self, _automatic: bool) -> Result<(), Blocker> {
+        match self.0.blocker.get() {
+            Some(blocker) => Err(blocker),
+            None => {
+                self.0.sleep_requested.set(true);
+                Ok(())
+            }
+        }
+    }
+    fn sleep_requested(&self) -> bool {
+        self.0.sleep_requested.get()
+    }
+    fn confirm_sleep(&self) -> Option<Result<(), Blocker>> {
+        self.0.sleep_requested.get().then_some(Ok(()))
+    }
+    fn soak_start(&self) -> Result<(), Refusal> {
+        Err(Refusal::Nlms)
+    }
+    fn soak_stop(&self) {}
+    fn soak_clear(&self) {}
+    fn soak_active(&self) -> bool {
+        false
+    }
+    fn soak(&self) -> Option<(Soak, u64)> {
+        None
+    }
+    fn ble_status(&self) -> BleStatus {
+        BleStatus::Advertising
+    }
+}
+
+fn app() -> (App<Fake>, Fake) {
+    install_platform();
+    // The volume is global: every test starts from the level of the boot.
+    volume::set(volume::INITIAL);
+    volume::take_change();
+    let fake = Fake::new();
+    let app = App::new(fake.clone(), false).expect("scene");
+    app.ui().window().set_size(PhysicalSize::new(466, 466));
+    app.ui().show().expect("show");
+    (app, fake)
+}
+
+fn step_with(
+    app: &App<Fake>,
+    now_ms: u64,
+    touches: Vec<touch::Event>,
+    keys: &[Key],
+    tilt: Option<TiltSample>,
+) -> Step {
+    let mut touches: VecDeque<_> = touches.into_iter().collect();
+    let mut keys: VecDeque<_> = keys.iter().copied().collect();
+    app.step(
+        now_ms,
+        Inputs {
+            touch: &mut || touches.pop_front(),
+            key: &mut || keys.pop_front(),
+            tilt,
+        },
+    )
+}
+
+fn step(app: &App<Fake>, now_ms: u64) -> Step {
+    step_with(app, now_ms, Vec::new(), &[], None)
+}
+
+fn wpa2(ssid: &str) -> Network {
+    Network::new(ssid.as_bytes(), -50, Auth::Wpa2).expect("ssid")
+}
+
+/// Opens the list, takes a scan of one WPA2 network and picks it, which opens the password screen.
+fn open_password_screen(app: &App<Fake>, fake: &Fake) {
+    app.ui().invoke_open_wifi();
+    *fake.0.scan.borrow_mut() = Some(vec![wpa2("maison")]);
+    step(app, 0);
+    app.ui().invoke_pick(0);
+    step(app, 0);
+    assert_eq!(app.ui().get_screen(), 2);
+}
+
+fn type_and_connect(app: &App<Fake>, now_ms: u64) {
+    for key in "abcdefgh".chars() {
+        app.ui().invoke_key(key.to_string().into());
+    }
+    app.ui().invoke_connect();
+    step(app, now_ms);
+}
+
+#[test]
+fn status_line_opens_the_list() {
+    let (app, fake) = app();
+    step(&app, 0);
+    let events = vec![touch::Event::Press(233, 60), touch::Event::Release(233, 60)];
+    step_with(&app, 10, events, &[], None);
+    assert_eq!(app.ui().get_screen(), 1);
+    assert_eq!(fake.commands(), ["Scan"]);
+}
+
+#[test]
+fn accepted_password_returns_to_main() {
+    let (app, fake) = app();
+    open_password_screen(&app, &fake);
+    fake.0.status.set(Status::Connecting);
+    type_and_connect(&app, 100);
+    assert_eq!(app.ui().get_notice_text(), "Connexion…");
+    fake.0.status.set(Status::Ready);
+    step(&app, 200);
+    assert_eq!(app.ui().get_screen(), 0);
+    assert_eq!(app.ui().get_password_text(), "");
+    assert_eq!(fake.commands(), ["Scan", "Connect maison"]);
+}
+
+#[test]
+fn refused_password_keeps_the_screen() {
+    let (app, fake) = app();
+    open_password_screen(&app, &fake);
+    fake.0.status.set(Status::Connecting);
+    type_and_connect(&app, 100);
+    fake.0.status.set(Status::Failed(Failure::Auth));
+    step(&app, 200);
+    assert_eq!(app.ui().get_screen(), 2);
+    assert_eq!(app.ui().get_error_text(), "Mot de passe refusé");
+}
+
+#[test]
+fn busy_network_shows_its_text() {
+    let (app, fake) = app();
+    open_password_screen(&app, &fake);
+    fake.0.accept.set(false);
+    type_and_connect(&app, 100);
+    assert_eq!(app.ui().get_error_text(), "Occupé, réessayer");
+    assert_eq!(app.ui().get_screen(), 2);
+}
+
+#[test]
+fn failure_without_connecting_waits_one_second() {
+    let (app, fake) = app();
+    open_password_screen(&app, &fake);
+    type_and_connect(&app, 0);
+    fake.0.status.set(Status::Failed(Failure::Dhcp));
+    step(&app, 999);
+    assert_eq!(app.ui().get_error_text(), "");
+    step(&app, 1_000);
+    assert_eq!(app.ui().get_error_text(), "Échec de connexion");
+    assert_eq!(app.ui().get_screen(), 2);
+}
+
+#[test]
+fn available_update_enables_install() {
+    let (app, fake) = app();
+    app.ui().invoke_open_wifi();
+    app.ui().invoke_open_update();
+    let newer = Version {
+        major: 0,
+        minor: 7,
+        patch: 0,
+    };
+    fake.0.available.set(Some(newer));
+    fake.0.update.set(UpdateStatus::Available(newer));
+    step(&app, 0);
+    assert_eq!(app.ui().get_update_banner(), "Version 0.7.0 disponible");
+    assert!(app.ui().get_install_enabled());
+}
+
+#[test]
+fn refused_sleep_shows_its_reason() {
+    let (app, fake) = app();
+    app.ui().invoke_open_wifi();
+    app.ui().invoke_open_update();
+    fake.0.blocker.set(Some(Blocker::Recording));
+    app.ui().invoke_sleep();
+    step(&app, 0);
+    assert_eq!(app.ui().get_action_notice(), "Enregistrement en cours");
+}
+
+#[test]
+fn idle_on_battery_asks_for_sleep() {
+    let (app, fake) = app();
+    fake.0.on_battery.set(true);
+    assert_eq!(step(&app, 0), Step::Continue);
+    assert_eq!(step(&app, 119_999), Step::Continue);
+    assert!(!fake.0.sleep_requested.get());
+    step(&app, 120_000);
+    assert!(fake.0.sleep_requested.get());
+    assert_eq!(step(&app, 120_001), Step::Sleep);
+}
+
+#[test]
+fn idle_on_usb_never_asks_for_sleep() {
+    let (app, fake) = app();
+    step(&app, 0);
+    step(&app, 500_000);
+    assert!(!fake.0.sleep_requested.get());
+}
+
+#[test]
+fn buttons_change_the_volume() {
+    let (app, fake) = app();
+    step_with(&app, 0, Vec::new(), &[Key::Pwr], None);
+    assert_eq!(app.ui().get_volume(), 2);
+    step_with(&app, 10, Vec::new(), &[Key::Boot], None);
+    assert_eq!(app.ui().get_volume(), 1);
+    assert_eq!(*fake.0.volumes.borrow(), [2, 1]);
+    assert_eq!(app.ui().get_pwr_count(), 1);
+    assert_eq!(app.ui().get_boot_count(), 1);
+}
+
+#[test]
+fn tilt_moves_the_disk() {
+    let (app, _fake) = app();
+    let before = app.ui().get_disk_y();
+    let sample = TiltSample {
+        accel_g: [0.3, 0.0],
+        bias_g: [0.0, 0.0],
+    };
+    step_with(&app, 0, Vec::new(), &[], Some(sample));
+    assert!(app.ui().get_disk_y() > before);
+}

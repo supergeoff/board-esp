@@ -12,8 +12,12 @@ path = "src/lib.rs"
 
 [features]
 # The tests and the web page link the standard library.
-std = []
+std = ["slint/std"]
 # Same name as the firmware feature, which forwards it. It selects the diagnostic build.
 nlms = []
 
 [dependencies]
+slint = { version = "=1.19.1", default-features = false, features = ["compat-1-2", "renderer-software"] }
+
+[build-dependencies]
+slint-build = "=1.19.1"

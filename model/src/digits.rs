@@ -1,8 +1,8 @@
 //! Digits of the text that the updater reads: decimal fields, versions and hexadecimal digits.
 //!
-//! This file uses `core` only. The firmware loads it once, from the crate root, and `release.rs`,
-//! `ota_logic.rs` and `http.rs` use its functions. Their host tests load it with `#[path]`, since
-//! each one is a crate.
+//! This file uses `core` only. It is a module of the `board-model` crate: `release.rs` and
+//! `ota_logic.rs` call it, and the firmware's `http.rs` takes it from the crate root. `cargo test`
+//! in `model/` runs its tests on the Mac, and the `http.rs` host tests load the file with `#[path]`.
 
 /// Reads a field of decimal digits. An empty field, another byte or an overflow gives `None`.
 pub fn number(field: &[u8]) -> Option<u32> {

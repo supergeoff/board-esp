@@ -3,7 +3,7 @@ edition      = "2024"
 license      = "GPL-3.0-or-later"
 name         = "board-esp"
 rust-version = "1.100"
-version      = "0.6.0"
+version      = "0.6.1"
 
 [[bin]]
 name = "board-esp"
@@ -64,9 +64,6 @@ esp-println = { version = "0.19.0", default-features = false, features = [
   "log-04",
 ] }
 
-
-[build-dependencies]
-slint-build = "=1.19.1"
 
 # For fine tuning these settings, please refer to https://doc.rust-lang.org/cargo/reference/profiles.html
 [profile.dev.package.esp-radio]

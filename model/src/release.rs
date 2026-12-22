@@ -1,7 +1,8 @@
 //! Version and firmware asset of a GitHub release, read from the JSON that
 //! `GET /repos/supergeoff/board-esp/releases/latest` returns.
 //!
-//! This file uses `core` only, so `rustc --test` runs its tests on the Mac. `ota.rs` uses it.
+//! This file uses `core` only, so `cargo test` in `model/` runs its tests on the Mac. The firmware's `ota.rs` uses it through
+//! the `board-model` crate.
 
 use crate::digits::{hex_digit, number, version_triplet};
 

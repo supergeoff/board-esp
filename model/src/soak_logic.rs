@@ -107,6 +107,8 @@ pub struct Counters {
 }
 
 /// State of one run of the test.
+// The derived `Debug` and `PartialEq` touch every field in one frame, which is fine off the loop.
+#[allow(clippy::large_stack_frames)]
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Soak {
     /// Counters of the run.

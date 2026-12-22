@@ -468,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "board-esp"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "board-model",
  "critical-section",
@@ -498,7 +498,6 @@ dependencies = [
  "sequential-storage",
  "sha2 0.10.9",
  "slint",
- "slint-build",
  "static_cell",
  "trouble-host",
 ]
@@ -506,6 +505,10 @@ dependencies = [
 [[package]]
 name = "board-model"
 version = "0.1.0"
+dependencies = [
+ "slint",
+ "slint-build",
+]
 
 [[package]]
 name = "borsh"
