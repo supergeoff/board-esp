@@ -14,7 +14,7 @@ use embassy_sync::{
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use esp_hal::{
     gpio::{Event, Input, InputConfig, Pull, WakeupConfig},
-    peripherals::{GPIO0, GPIO3, GPIO11, LPWR},
+    peripherals::{GPIO, GPIO0, GPIO3, GPIO11, LPWR},
     rtc_cntl::sleep::{LowPower, RtcSleepConfig},
     system::software_reset,
 };
@@ -31,12 +31,9 @@ const REST_LIMIT_MS: u64 = 5_000;
 /// Step of the wait for the wake pins.
 const REST_STEP_MS: u64 = 10;
 /// Number of steps in a row for which the pins must rest.
-const REST_STEPS: u32 = 5;
+const REST_STEPS: u32 = 6;
 /// Delay after which the wake line is logged again, from the start of the program.
 const REPORT_AFTER_MS: u64 = 10_000;
-
-/// Bit of GPIO 46 in the hold register of the digital pads (the register starts at GPIO 21).
-const GPIO46_HOLD_BIT: u32 = 1 << (46 - 21);
 
 /// Set by the screen, read by the Slint loop.
 static REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -201,23 +198,22 @@ async fn wait_for_rest(touch: &Input<'_>, boot: &Input<'_>, pwr: &Input<'_>) {
     }
 }
 
-/// Holds GPIO 2, GPIO 1 and GPIO 46 at their level through the sleep. The registers are written
-/// directly, as `set_pad_hold` does, because the `Output`s of these pins belong to other tasks and
-/// creating them again would release the reset lines for a moment. The `Output::new` calls of the
-/// next boot release the holds.
+/// Drives GPIO 46 (amplifier enable) low, then holds GPIO 1 and GPIO 2 (reset lines, high). The
+/// registers are written directly, as `set_pad_hold` does, because the `Output`s of these pins
+/// belong to other tasks and creating them again would release the reset lines for a moment.
+///
+/// GPIO 1 and 2 are RTC pads, so their hold lasts through deep sleep. GPIO 46 is not held: the
+/// external pull-down R31 keeps the amplifier off once the pin is no longer driven. The
+/// `Output::new` calls of the next boot release the holds.
 fn hold_outputs() {
+    // GPIO 46 is bit 14 of the high bank (GPIO 32 and up).
+    GPIO::regs()
+        .out1_w1tc()
+        // SAFETY: the write-one-to-clear field takes any mask, and only the bit of GPIO 46 is set.
+        .write(|w| unsafe { w.out1_w1tc().bits(1 << (46 - 32)) });
     LPWR::regs()
         .pad_hold()
         .modify(|_, w| w.touch_pad1().set_bit().touch_pad2().set_bit());
-    LPWR::regs().dig_pad_hold().modify(|read, write| {
-        // SAFETY: the field is the raw hold mask of the digital pads, and the write only adds the
-        // bit of GPIO 46 to the bits that were read.
-        unsafe {
-            write
-                .dig_pad_hold()
-                .bits(read.dig_pad_hold().bits() | GPIO46_HOLD_BIT)
-        }
-    });
 }
 
 /// Arms the wake pins and sleeps. It comes back only when the sleep was refused.
@@ -230,6 +226,7 @@ fn arm_and_sleep<'a>(
     // One critical section for the arming and the sleep: without it, the interrupt handler of the
     // asynchronous pin tasks would remove the listening before the chip sleeps.
     critical_section::with(|_| {
+        hold_outputs();
         let config = WakeupConfig::default().with_low_power_path(true);
         for (pin, event) in [
             (&mut *touch, Event::LowLevel),
@@ -262,7 +259,6 @@ pub async fn enter(lpwr: LPWR<'static>) -> ! {
         )
     };
     wait_for_rest(&touch, &boot, &pwr).await;
-    hold_outputs();
     arm_and_sleep(&mut touch, &mut boot, &mut pwr, lpwr);
     error!("Sleep: refused, restarting");
     software_reset()
