@@ -1420,8 +1420,9 @@ fn notice_text(notice: ReplayNotice) -> &'static str {
 }
 
 /// Writes the storage line, and « Relire » with its notice, once per frame. « Relire » is enabled
-/// only for a saved clip, with the microphone idle, no soak test running, and outside the `nlms`
-/// build. A notice stays while the microphone is idle, and a take or a replay that starts clears it.
+/// only for a saved clip, with the microphone idle, no soak test running, no replay already
+/// requested, and outside the `nlms` build. A notice stays while the microphone is idle, and a take
+/// or a replay that starts clears it.
 fn show_storage(ui: &Phase3) {
     let state = persist::state();
     if STORAGE_SHOWN.lock(|shown| shown.replace(Some(state))) != Some(state) {
@@ -1447,7 +1448,8 @@ fn show_storage(ui: &Phase3) {
     }
     let enabled = !cfg!(feature = "nlms")
         && idle
-        && !soak_running()
+        && !soak::active()
+        && !persist::replay_pending()
         && matches!(state, StorageState::Ready { clip: true, .. });
     if ui.get_replay_enabled() != enabled {
         ui.set_replay_enabled(enabled);

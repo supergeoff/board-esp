@@ -102,6 +102,14 @@ pub fn decode_volume(record: &[u8], max: u8) -> Option<u8> {
     }
 }
 
+/// Tells whether a finished take is copied for saving. It must have played to its end, must not come
+/// from the coexistence test (which presses the button itself and would replace the saved take), and
+/// the storage must be available to take it.
+#[cfg(not(feature = "nlms"))]
+pub fn keeps_take(played_to_end: bool, from_test: bool, storage_available: bool) -> bool {
+    played_to_end && !from_test && storage_available
+}
+
 /// Decides when a changed volume is saved. The caller reports the level on every tick, and the
 /// saver gives the level to save once it has stayed unchanged for `SAVE_DELAY_MS`.
 #[derive(Default)]
@@ -144,6 +152,19 @@ impl VolumeSaver {
         }
         self.saved = Some(level);
         self.pending = None;
+        Some(level)
+    }
+
+    /// Gives `level` at once when it differs from the saved one, whatever the time since its last
+    /// change. Used before a reset, so a change still inside its delay is not lost. Before the boot
+    /// restore, nothing is saved.
+    pub fn flush(&mut self, level: u8) -> Option<u8> {
+        let restored = self.saved.is_some();
+        self.pending = None;
+        if !restored || self.saved == Some(level) {
+            return None;
+        }
+        self.saved = Some(level);
         Some(level)
     }
 }
@@ -283,6 +304,33 @@ mod tests {
         saver.restored(3);
         assert_eq!(saver.step(3, 0), None);
         assert_eq!(saver.step(3, 10_000), None);
+    }
+
+    #[test]
+    fn keeps_only_a_finished_take_outside_the_test() {
+        assert!(keeps_take(true, false, true));
+        assert!(!keeps_take(false, false, true));
+        assert!(!keeps_take(true, true, true));
+        assert!(!keeps_take(true, false, false));
+        assert!(!keeps_take(false, true, false));
+    }
+
+    #[test]
+    fn flush_saves_a_change_inside_its_delay() {
+        let mut saver = VolumeSaver::new();
+        saver.restored(1);
+        assert_eq!(saver.step(3, 0), None);
+        assert_eq!(saver.flush(3), Some(3));
+        assert_eq!(saver.step(3, 10_000), None);
+    }
+
+    #[test]
+    fn flush_skips_the_saved_level_and_the_unrestored_saver() {
+        let mut saver = VolumeSaver::new();
+        assert_eq!(saver.flush(2), None);
+        saver.restored(2);
+        assert_eq!(saver.flush(2), None);
+        assert_eq!(saver.flush(4), Some(4));
     }
 
     #[test]

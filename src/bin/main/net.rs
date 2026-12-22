@@ -350,9 +350,10 @@ impl Control {
             "Wi-Fi: saved network {}",
             if saved { "found" } else { "absent" }
         );
+        // The self-test deadline of an update is armed first, before any flash work of this boot.
+        self.read_boot();
         self.boot_volume().await;
         self.check_storage();
-        self.read_boot();
         self.dispatch(Event::Boot { saved }).await;
         loop {
             // Before each wait, and so also after the boot dispatch, which reaches `Ready` on its
@@ -575,11 +576,23 @@ impl Control {
 
     /// Installs `available`. `ota::install` returns only when the update stopped, and the update
     /// screen shows why. The Wi-Fi state carries on as before.
+    /// Runs the saves still queued, and a volume change still inside its delay, so that the reset
+    /// of an update does not drop them.
+    async fn flush_jobs(&mut self) {
+        while let Some(job) = persist::queued_job() {
+            self.job(job).await;
+        }
+        if let Some(level) = persist::flush_volume() {
+            self.job(Job::SaveVolume(level)).await;
+        }
+    }
+
     async fn install(&mut self) {
         let Some(release) = self.available else {
             warn!("OTA: no newer release to install");
             return;
         };
+        self.flush_jobs().await;
         let install = Box::pin(ota::install(
             self.stack,
             &mut self.trng,

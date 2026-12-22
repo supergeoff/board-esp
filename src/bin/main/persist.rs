@@ -19,7 +19,7 @@ use embassy_sync::{
 };
 use embassy_time::{Instant, Timer};
 
-use crate::{audio, files::LoadError, mic::State, persist_logic::VolumeSaver, volume};
+use crate::{audio, files::LoadError, mic::State, persist_logic::VolumeSaver, soak, volume};
 
 /// What the storage looks like to the screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,12 +118,37 @@ pub async fn volume_task() {
     RESTORED.wait().await;
     loop {
         Timer::after_millis(250).await;
+        // The temporary volume of a soak test is not the user's, so the saver waits for the test.
+        if soak::active() {
+            continue;
+        }
         let now_ms = Instant::now().as_millis();
         let due = SAVER.lock(|saver| saver.borrow_mut().step(volume::get(), now_ms));
         if let Some(level) = due {
             VOLUME_JOB.signal(level);
         }
     }
+}
+
+/// Takes a save that is queued, a volume or a clip, without waiting. The control task runs it
+/// before a reset.
+pub fn queued_job() -> Option<Job> {
+    if let Some(level) = VOLUME_JOB.try_take() {
+        return Some(Job::SaveVolume(level));
+    }
+    if CLIP_JOB.try_take().is_some() {
+        return CLIP_SLOT.lock(|slot| slot.take()).map(Job::SaveClip);
+    }
+    None
+}
+
+/// Gives the volume level to save now, when it differs from the saved one, even inside its delay.
+/// Nothing is given during a soak test, whose temporary volume is not the user's.
+pub fn flush_volume() -> Option<u8> {
+    if soak::active() {
+        return None;
+    }
+    SAVER.lock(|saver| saver.borrow_mut().flush(volume::get()))
 }
 
 /// Waits for the next flash job of the control task.
@@ -166,12 +191,27 @@ pub async fn replay_ready() {
     }
 }
 
+/// True from an accepted "Relire" until its clip is loaded, or cancelled by a take. The screen
+/// disables the button meanwhile, and read without waiting.
+pub fn replay_pending() -> bool {
+    REPLAY_WANTED.load(Ordering::Relaxed)
+}
+
+/// Drops a pending "Relire" and the clip loaded for it, since a take has started. A load still
+/// running sees the request gone and drops its clip too.
+pub fn cancel_replay() {
+    REPLAY_WANTED.store(false, Ordering::Relaxed);
+    let dropped = REPLAY_SLOT.lock(|slot| slot.take());
+    drop(dropped);
+    REPLAY_READY.reset();
+}
+
 /// Asks for the saved clip to be loaded for a replay. Gives `false` and changes nothing when no clip
-/// is saved, when the storage is unavailable, when a replay is already requested, or when the
-/// microphone is not idle.
+/// is saved, when the storage is unavailable, when a replay is already requested, when the
+/// microphone is not idle, or while a soak test runs.
 pub fn request_replay() -> bool {
     let has_clip = matches!(state(), StorageState::Ready { clip: true, .. });
-    if !has_clip || audio::mic_state() != Some(State::Idle) {
+    if !has_clip || soak::active() || audio::mic_state() != Some(State::Idle) {
         return false;
     }
     if REPLAY_WANTED.swap(true, Ordering::Relaxed) {
@@ -182,9 +222,11 @@ pub fn request_replay() -> bool {
 }
 
 /// Stores the outcome of a load for a replay: the clip for the audio task, or the notice for the
-/// screen.
+/// screen. A request that a take cancelled meanwhile gives nothing, and its clip is dropped.
 pub fn load_finished(loaded: Result<Vec<u8>, LoadError>) {
-    REPLAY_WANTED.store(false, Ordering::Relaxed);
+    if !REPLAY_WANTED.swap(false, Ordering::Relaxed) {
+        return;
+    }
     match loaded {
         Ok(clip) => {
             let replaced = REPLAY_SLOT.lock(|slot| slot.replace(Some(clip)));
