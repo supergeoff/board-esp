@@ -7,7 +7,7 @@
 #[cfg(not(test))]
 use crate::digits::{hex_digit, number};
 #[cfg(test)]
-#[path = "digits.rs"]
+#[path = "../../../model/src/digits.rs"]
 mod digits;
 #[cfg(test)]
 use digits::{hex_digit, number};

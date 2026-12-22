@@ -3,19 +3,7 @@
 //!
 //! This file uses `core` only, so `rustc --test` runs its tests on the Mac. `ota.rs` uses it.
 
-// The firmware takes the version reader from the crate root. The host tests compile this file on
-// its own, so they load the same file here.
-#[cfg(not(test))]
 use crate::digits::version_triplet;
-#[cfg(test)]
-#[allow(
-    dead_code,
-    reason = "digits.rs holds readers that this file does not use"
-)]
-#[path = "digits.rs"]
-mod digits;
-#[cfg(test)]
-use digits::version_triplet;
 
 /// First byte of every ESP image.
 const MAGIC: u8 = 0xE9;

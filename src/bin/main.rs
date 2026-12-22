@@ -67,24 +67,21 @@ use slint::{
 
 use static_cell::{ConstStaticCell, StaticCell};
 
+use board_model::{
+    ble_logic,
+    board::{Key, TiltSample},
+    button, clock, credentials, digits, mic, networks, ota_logic, persist_logic, power_logic,
+    release, soak_logic, tilt, tone, touch, volume,
+};
+
 #[path = "main/audio.rs"]
 mod audio;
 #[path = "../axp2101.rs"]
 mod axp2101;
 #[path = "main/ble.rs"]
 mod ble;
-#[path = "main/ble_logic.rs"]
-mod ble_logic;
 #[path = "main/board_bus.rs"]
 mod board_bus;
-#[path = "main/button.rs"]
-mod button;
-#[path = "main/clock.rs"]
-mod clock;
-#[path = "main/credentials.rs"]
-mod credentials;
-#[path = "main/digits.rs"]
-mod digits;
 #[path = "main/files.rs"]
 mod files;
 #[path = "main/frame_stats.rs"]
@@ -97,47 +94,21 @@ mod http;
 mod https;
 #[path = "main/https_time.rs"]
 mod https_time;
-#[path = "main/mic.rs"]
-mod mic;
 #[path = "main/net.rs"]
 mod net;
-#[path = "main/networks.rs"]
-mod networks;
 #[cfg(feature = "nlms")]
 #[path = "main/nlms.rs"]
 mod nlms;
 #[path = "main/ota.rs"]
 mod ota;
-#[path = "main/ota_logic.rs"]
-mod ota_logic;
 #[path = "main/persist.rs"]
 mod persist;
-#[path = "main/persist_logic.rs"]
-mod persist_logic;
 #[path = "main/power.rs"]
 mod power;
-#[path = "main/power_logic.rs"]
-mod power_logic;
-#[path = "main/release.rs"]
-mod release;
 #[path = "main/soak.rs"]
 mod soak;
-#[path = "main/soak_logic.rs"]
-mod soak_logic;
 #[path = "main/store.rs"]
 mod store;
-#[path = "main/tilt.rs"]
-mod tilt;
-#[path = "main/tone.rs"]
-mod tone;
-#[path = "main/touch.rs"]
-mod touch;
-#[path = "main/volume.rs"]
-mod volume;
-
-// The volume at boot is the one the button path starts from. Both constants stay equal, and a
-// change to either one fails the build here.
-const _: () = assert!(volume::INITIAL == tone::INITIAL);
 
 use button::{Button, Transition};
 use credentials::{Credentials, Entry};
@@ -163,18 +134,7 @@ static TOUCH_EVENTS: Channel<CriticalSectionRawMutex, touch::Event, TOUCH_QUEUE_
     Channel::new();
 static TOUCH_READS: AtomicU32 = AtomicU32::new(0);
 
-struct TiltSample {
-    accel_g: [f32; 2],
-    bias_g: [f32; 2],
-}
-
 static TILT: Signal<CriticalSectionRawMutex, TiltSample> = Signal::new();
-
-#[derive(Clone, Copy, Debug)]
-enum Key {
-    Boot,
-    Pwr,
-}
 
 const BUTTON_QUEUE_DEPTH: usize = 8;
 static BUTTON_EVENTS: Channel<CriticalSectionRawMutex, Key, BUTTON_QUEUE_DEPTH> = Channel::new();

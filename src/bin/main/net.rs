@@ -3,8 +3,8 @@
 //! The tasks run in the main executor (priority 0), next to Slint. The screen reads `status` and
 //! `take_scan` without waiting, and sends `request`. The transitions live in `net_state.rs`.
 
-#[path = "net_state.rs"]
-mod state;
+pub use board_model::board::{Command, Work};
+use board_model::net_state as state;
 
 use alloc::{boxed::Box, vec::Vec};
 use core::{
@@ -59,24 +59,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const RADIO_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Sockets of the network stack: DHCP, DNS and the TCP connection of the time request.
 const SOCKETS: usize = 3;
-
-/// Request from the screen. A `Connect` carries the typed credentials, which reach the flash
-/// only after the link has an address. `CheckUpdate` and `Install` need the network time.
-pub enum Command {
-    Scan,
-    Connect(Credentials, Auth),
-    Forget,
-    CheckUpdate,
-    Install,
-    SoakTime,
-}
-
-/// Network work that keeps the board awake: joining a network, or reading or installing an update.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Work {
-    Join,
-    Update,
-}
 
 /// Result of the last scan: the networks by signal, and how many are valid.
 #[derive(Clone, Copy)]

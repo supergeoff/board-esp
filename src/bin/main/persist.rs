@@ -19,33 +19,9 @@ use embassy_sync::{
 };
 use embassy_time::{Instant, Timer};
 
+pub use board_model::board::{ReplayNotice, StorageState};
+
 use crate::{audio, files::LoadError, mic::State, persist_logic::VolumeSaver, soak, volume};
-
-/// What the storage looks like to the screen.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StorageState {
-    /// The control task has not checked the storage yet.
-    Pending,
-    /// The storage is missing, or its filesystem could not be used. It stays so until the next boot.
-    Unavailable,
-    /// The filesystem is mounted. `used_kib` and `free_kib` describe the partition, and `clip` tells
-    /// whether a clip is saved and can be replayed.
-    Ready {
-        used_kib: u32,
-        free_kib: u32,
-        clip: bool,
-    },
-}
-
-/// Why a "Relire" did not play.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReplayNotice {
-    None,
-    /// The saved clip is missing, or fails a check.
-    Unreadable,
-    /// The filesystem could not be read.
-    Unavailable,
-}
 
 /// Flash work of the control task.
 pub enum Job {

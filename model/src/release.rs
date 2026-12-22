@@ -3,15 +3,7 @@
 //!
 //! This file uses `core` only, so `rustc --test` runs its tests on the Mac. `ota.rs` uses it.
 
-// The firmware takes the digit readers from the crate root. The host tests compile this file on
-// its own, so they load the same file here.
-#[cfg(not(test))]
 use crate::digits::{hex_digit, number, version_triplet};
-#[cfg(test)]
-#[path = "digits.rs"]
-mod digits;
-#[cfg(test)]
-use digits::{hex_digit, number, version_triplet};
 
 /// Name of the firmware file in a release.
 pub const ASSET: &[u8] = b"board-esp.bin";

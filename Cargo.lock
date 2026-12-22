@@ -470,6 +470,7 @@ dependencies = [
 name = "board-esp"
 version = "0.6.0"
 dependencies = [
+ "board-model",
  "critical-section",
  "cst92xx",
  "embassy-embedded-hal",
@@ -501,6 +502,10 @@ dependencies = [
  "static_cell",
  "trouble-host",
 ]
+
+[[package]]
+name = "board-model"
+version = "0.1.0"
 
 [[package]]
 name = "borsh"

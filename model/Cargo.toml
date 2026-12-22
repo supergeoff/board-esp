@@ -1,0 +1,19 @@
+[package]
+name         = "board-model"
+version      = "0.1.0"
+edition      = "2024"
+license      = "GPL-3.0-or-later"
+rust-version = "1.100"
+publish      = false
+
+[lib]
+name = "board_model"
+path = "src/lib.rs"
+
+[features]
+# The tests and the web page link the standard library.
+std = []
+# Same name as the firmware feature, which forwards it. It selects the diagnostic build.
+nlms = []
+
+[dependencies]
