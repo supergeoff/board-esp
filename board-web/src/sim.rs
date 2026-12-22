@@ -31,6 +31,9 @@ const CHECK_MS: u64 = 1_000;
 const DOWNLOAD_MS: u64 = 10_000;
 const VERIFY_MS: u64 = 500;
 const RESTART_MS: u64 = 1_000;
+/// One audio cycle of the ten-minute test: 5 s of recording, 5 s for each channel, then the beep
+/// and its pause (see `src/bin/main/soak.rs`).
+const AUDIO_CYCLE_MS: u64 = 16_000;
 /// A failing download stops half way.
 const FAIL_AT_MS: u64 = DOWNLOAD_MS / 2;
 
@@ -137,6 +140,7 @@ struct Sim {
     sleep: Option<bool>,
     soak: Option<Soak>,
     soak_requests: u64,
+    soak_cycles: u64,
     recorder: Recorder,
 }
 
@@ -173,6 +177,7 @@ impl Sim {
             sleep: None,
             soak: None,
             soak_requests: 0,
+            soak_cycles: 0,
             recorder: Recorder::new(clip),
             saved,
         };
@@ -339,7 +344,7 @@ impl Sim {
             Scenario::UpToDate => self.booted.version,
             _ => NEXT,
         };
-        let offered = latest > self.booted.version && self.booted.rejected != Some(latest);
+        let offered = rules::update_offered(latest, self.booted.version, self.booted.rejected);
         self.available = offered.then_some(latest);
         self.status = if self.booted.rejected == Some(latest) {
             UpdateStatus::Rejected(latest)
@@ -436,6 +441,7 @@ impl Sim {
         )?;
         self.soak = Some(Soak::new(self.now_ms, 0, 0));
         self.soak_requests = 0;
+        self.soak_cycles = 0;
         Ok(())
     }
 
@@ -457,6 +463,13 @@ impl Sim {
             soak.record_request(Outcome::Ok);
         }
         self.soak_requests = due;
+        // The cycles use the microphone and the speaker, which the test does not drive here: they
+        // are counted at the period of the board.
+        let cycles = soak.elapsed_ms(now) / AUDIO_CYCLE_MS;
+        for _ in self.soak_cycles..cycles {
+            soak.cycle_done();
+        }
+        self.soak_cycles = cycles;
     }
 
     fn battery_now(&self) -> Battery {
@@ -785,6 +798,17 @@ mod tests {
     }
 
     #[test]
+    fn the_installed_version_is_the_version_of_the_firmware() {
+        let manifest = include_str!("../../Cargo.toml");
+        let text = manifest
+            .lines()
+            .find_map(|line| line.strip_prefix("version"))
+            .and_then(|rest| rest.split('"').nth(1))
+            .expect("the package version");
+        assert_eq!(Version::parse(text.as_bytes()), Some(START));
+    }
+
+    #[test]
     fn scan_lists_three_networks() {
         let board = board();
         assert!(board.request(Command::Scan));
@@ -942,6 +966,7 @@ mod tests {
         let (soak, now) = board.soak().unwrap();
         assert_eq!(soak.verdict(now), Verdict::Passed);
         assert_eq!(soak.min_free, [usize::MAX; 2]);
+        assert_eq!(soak.counters.audio_cycles, 37);
         assert!(!board.soak_active());
     }
 
@@ -953,8 +978,10 @@ mod tests {
         board.soak_start().unwrap();
         board.advance(2_700 + 60_000, 1_000);
         assert_eq!(board.soak().unwrap().0.counters.https_ok, 4);
+        assert_eq!(board.soak().unwrap().0.counters.audio_cycles, 3);
         board.advance(2_700 + 700_000, 1_000);
         assert_eq!(board.soak().unwrap().0.counters.https_ok, 40);
+        assert_eq!(board.soak().unwrap().0.counters.audio_cycles, 37);
     }
 
     #[test]
@@ -967,6 +994,7 @@ mod tests {
         board.soak_stop();
         board.advance(2_700 + 300_000, 1_000);
         assert_eq!(board.soak().unwrap().0.counters.https_ok, 2);
+        assert_eq!(board.soak().unwrap().0.counters.audio_cycles, 1);
     }
 
     #[test]

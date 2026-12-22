@@ -26,13 +26,14 @@ function showError(message) {
 
 // What the board keeps goes to localStorage, which can refuse (private mode, full quota): the
 // page then works without saving. The typed password never leaves the board.
-let storageFailed = false;
+// One flag per key: a later save of the settings must not hide a clip that was not saved.
+const failedKeys = new Set();
 
 function readKept(key) {
   try {
     return localStorage.getItem(key) ?? "";
   } catch {
-    storageFailed = true;
+    failedKeys.add(key);
     return "";
   }
 }
@@ -40,9 +41,9 @@ function readKept(key) {
 function keep(key, value) {
   try {
     localStorage.setItem(key, value);
-    storageFailed = false;
+    failedKeys.delete(key);
   } catch {
-    storageFailed = true;
+    failedKeys.add(key);
   }
 }
 
@@ -50,8 +51,10 @@ function forgetKept() {
   try {
     localStorage.removeItem(SAVED_KEY);
     localStorage.removeItem(CLIP_KEY);
+    failedKeys.clear();
   } catch {
-    storageFailed = true;
+    failedKeys.add(SAVED_KEY);
+    failedKeys.add(CLIP_KEY);
   }
 }
 
@@ -184,7 +187,7 @@ function run() {
     pump();
     syncCapture();
     saveChanges();
-    byId("storage-note").hidden = !storageFailed;
+    byId("storage-note").hidden = failedKeys.size === 0;
     const sleeping = board.asleep();
     if (sleeping !== asleep) {
       asleep = sleeping;
