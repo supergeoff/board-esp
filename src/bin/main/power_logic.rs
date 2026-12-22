@@ -3,14 +3,12 @@
 //!
 //! This file uses `core` only, so `rustc --test` runs its tests on the Mac.
 
-// The firmware uses these items from tasks 4 and 5 of phase 16, so the build reports them as
-// unused until then.
-#![allow(dead_code, reason = "used by tasks 4 and 5 of phase 16")]
-
 /// Milliseconds without activity after which the board sleeps on battery.
+#[allow(dead_code, reason = "used by task 5 of phase 16")]
 pub const IDLE_MS: u64 = 120_000;
 
 /// What the battery gauge tells.
+#[allow(dead_code, reason = "used by task 5 of phase 16")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Battery {
     /// The last read failed.
@@ -27,12 +25,14 @@ pub enum Battery {
 const LINE_BYTES: usize = 32;
 
 /// The battery line of the screen, built in a fixed buffer because the module has no allocator.
+#[allow(dead_code, reason = "used by task 5 of phase 16")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BatteryText {
     bytes: [u8; LINE_BYTES],
     len: usize,
 }
 
+#[allow(dead_code, reason = "used by task 5 of phase 16")]
 impl BatteryText {
     fn from_str(text: &str) -> Self {
         let mut line = Self {
@@ -78,6 +78,7 @@ impl BatteryText {
 }
 
 /// Text of the battery line.
+#[allow(dead_code, reason = "used by task 5 of phase 16")]
 pub fn battery_text(battery: Battery) -> BatteryText {
     match battery {
         Battery::Unknown => BatteryText::from_str("Batterie inconnue"),
@@ -145,11 +146,13 @@ pub fn blocker(activity: Activity) -> Option<Blocker> {
 }
 
 /// Counts the idle time that leads to an automatic sleep.
+#[allow(dead_code, reason = "used by task 5 of phase 16")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IdleTimer {
     since_ms: Option<u64>,
 }
 
+#[allow(dead_code, reason = "used by task 5 of phase 16")]
 impl IdleTimer {
     pub const fn new() -> Self {
         Self { since_ms: None }

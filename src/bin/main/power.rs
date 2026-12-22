@@ -20,7 +20,15 @@ use esp_hal::{
 };
 use log::{error, info};
 
-use crate::{BUTTON_EVENTS, Device, TOUCH_EVENTS, axp2101};
+use crate::{
+    BUTTON_EVENTS, Device, TOUCH_EVENTS, audio, axp2101,
+    mic::State,
+    net::{self, Work},
+    ota::{self, UpdateStatus},
+    persist,
+    power_logic::{Activity, Blocker, blocker},
+    soak,
+};
 
 type I2cError = esp_hal::i2c::master::Error;
 
@@ -48,9 +56,49 @@ static WAKE_PIN: Mutex<CriticalSectionRawMutex, Cell<Option<&'static str>>> =
 static FIRST_FRAME_MS: Mutex<CriticalSectionRawMutex, Cell<Option<u64>>> =
     Mutex::new(Cell::new(None));
 
-/// Asks for a deep sleep.
-pub fn request() {
-    REQUESTED.store(true, Ordering::Relaxed);
+/// The activity that forbids a sleep now, if any.
+pub fn current_blocker() -> Option<Blocker> {
+    let update_status = ota::status();
+    let mic = audio::mic_state();
+    blocker(Activity {
+        update: net::work() == Some(Work::Update)
+            || matches!(
+                update_status,
+                UpdateStatus::Checking
+                    | UpdateStatus::Downloading(_)
+                    | UpdateStatus::Verifying
+                    | UpdateStatus::Restarting
+            ),
+        self_test: ota::awaiting_verdict(),
+        recording: matches!(mic, Some(State::Recording | State::Waiting)),
+        playback: matches!(mic, Some(State::PlayingA | State::PlayingB))
+            || persist::replay_pending()
+            || audio::tone_active()
+            || nlms_campaign_running(),
+        soak: soak::active(),
+        connecting: net::work() == Some(Work::Join),
+    })
+}
+
+#[cfg(feature = "nlms")]
+fn nlms_campaign_running() -> bool {
+    crate::nlms::CAMPAIGN_RUNNING.load(Ordering::Relaxed)
+}
+
+#[cfg(not(feature = "nlms"))]
+fn nlms_campaign_running() -> bool {
+    false
+}
+
+/// Asks for a deep sleep. Refused with the blocker when an activity runs.
+pub fn request() -> Result<(), Blocker> {
+    match current_blocker() {
+        Some(blocker) => Err(blocker),
+        None => {
+            REQUESTED.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+    }
 }
 
 /// Whether a deep sleep is requested.

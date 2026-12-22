@@ -9,11 +9,12 @@ mod state;
 use alloc::{boxed::Box, vec::Vec};
 use core::{
     cell::Cell,
+    convert::Infallible,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use embassy_executor::Spawner;
-use embassy_futures::select::{Either4, select4};
+use embassy_futures::select::{Either, Either4, select, select4};
 use embassy_net::{Config as NetConfig, DhcpConfig, Runner, Stack, StackResources};
 use embassy_sync::{
     blocking_mutex::{Mutex, raw::CriticalSectionRawMutex},
@@ -70,6 +71,13 @@ pub enum Command {
     SoakTime,
 }
 
+/// Network work that keeps the board awake: joining a network, or reading or installing an update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Work {
+    Join,
+    Update,
+}
+
 /// Result of the last scan: the networks by signal, and how many are valid.
 #[derive(Clone, Copy)]
 struct ScanResult {
@@ -83,6 +91,15 @@ static STATUS: Mutex<CriticalSectionRawMutex, Cell<Status>> =
 /// True from the moment a command is accepted until the control task has finished it. The soak
 /// test reads it through `read_cell`.
 pub(crate) static BUSY: Mutex<CriticalSectionRawMutex, Cell<bool>> = Mutex::new(Cell::new(false));
+/// The work of the accepted command, or of the automatic update check. It is set and cleared
+/// together with `BUSY`, inside the same lock.
+static WORK: Mutex<CriticalSectionRawMutex, Cell<Option<Work>>> = Mutex::new(Cell::new(None));
+/// Longest wait for the saves before a sleep.
+const SLEEP_SAVE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Asks the control task to stop and write the pending saves.
+static SLEEP: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// Raised by the control task once the saves are written.
+static SLEEP_DONE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// Set once the control task runs. Before that, `request` refuses every command.
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// Link losses seen since boot. The coexistence soak test reads it.
@@ -107,11 +124,13 @@ pub fn request(command: Command) -> bool {
     if !RUNNING.load(Ordering::Relaxed) || !joinable(&command) {
         return false;
     }
+    let work = work_of(&command);
     let accepted = BUSY.lock(|busy| {
         if busy.get() || status() == Status::Connecting || !time_ok_for(&command, status()) {
             return false;
         }
         busy.set(true);
+        WORK.lock(|cell| cell.set(work));
         true
     });
     if !accepted {
@@ -120,8 +139,45 @@ pub fn request(command: Command) -> bool {
     if COMMANDS.try_send(command).is_ok() {
         return true;
     }
-    BUSY.lock(|busy| busy.set(false));
+    end_busy();
     false
+}
+
+/// The work that a command stands for, if it keeps the board awake.
+fn work_of(command: &Command) -> Option<Work> {
+    match command {
+        Command::Connect(..) => Some(Work::Join),
+        Command::CheckUpdate | Command::Install => Some(Work::Update),
+        Command::Scan | Command::Forget | Command::SoakTime => None,
+    }
+}
+
+/// Clears `BUSY` and the work with it.
+fn end_busy() {
+    BUSY.lock(|busy| {
+        busy.set(false);
+        WORK.lock(|cell| cell.set(None));
+    });
+}
+
+/// The network work in progress or queued, if any.
+pub fn work() -> Option<Work> {
+    read_cell(&WORK)
+}
+
+/// Asks the control task to write the pending saves, and waits for it, 15 s at most. It returns at
+/// once when the control task does not run. The task stops serving after this.
+pub async fn prepare_sleep() {
+    if !RUNNING.load(Ordering::Relaxed) {
+        return;
+    }
+    SLEEP.signal(());
+    if with_timeout(SLEEP_SAVE_TIMEOUT, SLEEP_DONE.wait())
+        .await
+        .is_err()
+    {
+        warn!("Sleep: the saves did not finish in 15 s");
+    }
 }
 
 /// False for a connect request whose security mode cannot be joined. Scans and forgets always pass.
@@ -354,6 +410,21 @@ impl Control {
         self.read_boot();
         self.boot_volume().await;
         self.check_storage();
+        // The sleep branch is polled first. When it wins, `serve` is dropped with whatever it
+        // waits for: a Wi-Fi join, a scan or a request, which have their own timeouts anyway. A
+        // flash job that has begun ends first, since `serve` runs during `job_done`.
+        let sleep = async {
+            SLEEP.wait().await;
+            persist::job_done().await;
+        };
+        let Either::First(()) = select(sleep, self.serve(saved)).await;
+        self.flush_jobs().await;
+        SLEEP_DONE.signal(());
+        core::future::pending::<()>().await;
+    }
+
+    /// Boot dispatch, then the loop of commands, link events, timers and flash jobs.
+    async fn serve(&mut self, saved: bool) -> Infallible {
         self.dispatch(Event::Boot { saved }).await;
         loop {
             // Before each wait, and so also after the boot dispatch, which reaches `Ready` on its
@@ -364,7 +435,7 @@ impl Control {
             match self.wait().await {
                 Trigger::Command(command) => {
                     self.command(command).await;
-                    BUSY.lock(|busy| busy.set(false));
+                    end_busy();
                 }
                 Trigger::LinkLost => {
                     LINK_LOSSES.fetch_add(1, Ordering::Relaxed);
@@ -417,6 +488,12 @@ impl Control {
     /// Runs a flash job of the persistence. It leaves `BUSY` and the Wi-Fi state alone: a command
     /// received meanwhile waits for the job to end.
     async fn job(&mut self, job: Job) {
+        persist::set_job_running(true);
+        self.run_job(job).await;
+        persist::set_job_running(false);
+    }
+
+    async fn run_job(&mut self, job: Job) {
         match job {
             Job::SaveVolume(level) => {
                 if self.store.save_volume(level).await {
@@ -546,9 +623,12 @@ impl Control {
     /// so that a command is refused meanwhile. A success is never repeated during this boot, and a
     /// failure is retried after `CHECK_RETRY_SECS`.
     async fn auto_check(&mut self) {
-        BUSY.lock(|busy| busy.set(true));
+        BUSY.lock(|busy| {
+            busy.set(true);
+            WORK.lock(|cell| cell.set(Some(Work::Update)));
+        });
         let succeeded = self.check_update().await;
-        BUSY.lock(|busy| busy.set(false));
+        end_busy();
         self.check_at = Some(if succeeded {
             u64::MAX
         } else {

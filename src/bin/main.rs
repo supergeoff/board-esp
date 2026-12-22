@@ -354,9 +354,10 @@ async fn main(spawner: Spawner) -> ! {
     }
 }
 
-/// Switches the panel off and puts it to sleep, then enters the deep sleep. A panel error is
-/// logged and does not stop the sequence.
+/// Saves what is pending, switches the panel off and puts it to sleep, then enters the deep sleep.
+/// A panel error is logged and does not stop the sequence.
 async fn go_to_sleep(display: &mut Co5300<'_>, lpwr: LPWR<'static>) -> ! {
+    net::prepare_sleep().await;
     if let Err(err) = display.display_off() {
         error!("CO5300: display off failed: {err:?}");
     }
@@ -921,15 +922,16 @@ struct WifiScreen {
     line: Option<Line>,
     /// The update view that the screen shows, to write it again only when it changes.
     update_seen: Option<UpdateView>,
-    /// Refusal of the last soak start, shown on the update screen. Empty after a start.
-    soak_notice: &'static str,
+    /// Refusal of the last soak start or sleep request, shown on the update screen. Empty after an
+    /// accepted one.
+    action_notice: &'static str,
 }
 
 impl WifiScreen {
     fn new() -> WifiScreen {
         WifiScreen {
             screen: Screen::Main,
-            soak_notice: "",
+            action_notice: "",
             // Placeholder for `take_scan`, which overwrites the first `count` entries.
             scanned: [Network::new(b"-", 0, Auth::Open).expect("a one-byte SSID is valid");
                 MAX_NETWORKS],
@@ -1096,7 +1098,7 @@ impl WifiScreen {
             self.screen = Screen::Update;
             self.error = "";
             self.refused = None;
-            self.soak_notice = "";
+            self.action_notice = "";
             self.dirty = true;
         }
     }
@@ -1145,19 +1147,24 @@ impl WifiScreen {
         }
         match soak::start() {
             Ok(()) => {
-                self.soak_notice = "";
+                self.action_notice = "";
                 self.screen = Screen::Soak;
             }
-            Err(refusal) => self.soak_notice = refusal.text(),
+            Err(refusal) => self.action_notice = refusal.text(),
         }
         self.dirty = true;
     }
 
     /// « Veille » on the update screen: asks for a deep sleep.
     fn sleep(&mut self) {
-        if self.screen == Screen::Update {
-            power::request();
+        if self.screen != Screen::Update {
+            return;
         }
+        self.action_notice = match power::request() {
+            Ok(()) => "",
+            Err(blocker) => blocker.text(),
+        };
+        self.dirty = true;
     }
 
     /// « Arrêter » on the soak screen while the test runs.
@@ -1262,7 +1269,7 @@ impl WifiScreen {
         };
         ui.set_update_notice(notice.into());
         ui.set_install_enabled(view.installable() && !soak_running());
-        ui.set_soak_notice(self.soak_notice.into());
+        ui.set_action_notice(self.action_notice.into());
     }
 
     /// True while the refusal of the last update command is the progress text. It holds until the
