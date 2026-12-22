@@ -76,6 +76,8 @@ legend { padding: 0 0.4rem; font-weight: 600; }
 .check { display: block; margin: 0.25rem 0; }
 
 .hint { margin: 0.6rem 0 0; font-size: 0.85rem; color: var(--muted); }
+.note { margin: 0.6rem 0 0; font-size: 0.85rem; color: var(--accent); }
+.note:empty, .note[hidden] { display: none; }
 
 button, select, input { font: inherit; color: inherit; }
 

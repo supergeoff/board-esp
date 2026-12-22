@@ -86,11 +86,22 @@
       </fieldset>
 
       <fieldset>
+        <legend>Son et micro</legend>
+        <div class="row">
+          <button type="button" id="mic-on">Activer le micro</button>
+          <button type="button" id="mic-off" disabled>Couper le micro</button>
+        </div>
+        <p class="note" id="mic-note" role="status" aria-live="polite"></p>
+        <p class="hint">Sans micro, l'écran affiche « Micros indisponibles » et le reste fonctionne. L'enregistrement reste dans ce navigateur : il n'est envoyé nulle part.</p>
+      </fieldset>
+
+      <fieldset>
         <legend>Carte simulée</legend>
         <div class="row">
           <button type="button" id="reset">Réinitialiser</button>
         </div>
-        <p class="hint">Efface le réseau, la version et le volume gardés, puis redémarre la carte. Le son et le micro ne sont pas simulés pour l'instant.</p>
+        <p class="hint">Efface le réseau, la version, le volume et l'enregistrement gardés, coupe le micro, puis redémarre la carte.</p>
+        <p class="note" id="storage-note" hidden>Ce navigateur refuse de garder les données : la carte fonctionne, mais rien n'est conservé.</p>
       </fieldset>
     </section>
   </main>

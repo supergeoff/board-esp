@@ -1,7 +1,10 @@
 // Drives the page: the canvas, the pointer, the buttons and the controls of the simulated board.
 import init, * as board from "./pkg/board_web.js";
+import { disableMic, enableMic, micActive, pump, unlockOnGesture } from "./audio.js";
 
 const SIZE = 466;
+const SAVED_KEY = "board-esp";
+const CLIP_KEY = "board-esp-clip";
 const sleepText = "La carte dort. Touchez l'écran ou appuyez sur un bouton pour la réveiller.";
 
 const canvas = document.getElementById("screen");
@@ -11,6 +14,43 @@ const byId = (id) => document.getElementById(id);
 
 function showError(message) {
   state.textContent = message;
+}
+
+// What the board keeps goes to localStorage, which can refuse (private mode, full quota): the
+// page then works without saving. The typed password never leaves the board.
+let storageFailed = false;
+
+function readKept(key) {
+  try {
+    return localStorage.getItem(key) ?? "";
+  } catch {
+    storageFailed = true;
+    return "";
+  }
+}
+
+function keep(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    storageFailed = true;
+  }
+}
+
+function forgetKept() {
+  try {
+    localStorage.removeItem(SAVED_KEY);
+    localStorage.removeItem(CLIP_KEY);
+  } catch {
+    storageFailed = true;
+  }
+}
+
+function saveChanges() {
+  const saved = board.take_saved();
+  if (saved !== undefined) keep(SAVED_KEY, saved);
+  const clip = board.take_clip();
+  if (clip !== undefined) keep(CLIP_KEY, clip);
 }
 
 function wirePointer() {
@@ -37,7 +77,35 @@ function wirePointer() {
 function wireButtons() {
   byId("boot").addEventListener("click", () => board.press(true));
   byId("pwr").addEventListener("click", () => board.press(false));
-  byId("reset").addEventListener("click", () => board.reset());
+  byId("reset").addEventListener("click", () => {
+    disableMic();
+    showMic("");
+    forgetKept();
+    board.reset();
+  });
+}
+
+function showMic(message) {
+  const on = micActive();
+  byId("mic-on").disabled = on;
+  byId("mic-off").disabled = !on;
+  byId("mic-note").textContent = message || (on ? "Micro activé." : "");
+}
+
+function wireMic() {
+  const lost = () => {
+    disableMic();
+    showMic("Le micro s'est arrêté.");
+  };
+  byId("mic-on").addEventListener("click", async () => {
+    byId("mic-on").disabled = true;
+    showMic(await enableMic(lost));
+  });
+  byId("mic-off").addEventListener("click", () => {
+    disableMic();
+    showMic("");
+  });
+  showMic("");
 }
 
 function wireTilt() {
@@ -101,6 +169,9 @@ function run() {
   const step = (now) => {
     const rgba = board.frame(now, Math.floor(Date.now() / 1000));
     if (rgba) context.putImageData(new ImageData(rgba, SIZE, SIZE), 0, 0);
+    pump();
+    saveChanges();
+    byId("storage-note").hidden = !storageFailed;
     const sleeping = board.asleep();
     if (sleeping !== asleep) {
       asleep = sleeping;
@@ -112,9 +183,11 @@ function run() {
 
 try {
   await init();
-  board.start(performance.now());
+  board.start(performance.now(), readKept(SAVED_KEY), readKept(CLIP_KEY));
+  unlockOnGesture();
   wirePointer();
   wireButtons();
+  wireMic();
   wireTilt();
   wireBattery();
   wireChoices();

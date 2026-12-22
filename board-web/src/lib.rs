@@ -1,17 +1,20 @@
 //! The board in a web page: the screens of `board-model` over a simulated board.
 
+pub mod recorder;
 pub mod screen;
 pub mod sim;
+pub mod sound;
+pub mod store;
 
 /// What the page calls. Each function reaches the one `Runtime` of the page.
 #[cfg(target_arch = "wasm32")]
 mod browser {
     use std::cell::RefCell;
 
-    use js_sys::Uint8ClampedArray;
+    use js_sys::{Float32Array, Uint8ClampedArray};
     use wasm_bindgen::prelude::wasm_bindgen;
 
-    use crate::{screen::Runtime, sim::Scenario};
+    use crate::{recorder::Sound, screen::Runtime, sim::Scenario, store};
 
     thread_local! {
         static RUNTIME: RefCell<Option<Runtime>> = const { RefCell::new(None) };
@@ -21,13 +24,19 @@ mod browser {
         RUNTIME.with(|cell| cell.borrow_mut().as_mut().map(run))
     }
 
-    /// Starts the simulated board. A second call is ignored.
+    /// Starts the simulated board. A second call is ignored. `saved` and `clip` are what the page
+    /// kept, possibly empty or damaged, which gives the defaults.
     #[wasm_bindgen]
-    pub fn start(now_ms: f64) -> Result<(), String> {
+    pub fn start(now_ms: f64, saved: &str, clip: &str) -> Result<(), String> {
         if RUNTIME.with(|cell| cell.borrow().is_some()) {
             return Ok(());
         }
-        let runtime = Runtime::new(now_ms as u64).map_err(|err| err.to_string())?;
+        let runtime = Runtime::new(
+            now_ms as u64,
+            store::decode(saved),
+            store::decode_clip(clip),
+        )
+        .map_err(|err| err.to_string())?;
         RUNTIME.with(|cell| *cell.borrow_mut() = Some(runtime));
         Ok(())
     }
@@ -86,6 +95,42 @@ mod browser {
             _ => Scenario::UpToDate,
         };
         with(|runtime| runtime.set_scenario(scenario));
+    }
+
+    /// The saved values as text, when they changed since the last call.
+    #[wasm_bindgen]
+    pub fn take_saved() -> Option<String> {
+        with(Runtime::take_saved).flatten()
+    }
+
+    /// The last take as base64, when a new one was kept.
+    #[wasm_bindgen]
+    pub fn take_clip() -> Option<String> {
+        with(Runtime::take_clip).flatten()
+    }
+
+    /// The next thing to do with the speaker: samples to play at 16 kHz, or an empty array to
+    /// cut the sound. `undefined` when nothing is waiting.
+    #[wasm_bindgen]
+    pub fn next_sound() -> Option<Float32Array> {
+        with(Runtime::next_sound)
+            .flatten()
+            .map(|sound| match sound {
+                Sound::Play(samples) => Float32Array::from(samples.as_slice()),
+                Sound::Stop => Float32Array::new_with_length(0),
+            })
+    }
+
+    /// The page has a microphone (`true`), or lost it or cut it (`false`).
+    #[wasm_bindgen]
+    pub fn set_mic(available: bool) {
+        with(|runtime| runtime.set_mic(available));
+    }
+
+    /// A block of the capture: mono samples at `rate` Hz. Only a take keeps them.
+    #[wasm_bindgen]
+    pub fn capture(block: &[f32], rate: u32) {
+        with(|runtime| runtime.capture(block, rate));
     }
 
     /// Forgets what the board kept and starts it again.

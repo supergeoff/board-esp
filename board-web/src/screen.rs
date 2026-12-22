@@ -22,7 +22,11 @@ use slint::{
     },
 };
 
-use crate::sim::{Saved, Scenario, SimBoard};
+use crate::{
+    recorder::Sound,
+    sim::{Saved, Scenario, SimBoard},
+    store,
+};
 
 /// Side of the round screen, in pixels.
 pub const SIZE: usize = 466;
@@ -70,6 +74,8 @@ struct Settings {
     battery: (bool, u8, bool),
     ble: bool,
     scenario: Scenario,
+    /// The page has a microphone.
+    mic: bool,
 }
 
 pub struct Runtime {
@@ -89,10 +95,20 @@ pub struct Runtime {
     /// The touch that woke the board is not counted, and neither is its end.
     swallow_touch: bool,
     settings: Settings,
+    /// The clip that the board keeps, kept across restarts.
+    clip: Option<Vec<u8>>,
+    /// A clip that the page has not saved yet.
+    clip_pending: Option<Vec<u8>>,
+    /// The saved values as the page last stored them.
+    written: String,
+    /// The speaker must be cut before the next sound, since the board was replaced.
+    cut_sound: bool,
 }
 
 impl Runtime {
-    pub fn new(now_ms: u64) -> Result<Runtime, PlatformError> {
+    /// `saved` and `clip` are what the page kept: the values of the board, and the file of the
+    /// last take.
+    pub fn new(now_ms: u64, saved: Saved, clip: Option<Vec<u8>>) -> Result<Runtime, PlatformError> {
         let window = new_window();
         let board = SimBoard::new(Saved::default(), 0);
         let mut runtime = Runtime {
@@ -114,10 +130,15 @@ impl Runtime {
                 battery: (true, 80, true),
                 ble: false,
                 scenario: Scenario::UpToDate,
+                mic: false,
             },
+            clip,
+            clip_pending: None,
+            written: store::encode(&saved),
+            cut_sound: false,
         };
         CLOCK_MS.set(now_ms);
-        runtime.boot(Saved::default())?;
+        runtime.boot(saved)?;
         Ok(runtime)
     }
 
@@ -128,7 +149,9 @@ impl Runtime {
         self.window = new_window();
         volume::set(saved.volume);
         let _ = volume::take_change();
-        self.board = SimBoard::new(saved, 0);
+        self.board = SimBoard::with_clip(saved, self.clip.clone(), 0);
+        self.board.set_mic(self.settings.mic);
+        self.cut_sound = true;
         let (present, percent, usb) = self.settings.battery;
         self.board.set_battery(present, percent, usb);
         self.board.set_ble(self.settings.ble);
@@ -153,6 +176,7 @@ impl Runtime {
             return self.black_frame();
         }
         self.board.advance(self.now_ms - self.boot_ms, unix);
+        self.keep_new_clip();
         if self.board.restart_due() && self.boot(self.board.saved()).is_err() {
             return None;
         }
@@ -259,9 +283,56 @@ impl Runtime {
         let _ = self.boot(self.board.saved());
     }
 
-    /// Forgets everything the board kept, and starts it again.
+    /// Forgets everything the board kept, the clip and the microphone included, and starts it
+    /// again. The page erases its own storage.
     pub fn reset(&mut self) {
+        self.clip = None;
+        self.clip_pending = None;
+        self.settings.mic = false;
+        self.written = store::encode(&Saved::default());
         let _ = self.boot(Saved::default());
+    }
+
+    fn keep_new_clip(&mut self) {
+        if let Some(file) = self.board.take_clip_change() {
+            self.clip = Some(file.clone());
+            self.clip_pending = Some(file);
+        }
+    }
+
+    /// The saved values as text, when they changed since the page last took them.
+    pub fn take_saved(&mut self) -> Option<String> {
+        let text = store::encode(&self.board.saved());
+        (text != self.written).then(|| {
+            self.written.clone_from(&text);
+            text
+        })
+    }
+
+    /// A new clip as base64, once.
+    pub fn take_clip(&mut self) -> Option<String> {
+        self.clip_pending
+            .take()
+            .map(|file| store::encode_clip(&file))
+    }
+
+    /// The next thing to do with the speaker.
+    pub fn next_sound(&mut self) -> Option<Sound> {
+        if std::mem::take(&mut self.cut_sound) {
+            return Some(Sound::Stop);
+        }
+        self.board.take_sound()
+    }
+
+    /// The page has a microphone, or lost it.
+    pub fn set_mic(&mut self, available: bool) {
+        self.settings.mic = available;
+        self.board.set_mic(available);
+    }
+
+    /// A block of the capture, mono, at `rate` Hz.
+    pub fn capture(&mut self, block: &[f32], rate: u32) {
+        self.board.push_capture(block, rate);
     }
 
     pub fn asleep(&self) -> bool {
@@ -313,7 +384,7 @@ mod tests {
 
     #[test]
     fn first_frame_is_drawn_and_the_next_is_not() {
-        let mut runtime = Runtime::new(0).unwrap();
+        let mut runtime = Runtime::new(0, Saved::default(), None).unwrap();
         let first = runtime.frame(0, 0).map(<[u8]>::len);
         assert_eq!(first, Some(SIZE * SIZE * 4));
         assert!(runtime.frame(10, 0).is_none());
@@ -321,7 +392,7 @@ mod tests {
 
     #[test]
     fn waking_swallows_the_touch_and_its_release() {
-        let mut runtime = Runtime::new(0).unwrap();
+        let mut runtime = Runtime::new(0, Saved::default(), None).unwrap();
         runtime.frame(0, 0);
         runtime.board.request_sleep(false).unwrap();
         assert!(runtime.frame(100, 0).is_some());
@@ -338,12 +409,71 @@ mod tests {
 
     #[test]
     fn a_button_wakes_without_counting() {
-        let mut runtime = Runtime::new(0).unwrap();
+        let mut runtime = Runtime::new(0, Saved::default(), None).unwrap();
         runtime.frame(0, 0);
         runtime.board.request_sleep(false).unwrap();
         runtime.frame(100, 0);
         runtime.press(true);
         assert!(!runtime.asleep());
         assert!(runtime.keys.is_empty());
+    }
+
+    #[test]
+    fn saved_values_are_written_only_on_change() {
+        let mut runtime = Runtime::new(0, Saved::default(), None).unwrap();
+        runtime.frame(0, 0);
+        assert_eq!(runtime.take_saved(), None);
+        runtime.board.set_volume(3);
+        assert!(runtime.take_saved().unwrap().contains("volume=3"));
+        assert_eq!(runtime.take_saved(), None);
+    }
+
+    #[test]
+    fn the_board_starts_from_what_the_page_kept() {
+        let saved = Saved {
+            volume: 4,
+            ..Saved::default()
+        };
+        let mut runtime = Runtime::new(0, saved.clone(), None).unwrap();
+        runtime.frame(0, 0);
+        assert_eq!(runtime.board.saved(), saved);
+        assert_eq!(runtime.take_saved(), None);
+    }
+
+    #[test]
+    fn a_kept_take_reaches_the_page_and_survives_a_wake() {
+        let mut runtime = Runtime::new(0, Saved::default(), None).unwrap();
+        runtime.set_mic(true);
+        assert!(runtime.board.mic_press());
+        runtime.capture(&vec![0.5; 16_001], 16_000);
+        runtime.board.mic_end(true);
+        runtime.frame(3_000, 0);
+        let text = runtime.take_clip().expect("a clip to save");
+        assert_eq!(runtime.take_clip(), None);
+        assert!(store::decode_clip(&text).is_some());
+        runtime.wake();
+        assert!(matches!(
+            runtime.board.storage(),
+            board_model::board::StorageState::Ready { clip: true, .. }
+        ));
+        assert_eq!(
+            runtime.board.mic_state(),
+            Some(board_model::mic::State::Idle)
+        );
+        assert_eq!(runtime.next_sound(), Some(Sound::Stop));
+    }
+
+    #[test]
+    fn reset_forgets_the_clip_and_the_microphone() {
+        let clip = store::clip_file(&[1; 8]);
+        let mut runtime = Runtime::new(0, Saved::default(), Some(clip)).unwrap();
+        runtime.set_mic(true);
+        runtime.board.set_volume(3);
+        runtime.reset();
+        assert_eq!(runtime.board.mic_state(), None);
+        assert_eq!(runtime.board.saved(), Saved::default());
+        assert_eq!(runtime.board.clip(), None);
+        assert_eq!(runtime.take_saved(), None);
+        assert_eq!(runtime.take_clip(), None);
     }
 }

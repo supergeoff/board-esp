@@ -19,6 +19,8 @@ use board_model::{
     soak_logic::{self, Outcome, Refusal, Soak, Verdict},
 };
 
+use crate::recorder::{Recorder, Sound};
+
 /// Password that the simulated protected networks accept.
 pub const PASSWORD: &str = "demo1234";
 
@@ -135,10 +137,11 @@ struct Sim {
     sleep: Option<bool>,
     soak: Option<Soak>,
     soak_requests: u64,
+    recorder: Recorder,
 }
 
 impl Sim {
-    fn new(saved: Saved, now_ms: u64) -> Sim {
+    fn new(saved: Saved, clip: Option<Vec<u8>>, now_ms: u64) -> Sim {
         let booted = BootInfo {
             version: saved.version,
             slot: saved.slot,
@@ -170,6 +173,7 @@ impl Sim {
             sleep: None,
             soak: None,
             soak_requests: 0,
+            recorder: Recorder::new(clip),
             saved,
         };
         let saved = sim.saved.network.is_some();
@@ -288,13 +292,17 @@ impl Sim {
         }
         self.run_install();
         self.run_soak();
+        self.recorder.advance(self.now_ms, self.saved.volume);
     }
 
     /// The earliest step that is due now, and whether it is the retry. The retry waits for a
     /// running job, so that it never overwrites it.
     fn next_due(&self) -> Option<(u64, bool)> {
         let job = self.job.as_ref().map(|(at, _)| (*at, false));
-        let retry = self.retry.filter(|_| self.job.is_none()).map(|at| (at, true));
+        let retry = self
+            .retry
+            .filter(|_| self.job.is_none())
+            .map(|at| (at, true));
         [job, retry]
             .into_iter()
             .flatten()
@@ -379,14 +387,35 @@ impl Sim {
         })
     }
 
+    /// A tone is played when the rules of the audio path allow it.
+    fn play(&mut self, level: u8) {
+        if rules::check_tone(level, true, self.recorder.state()).is_ok() {
+            self.recorder.tone(level, self.now_ms);
+        }
+    }
+
+    /// "Relire" starts under the rules of the board. The clip is read at once, since the
+    /// simulation has no flash to wait for.
+    fn request_replay(&mut self) {
+        let accepted = rules::replay_accepted(
+            self.recorder.storage(),
+            self.soak_active(),
+            false,
+            self.recorder.state(),
+        );
+        if accepted {
+            self.recorder.replay(self.now_ms, self.saved.volume);
+        }
+    }
+
     fn blocker(&self) -> Option<Blocker> {
         power_logic::blocker(rules::activity(SleepInputs {
             update: self.status,
             work: self.work(),
             self_test: false,
-            mic: None,
+            mic: self.recorder.state(),
             replay_pending: false,
-            tone: false,
+            tone: self.recorder.tone_active(self.now_ms),
             campaign: false,
             soak: self.soak_active(),
         }))
@@ -494,7 +523,12 @@ pub struct SimBoard(Rc<RefCell<Sim>>);
 impl SimBoard {
     /// A board that just started from `saved`. A saved network is joined again.
     pub fn new(saved: Saved, now_ms: u64) -> SimBoard {
-        SimBoard(Rc::new(RefCell::new(Sim::new(saved, now_ms))))
+        SimBoard::with_clip(saved, None, now_ms)
+    }
+
+    /// As `new`, with the clip that the board kept: the file as it was written.
+    pub fn with_clip(saved: Saved, clip: Option<Vec<u8>>, now_ms: u64) -> SimBoard {
+        SimBoard(Rc::new(RefCell::new(Sim::new(saved, clip, now_ms))))
     }
 
     /// Moves every timeline to `now_ms`. `unix` is the computer clock, in seconds.
@@ -520,6 +554,36 @@ impl SimBoard {
 
     pub fn set_scenario(&self, scenario: Scenario) {
         self.0.borrow_mut().scenario = scenario;
+    }
+
+    /// The page has a microphone, or lost it. Losing it cancels a take in progress.
+    pub fn set_mic(&self, available: bool) {
+        let mut sim = self.0.borrow_mut();
+        if available {
+            sim.recorder.enable();
+        } else {
+            sim.recorder.disable();
+        }
+    }
+
+    /// A block of the browser's capture, mono, at `rate` Hz.
+    pub fn push_capture(&self, block: &[f32], rate: u32) {
+        self.0.borrow_mut().recorder.push(block, rate);
+    }
+
+    /// The next thing to do with the speaker.
+    pub fn take_sound(&self) -> Option<Sound> {
+        self.0.borrow_mut().recorder.take_sound()
+    }
+
+    /// The clip that the last finished take made, once.
+    pub fn take_clip_change(&self) -> Option<Vec<u8>> {
+        self.0.borrow_mut().recorder.take_clip_change()
+    }
+
+    /// The clip that the board keeps.
+    pub fn clip(&self) -> Option<Vec<u8>> {
+        self.0.borrow().recorder.clip()
     }
 
     /// The install ended in a restart, which the page performs by building a new board.
@@ -564,39 +628,50 @@ impl Board for SimBoard {
         false
     }
 
-    fn play(&self, _level: u8) {}
+    fn play(&self, level: u8) {
+        self.0.borrow_mut().play(level);
+    }
 
     fn set_volume(&self, level: u8) {
-        self.0.borrow_mut().saved.volume = level;
-    }
-
-    fn mic_press(&self) -> bool {
-        false
-    }
-
-    fn mic_end(&self, _released: bool) {}
-
-    fn mic_state(&self) -> Option<mic::State> {
-        None
-    }
-
-    fn storage(&self) -> StorageState {
-        StorageState::Ready {
-            used_kib: 16,
-            free_kib: 4_080,
-            clip: false,
+        let mut sim = self.0.borrow_mut();
+        sim.saved.volume = level;
+        if level == 0 {
+            let now = sim.now_ms;
+            sim.recorder.mute(now);
         }
     }
 
+    fn mic_press(&self) -> bool {
+        let mut sim = self.0.borrow_mut();
+        let (now, from_test) = (sim.now_ms, sim.soak_active());
+        sim.recorder.press(now, from_test)
+    }
+
+    fn mic_end(&self, released: bool) {
+        let mut sim = self.0.borrow_mut();
+        let (now, level) = (sim.now_ms, sim.saved.volume);
+        sim.recorder.end(released, now, level);
+    }
+
+    fn mic_state(&self) -> Option<mic::State> {
+        self.0.borrow().recorder.state()
+    }
+
+    fn storage(&self) -> StorageState {
+        self.0.borrow().recorder.storage()
+    }
+
     fn take_replay_notice(&self) -> ReplayNotice {
-        ReplayNotice::None
+        self.0.borrow_mut().recorder.take_notice()
     }
 
     fn replay_pending(&self) -> bool {
         false
     }
 
-    fn request_replay(&self) {}
+    fn request_replay(&self) {
+        self.0.borrow_mut().request_replay();
+    }
 
     fn take_battery_change(&self) -> Option<Battery> {
         self.0.borrow_mut().take_battery_change()
@@ -978,5 +1053,322 @@ mod tests {
             };
             assert_eq!(board.network_status(), expected);
         }
+    }
+
+    use board_model::{
+        board::{ReplayNotice, StorageState},
+        mic::State,
+        persist_logic,
+        power_logic::Blocker,
+    };
+
+    use crate::{recorder::Sound, store};
+
+    fn listening() -> SimBoard {
+        let board = board();
+        board.set_mic(true);
+        board
+    }
+
+    /// A take of `seconds` of a steady sound, started and fed at 16 kHz. The resampler keeps the
+    /// last sample of a block until the next one comes, hence the one more.
+    fn record(board: &SimBoard, seconds: usize) {
+        assert!(board.mic_press());
+        board.push_capture(&vec![0.5; 16_000 * seconds + 1], 16_000);
+    }
+
+    fn sounds(board: &SimBoard) -> Vec<Sound> {
+        std::iter::from_fn(|| board.take_sound()).collect()
+    }
+
+    fn lengths(sounds: &[Sound]) -> Vec<Option<usize>> {
+        sounds
+            .iter()
+            .map(|sound| match sound {
+                Sound::Play(samples) => Some(samples.len()),
+                Sound::Stop => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mic_is_unavailable_until_enabled() {
+        let board = board();
+        assert_eq!(board.mic_state(), None);
+        assert!(!board.mic_press());
+        board.set_mic(true);
+        assert_eq!(board.mic_state(), Some(State::Idle));
+        board.set_mic(false);
+        assert_eq!(board.mic_state(), None);
+    }
+
+    #[test]
+    fn a_take_plays_a_then_b_and_is_kept() {
+        let board = listening();
+        record(&board, 1);
+        assert_eq!(board.mic_state(), Some(State::Recording));
+        board.mic_end(true);
+        assert_eq!(board.mic_state(), Some(State::PlayingA));
+        assert_eq!(lengths(&sounds(&board)), [Some(16_000)]);
+        board.advance(999, 0);
+        assert_eq!(board.mic_state(), Some(State::PlayingA));
+        board.advance(1_000, 0);
+        assert_eq!(board.mic_state(), Some(State::PlayingB));
+        assert_eq!(lengths(&sounds(&board)), [Some(16_000)]);
+        assert_eq!(board.take_clip_change(), None);
+        board.advance(2_000, 0);
+        assert_eq!(board.mic_state(), Some(State::Idle));
+        let file = board.take_clip_change().expect("the take is kept");
+        assert_eq!(file.len(), persist_logic::HEADER_BYTES + 16_000 * 4);
+        assert_eq!(board.take_clip_change(), None);
+        // 16 KiB, plus 64 020 bytes rounded up to 4 KiB.
+        assert_eq!(
+            board.storage(),
+            StorageState::Ready {
+                used_kib: 16 + 64,
+                free_kib: 4_096 - 80,
+                clip: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_long_gap_finishes_the_whole_take() {
+        let board = listening();
+        record(&board, 2);
+        board.mic_end(true);
+        board.advance(60_000, 0);
+        assert_eq!(board.mic_state(), Some(State::Idle));
+        assert!(board.take_clip_change().is_some());
+    }
+
+    #[test]
+    fn empty_storage_shows_16_kib() {
+        assert_eq!(
+            board().storage(),
+            StorageState::Ready {
+                used_kib: 16,
+                free_kib: 4_080,
+                clip: false
+            }
+        );
+    }
+
+    #[test]
+    fn take_stops_after_five_seconds() {
+        let board = listening();
+        record(&board, 1);
+        board.advance(4_999, 0);
+        assert_eq!(board.mic_state(), Some(State::Recording));
+        board.advance(5_000, 0);
+        assert_eq!(board.mic_state(), Some(State::Waiting));
+        // Later blocks are dropped, and the release still plays what was captured.
+        board.push_capture(&vec![0.5; 16_000], 16_000);
+        board.mic_end(true);
+        assert_eq!(lengths(&sounds(&board)), [Some(16_000)]);
+    }
+
+    #[test]
+    fn a_take_stops_at_five_seconds_of_samples() {
+        let board = listening();
+        record(&board, 7);
+        assert_eq!(board.mic_state(), Some(State::Waiting));
+        board.mic_end(true);
+        assert_eq!(lengths(&sounds(&board)), [Some(80_000)]);
+    }
+
+    #[test]
+    fn samples_outside_a_take_are_dropped() {
+        let board = listening();
+        board.push_capture(&vec![0.5; 16_000], 16_000);
+        assert!(board.mic_press());
+        board.mic_end(true);
+        assert_eq!(board.mic_state(), Some(State::Idle));
+        assert!(sounds(&board).is_empty());
+    }
+
+    #[test]
+    fn a_48_khz_take_lasts_as_long() {
+        let board = listening();
+        assert!(board.mic_press());
+        for _ in 0..10 {
+            board.push_capture(&vec![0.5; 4_800], 48_000);
+        }
+        board.mic_end(true);
+        let played = lengths(&sounds(&board))[0].unwrap();
+        assert!((15_990..=16_000).contains(&played), "{played}");
+    }
+
+    #[test]
+    fn cancelled_take_keeps_the_previous_clip() {
+        let previous = store::clip_file(&[9; 400]);
+        let board = SimBoard::with_clip(Saved::default(), Some(previous.clone()), 0);
+        board.set_mic(true);
+        record(&board, 1);
+        board.mic_end(false);
+        assert_eq!(board.mic_state(), Some(State::Idle));
+        board.advance(10_000, 0);
+        assert_eq!(board.take_clip_change(), None);
+        assert!(sounds(&board).is_empty());
+        assert_eq!(board.clip(), Some(previous));
+    }
+
+    #[test]
+    fn a_second_take_replaces_the_clip() {
+        let board = SimBoard::with_clip(Saved::default(), Some(store::clip_file(&[9; 400])), 0);
+        board.set_mic(true);
+        record(&board, 1);
+        board.mic_end(true);
+        board.advance(2_000, 0);
+        let file = board.take_clip_change().unwrap();
+        assert_eq!(board.clip(), Some(file));
+    }
+
+    #[test]
+    fn damaged_clip_is_unreadable() {
+        for clip in [vec![1, 2, 3], store::clip_file(&[1; 8])[..24].to_vec()] {
+            let board = SimBoard::with_clip(Saved::default(), Some(clip), 0);
+            board.set_mic(true);
+            assert!(matches!(
+                board.storage(),
+                StorageState::Ready { clip: true, .. }
+            ));
+            board.request_replay();
+            assert_eq!(board.take_replay_notice(), ReplayNotice::Unreadable);
+            assert_eq!(board.take_replay_notice(), ReplayNotice::None);
+            assert_eq!(board.mic_state(), Some(State::Idle));
+            assert!(sounds(&board).is_empty());
+        }
+    }
+
+    #[test]
+    fn replay_plays_both_channels_without_keeping_the_clip() {
+        let data = vec![0x40; 16_000 * 4];
+        let board = SimBoard::with_clip(Saved::default(), Some(store::clip_file(&data)), 0);
+        board.set_mic(true);
+        board.request_replay();
+        assert_eq!(board.mic_state(), Some(State::PlayingA));
+        assert_eq!(board.sleep_blocker(), Some(Blocker::Playback));
+        board.advance(2_000, 0);
+        assert_eq!(board.mic_state(), Some(State::Idle));
+        assert_eq!(lengths(&sounds(&board)), [Some(16_000), Some(16_000)]);
+        assert_eq!(board.take_clip_change(), None);
+    }
+
+    #[test]
+    fn replay_needs_a_clip_and_an_idle_microphone() {
+        let board = listening();
+        board.request_replay();
+        assert_eq!(board.mic_state(), Some(State::Idle));
+        let kept = SimBoard::with_clip(Saved::default(), Some(store::clip_file(&[1; 8])), 0);
+        kept.request_replay();
+        assert_eq!(kept.mic_state(), None, "the microphone is not enabled");
+        assert!(sounds(&kept).is_empty());
+    }
+
+    #[test]
+    fn volume_zero_stops_the_playback() {
+        let board = listening();
+        record(&board, 1);
+        board.mic_end(true);
+        sounds(&board);
+        board.set_volume(0);
+        assert_eq!(board.mic_state(), Some(State::Idle));
+        assert_eq!(lengths(&sounds(&board)), [None]);
+        board.advance(5_000, 0);
+        assert_eq!(board.take_clip_change(), None);
+        assert!(sounds(&board).is_empty());
+    }
+
+    #[test]
+    fn a_take_released_at_volume_zero_plays_nothing() {
+        let board = listening();
+        board.set_volume(0);
+        record(&board, 1);
+        board.mic_end(true);
+        assert_eq!(board.mic_state(), Some(State::Idle));
+        assert!(sounds(&board).is_empty());
+    }
+
+    #[test]
+    fn turning_the_microphone_off_cancels_the_take() {
+        let board = listening();
+        record(&board, 1);
+        board.set_mic(false);
+        assert_eq!(board.mic_state(), None);
+        board.advance(10_000, 0);
+        assert_eq!(board.take_clip_change(), None);
+        board.set_mic(true);
+        assert_eq!(board.mic_state(), Some(State::Idle));
+        assert!(board.mic_press());
+    }
+
+    #[test]
+    fn turning_the_microphone_off_stops_a_playback() {
+        let board = listening();
+        record(&board, 1);
+        board.mic_end(true);
+        sounds(&board);
+        board.set_mic(false);
+        assert_eq!(lengths(&sounds(&board)), [None]);
+        board.advance(5_000, 0);
+        assert_eq!(board.take_clip_change(), None);
+    }
+
+    #[test]
+    fn tone_follows_the_board_rules() {
+        let board = board();
+        board.play(0);
+        assert!(sounds(&board).is_empty(), "muted");
+        // The microphone is not enabled, which counts as idle: the tone plays.
+        board.play(4);
+        assert_eq!(lengths(&sounds(&board)), [Some(board_model::tone::FRAMES)]);
+        assert_eq!(board.sleep_blocker(), Some(Blocker::Playback));
+        board.advance(203, 0);
+        assert_eq!(board.sleep_blocker(), Some(Blocker::Playback));
+        board.advance(204, 0);
+        assert_eq!(board.sleep_blocker(), None);
+    }
+
+    #[test]
+    fn tone_is_refused_during_a_take() {
+        let board = listening();
+        record(&board, 1);
+        board.play(2);
+        assert!(sounds(&board).is_empty());
+        board.mic_end(true);
+        sounds(&board);
+        board.play(2);
+        assert!(sounds(&board).is_empty());
+    }
+
+    #[test]
+    fn muting_cuts_a_tone() {
+        let board = board();
+        board.play(3);
+        sounds(&board);
+        board.set_volume(0);
+        assert_eq!(lengths(&sounds(&board)), [None]);
+        assert_eq!(board.sleep_blocker(), None);
+    }
+
+    #[test]
+    fn the_microphone_blocks_the_sleep() {
+        let board = listening();
+        assert_eq!(board.sleep_blocker(), None);
+        record(&board, 1);
+        assert_eq!(board.sleep_blocker(), Some(Blocker::Recording));
+        board.advance(5_000, 0);
+        assert_eq!(board.mic_state(), Some(State::Waiting));
+        assert_eq!(board.sleep_blocker(), Some(Blocker::Recording));
+        board.mic_end(true);
+        assert_eq!(board.sleep_blocker(), Some(Blocker::Playback));
+    }
+
+    #[test]
+    fn a_pressed_microphone_refuses_a_second_press() {
+        let board = listening();
+        assert!(board.mic_press());
+        assert!(!board.mic_press());
     }
 }
