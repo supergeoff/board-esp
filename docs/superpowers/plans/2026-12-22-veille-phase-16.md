@@ -19,7 +19,7 @@
 - Firmware : `export PATH="$HOME/.rustup/toolchains/esp/xtensa-esp-elf/esp-16.1.0_20260609/xtensa-esp-elf/bin:$PATH" CARGO_TARGET_DIR=$HOME/.cache/board-esp-mac-build`. « Les quatre compilations » désigne `cargo +esp build`, `cargo +esp build --release`, `cargo +esp build --features nlms` et `cargo +esp build --features ota-broken`, suivies de `cargo +esp fmt -- --check`. Seul l'avertissement RWX de l'éditeur de liens est attendu. `cargo +esp clippy` échoue déjà avec des erreurs `large_stack_frames` sur `main` : la branche n'en ajoute aucune.
 - Version `0.6.0`. La table de partitions ne change pas.
 - Valeurs de la spec : veille automatique après 120 000 ms ; attente du repos des broches de 5 s au plus ; répétition du journal de réveil 10 s après le démarrage ; ALDO1 est le bit 0 du registre 0x90.
-- Broches : tactile GPIO 11 (réveil au niveau bas, tirage interne vers le haut), BOOT GPIO 0 (bas), PWR GPIO 3 (haut). Sorties verrouillées : GPIO 2 haut, GPIO 1 haut, GPIO 46 bas.
+- Broches : tactile GPIO 11 (réveil au niveau bas, tirage interne vers le haut), BOOT GPIO 0 (bas), PWR GPIO 3 (haut). Sorties verrouillées : GPIO 2 haut et GPIO 1 haut. GPIO 46 est mis au niveau bas avant la veille, puis la résistance externe R31 (10 kΩ vers la masse) garde l'amplificateur éteint.
 - Textes de l'écran en français, exactement ceux des tests. Chaque nouveau caractère s'ajoute à une liste de glyphes cachée de `ui/phase3.slint`.
 - Code et commentaires en anglais. Un commit par tâche au moins, terminé par `Co-Authored-By: Claude Code <noreply@anthropic.com>`. Chaque fonction reste sous une complexité de 10.
 
@@ -80,7 +80,7 @@
   1. Signaler `bus_task` et attendre sa fin 1 s au plus.
   2. Créer les trois entrées de réveil par `steal()` et `Input::new`, avec `Pull::Up` pour GPIO 11. Un commentaire `SAFETY` explique que les tâches qui possèdent ces broches n'écrivent rien et que le programme s'arrête ici.
   3. Attendre que les trois broches soient au repos pendant 50 ms de suite, en vidant `TOUCH_EVENTS` et `BUTTON_EVENTS` à chaque passage de 10 ms. Après 5 s, journaliser les broches fautives et appeler `software_reset()`.
-  4. Verrouiller les sorties par les registres, car leurs `Output` appartiennent à d'autres tâches et une nouvelle création relâcherait brièvement les lignes de réinitialisation : `LPWR::regs().pad_hold()` avec `touch_pad1` et `touch_pad2` à 1, et le bit 25 de `dig_pad_hold` (GPIO 46). C'est ce que fait `set_pad_hold`. Les `Output::new` du démarrage suivant libèrent ces verrous.
+  4. Mettre GPIO 46 au niveau bas, puis verrouiller GPIO 1 et GPIO 2 par les registres, car leurs `Output` appartiennent à d'autres tâches et une nouvelle création relâcherait brièvement les lignes de réinitialisation : `LPWR::regs().pad_hold()` avec `touch_pad1` et `touch_pad2` à 1. C'est ce que fait `set_pad_hold`. Les `Output::new` du démarrage suivant libèrent ces verrous.
   5. Dans `critical_section::with` : appliquer `WakeupConfig::default().with_low_power_path(true)` à chaque entrée, appeler `listen` avec `Event::LowLevel` (GPIO 11 et GPIO 0) ou `Event::HighLevel` (GPIO 3), puis `LowPower::new(lpwr).sleep_deep_with_rejection(RtcSleepConfig::deep())`. Sans cette section, le gestionnaire d'interruption asynchrone des broches retirerait l'écoute avant la veille.
   6. Si l'appel revient, appeler `software_reset()`.
 
@@ -150,7 +150,7 @@ Cette tâche se fait avec supergeoff, après son accord pour le flash.
   2. Écran : impulsion basse de 10 ms sur GPIO 1, 150 ms d'attente, puis `0x11` (120 ms), `0x28` et `0x10` (120 ms), envoyés en SPI par GPIO 38 (horloge), 12 (sélection) et 4 (donnée), avec l'en-tête `0x02, 0x00, <commande>, 0x00`.
   3. Tactile : impulsion basse de 10 ms sur GPIO 2, puis 150 ms d'attente, et aucune commande de veille.
   4. I2C sur GPIO 15 et 14 à 100 kHz : IMU et ALDO1 comme `bus_task`.
-  5. 10 s après le démarrage : `rtc_gpio_hold_en` sur GPIO 1 et 2, `gpio_hold_en` sur GPIO 46 avec `gpio_deep_sleep_hold_en`, tirage RTC vers le haut sur GPIO 11, `ext1` au niveau bas sur GPIO 0 et 11, `ext0` au niveau haut sur GPIO 3, puis `esp_deep_sleep_start`. Au démarrage, le programme libère d'abord ces verrous et journalise la cause du réveil.
+  5. 10 s après le démarrage : `rtc_gpio_hold_en` sur GPIO 1 et 2, tirage RTC vers le haut sur GPIO 11, `ext1` au niveau bas sur GPIO 0 et 11, `ext0` au niveau haut sur GPIO 3, puis `esp_deep_sleep_start`. Au démarrage, le programme libère d'abord ces verrous et journalise la cause du réveil.
 - [ ] **Step 3: Compiler.** Attendu : `veille.bin` existe et `espflash` n'est pas appelé. Le README donne la commande de compilation, la commande d'écriture et le mode de veille par défaut de chaque plateforme.
 - [ ] **Step 4: Committer** (`Add the C reference for the sleep current`), puis faire relire toute la branche par un agent (`requesting-code-review`) et traiter ses remarques.
 
