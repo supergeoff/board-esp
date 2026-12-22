@@ -253,6 +253,26 @@ fn notice_text(notice: ReplayNotice) -> &'static str {
     }
 }
 
+/// « Relire » needs a saved clip, no soak test and no replay already requested, with the
+/// microphone idle.
+fn replay_possible(board: &impl Board, idle: bool, state: StorageState) -> bool {
+    idle && !board.soak_active()
+        && !board.replay_pending()
+        && matches!(state, StorageState::Ready { clip: true, .. })
+}
+
+/// The notice under « Relire »: a new one replaces the shown one, which stays only while the
+/// microphone is idle.
+fn next_notice(shown: ReplayNotice, idle: bool, arrived: ReplayNotice) -> ReplayNotice {
+    if arrived != ReplayNotice::None {
+        arrived
+    } else if idle {
+        shown
+    } else {
+        ReplayNotice::None
+    }
+}
+
 /// The values that the screen shows now, so that a text is formatted and written only when its
 /// source changes. They live on the heap with the rest of the application state.
 pub struct Shown {
@@ -302,24 +322,11 @@ impl Shown {
         }
         let idle = board.mic_state() == Some(mic::State::Idle);
         let arrived = board.take_replay_notice();
-        let held = if idle {
-            self.notice
-        } else {
-            ReplayNotice::None
-        };
-        let notice = if arrived == ReplayNotice::None {
-            held
-        } else {
-            arrived
-        };
+        let notice = next_notice(self.notice, idle, arrived);
         if core::mem::replace(&mut self.notice, notice) != notice {
             ui.set_replay_notice(notice_text(notice).into());
         }
-        let enabled = !nlms
-            && idle
-            && !board.soak_active()
-            && !board.replay_pending()
-            && matches!(state, StorageState::Ready { clip: true, .. });
+        let enabled = !nlms && replay_possible(board, idle, state);
         if ui.get_replay_enabled() != enabled {
             ui.set_replay_enabled(enabled);
         }

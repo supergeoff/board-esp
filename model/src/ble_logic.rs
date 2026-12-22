@@ -1,7 +1,7 @@
 //! Pure logic of the BLE link: it reads a volume written by the phone, derives the static random
 //! address from the efuse MAC, and gives the status text of the main screen.
 //!
-//! This file uses `core` only, so `rustc --test` runs its tests on the Mac.
+//! This file uses `core` only, so `cargo test` in `model/` runs its tests on the Mac.
 
 /// Reason why `parse_volume` refuses a written value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

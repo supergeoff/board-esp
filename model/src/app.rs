@@ -4,6 +4,8 @@
 use alloc::rc::Rc;
 use core::cell::RefCell;
 
+use log::error;
+
 use slint::{
     ComponentHandle, LogicalPosition, PlatformError, Window,
     platform::{PointerEventButton, WindowEvent},
@@ -178,8 +180,9 @@ impl<B: Board + 'static> App<B> {
                     self.ui.set_touch_active(false);
                 }
             }
-            // A failed dispatch drops the event: the next one starts a new gesture.
-            let _ = dispatch_touch(self.ui.window(), event);
+            if let Err(err) = dispatch_touch(self.ui.window(), event) {
+                error!("Slint: pointer dispatch failed: {err}");
+            }
         }
         seen
     }

@@ -1,7 +1,7 @@
 //! Pure logic of the ten-minute coexistence test: it starts only when every link is ready, counts
 //! the incidents as deltas from the start, keeps the minimums, and gives the verdict.
 //!
-//! This file uses `core` only, so `rustc --test` runs its tests on the Mac.
+//! This file uses `core` only, so `cargo test` in `model/` runs its tests on the Mac.
 
 /// Length of the test, in milliseconds.
 pub const DURATION_MS: u64 = 600_000;
@@ -107,7 +107,8 @@ pub struct Counters {
 }
 
 /// State of one run of the test.
-// The derived `Debug` and `PartialEq` touch every field in one frame, which is fine off the loop.
+// The derived `Debug` and `PartialEq` copy every field in one frame. `PartialEq` runs each turn of
+// the soak screen, but the frame only lives for the comparison and is not part of a task's future.
 #[allow(clippy::large_stack_frames)]
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Soak {

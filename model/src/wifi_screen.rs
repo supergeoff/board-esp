@@ -46,6 +46,24 @@ struct Attempt {
     connecting: bool,
 }
 
+/// The result of an attempt for a radio status: `None` while it goes on, `Ok` once the link has an
+/// address, `Err` with the text of its failure.
+fn attempt_outcome(
+    status: Status,
+    connecting: bool,
+    settled: bool,
+) -> Option<Result<(), &'static str>> {
+    match status {
+        Status::Fetching | Status::Ready | Status::Failed(Failure::Time) if connecting => {
+            Some(Ok(()))
+        }
+        Status::Failed(Failure::Auth) if settled => Some(Err(AUTH_REFUSED)),
+        Status::Failed(Failure::Dhcp) if settled => Some(Err(DHCP_FAILED)),
+        Status::Failed(Failure::Radio) if settled => Some(Err(RADIO_FAILED)),
+        _ => None,
+    }
+}
+
 /// Wi-Fi menu. The callbacks change this state. `update`, called once per frame, takes the radio
 /// results and writes the changes to the Slint properties, so only the loop writes them.
 ///
@@ -386,16 +404,8 @@ impl<B: Board> WifiScreen<B> {
             attempt.connecting = true;
         }
         let settled = attempt.connecting || now_ms.saturating_sub(attempt.started_ms) >= SETTLE_MS;
-        let outcome = match status {
-            Status::Fetching | Status::Ready | Status::Failed(Failure::Time)
-                if attempt.connecting =>
-            {
-                Ok(())
-            }
-            Status::Failed(Failure::Auth) if settled => Err(AUTH_REFUSED),
-            Status::Failed(Failure::Dhcp) if settled => Err(DHCP_FAILED),
-            Status::Failed(Failure::Radio) if settled => Err(RADIO_FAILED),
-            _ => return,
+        let Some(outcome) = attempt_outcome(status, attempt.connecting, settled) else {
+            return;
         };
         self.attempt = None;
         self.dirty = true;

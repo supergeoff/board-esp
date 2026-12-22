@@ -5,6 +5,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
     rc::Rc,
+    sync::{Mutex, MutexGuard},
 };
 
 use board_model::{
@@ -37,6 +38,9 @@ impl Platform for TestPlatform {
     }
 }
 
+/// The volume is a global of the crate, so the tests run one at a time.
+static LOCK: Mutex<()> = Mutex::new(());
+
 thread_local! {
     static INSTALLED: Cell<bool> = const { Cell::new(false) };
 }
@@ -66,6 +70,11 @@ struct State {
     blocker: Cell<Option<Blocker>>,
     sleep_requested: Cell<bool>,
     volumes: RefCell<Vec<u8>>,
+    storage: Cell<StorageState>,
+    mic: Cell<Option<mic::State>>,
+    notice: Cell<ReplayNotice>,
+    soak: Cell<Option<(Soak, u64)>>,
+    soak_ok: Cell<bool>,
 }
 
 #[derive(Clone)]
@@ -84,6 +93,11 @@ impl Fake {
             blocker: Cell::new(None),
             sleep_requested: Cell::new(false),
             volumes: RefCell::new(Vec::new()),
+            storage: Cell::new(StorageState::Pending),
+            mic: Cell::new(Some(mic::State::Idle)),
+            notice: Cell::new(ReplayNotice::None),
+            soak: Cell::new(None),
+            soak_ok: Cell::new(false),
         }))
     }
 
@@ -147,13 +161,13 @@ impl Board for Fake {
     }
     fn mic_end(&self, _released: bool) {}
     fn mic_state(&self) -> Option<mic::State> {
-        Some(mic::State::Idle)
+        self.0.mic.get()
     }
     fn storage(&self) -> StorageState {
-        StorageState::Pending
+        self.0.storage.get()
     }
     fn take_replay_notice(&self) -> ReplayNotice {
-        ReplayNotice::None
+        self.0.notice.replace(ReplayNotice::None)
     }
     fn replay_pending(&self) -> bool {
         false
@@ -184,7 +198,11 @@ impl Board for Fake {
         self.0.sleep_requested.get().then_some(Ok(()))
     }
     fn soak_start(&self) -> Result<(), Refusal> {
-        Err(Refusal::Nlms)
+        if self.0.soak_ok.get() {
+            Ok(())
+        } else {
+            Err(Refusal::Nlms)
+        }
     }
     fn soak_stop(&self) {}
     fn soak_clear(&self) {}
@@ -192,14 +210,15 @@ impl Board for Fake {
         false
     }
     fn soak(&self) -> Option<(Soak, u64)> {
-        None
+        self.0.soak.get()
     }
     fn ble_status(&self) -> BleStatus {
         BleStatus::Advertising
     }
 }
 
-fn app() -> (App<Fake>, Fake) {
+fn app() -> (App<Fake>, Fake, MutexGuard<'static, ()>) {
+    let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     install_platform();
     // The volume is global: every test starts from the level of the boot.
     volume::set(volume::INITIAL);
@@ -208,7 +227,7 @@ fn app() -> (App<Fake>, Fake) {
     let app = App::new(fake.clone(), false).expect("scene");
     app.ui().window().set_size(PhysicalSize::new(466, 466));
     app.ui().show().expect("show");
-    (app, fake)
+    (app, fake, guard)
 }
 
 fn step_with(
@@ -258,7 +277,7 @@ fn type_and_connect(app: &App<Fake>, now_ms: u64) {
 
 #[test]
 fn status_line_opens_the_list() {
-    let (app, fake) = app();
+    let (app, fake, _guard) = app();
     step(&app, 0);
     let events = vec![touch::Event::Press(233, 60), touch::Event::Release(233, 60)];
     step_with(&app, 10, events, &[], None);
@@ -268,7 +287,7 @@ fn status_line_opens_the_list() {
 
 #[test]
 fn accepted_password_returns_to_main() {
-    let (app, fake) = app();
+    let (app, fake, _guard) = app();
     open_password_screen(&app, &fake);
     fake.0.status.set(Status::Connecting);
     type_and_connect(&app, 100);
@@ -282,7 +301,7 @@ fn accepted_password_returns_to_main() {
 
 #[test]
 fn refused_password_keeps_the_screen() {
-    let (app, fake) = app();
+    let (app, fake, _guard) = app();
     open_password_screen(&app, &fake);
     fake.0.status.set(Status::Connecting);
     type_and_connect(&app, 100);
@@ -294,7 +313,7 @@ fn refused_password_keeps_the_screen() {
 
 #[test]
 fn busy_network_shows_its_text() {
-    let (app, fake) = app();
+    let (app, fake, _guard) = app();
     open_password_screen(&app, &fake);
     fake.0.accept.set(false);
     type_and_connect(&app, 100);
@@ -304,7 +323,7 @@ fn busy_network_shows_its_text() {
 
 #[test]
 fn failure_without_connecting_waits_one_second() {
-    let (app, fake) = app();
+    let (app, fake, _guard) = app();
     open_password_screen(&app, &fake);
     type_and_connect(&app, 0);
     fake.0.status.set(Status::Failed(Failure::Dhcp));
@@ -317,7 +336,7 @@ fn failure_without_connecting_waits_one_second() {
 
 #[test]
 fn available_update_enables_install() {
-    let (app, fake) = app();
+    let (app, fake, _guard) = app();
     app.ui().invoke_open_wifi();
     app.ui().invoke_open_update();
     let newer = Version {
@@ -334,7 +353,7 @@ fn available_update_enables_install() {
 
 #[test]
 fn refused_sleep_shows_its_reason() {
-    let (app, fake) = app();
+    let (app, fake, _guard) = app();
     app.ui().invoke_open_wifi();
     app.ui().invoke_open_update();
     fake.0.blocker.set(Some(Blocker::Recording));
@@ -345,7 +364,7 @@ fn refused_sleep_shows_its_reason() {
 
 #[test]
 fn idle_on_battery_asks_for_sleep() {
-    let (app, fake) = app();
+    let (app, fake, _guard) = app();
     fake.0.on_battery.set(true);
     assert_eq!(step(&app, 0), Step::Continue);
     assert_eq!(step(&app, 119_999), Step::Continue);
@@ -357,7 +376,7 @@ fn idle_on_battery_asks_for_sleep() {
 
 #[test]
 fn idle_on_usb_never_asks_for_sleep() {
-    let (app, fake) = app();
+    let (app, fake, _guard) = app();
     step(&app, 0);
     step(&app, 500_000);
     assert!(!fake.0.sleep_requested.get());
@@ -365,7 +384,7 @@ fn idle_on_usb_never_asks_for_sleep() {
 
 #[test]
 fn buttons_change_the_volume() {
-    let (app, fake) = app();
+    let (app, fake, _guard) = app();
     step_with(&app, 0, Vec::new(), &[Key::Pwr], None);
     assert_eq!(app.ui().get_volume(), 2);
     step_with(&app, 10, Vec::new(), &[Key::Boot], None);
@@ -377,7 +396,7 @@ fn buttons_change_the_volume() {
 
 #[test]
 fn tilt_moves_the_disk() {
-    let (app, _fake) = app();
+    let (app, _fake, _guard) = app();
     let before = app.ui().get_disk_y();
     let sample = TiltSample {
         accel_g: [0.3, 0.0],
@@ -385,4 +404,52 @@ fn tilt_moves_the_disk() {
     };
     step_with(&app, 0, Vec::new(), &[], Some(sample));
     assert!(app.ui().get_disk_y() > before);
+}
+
+#[test]
+fn soak_screen_shows_its_text() {
+    let (app, fake, _guard) = app();
+    fake.0.soak_ok.set(true);
+    app.ui().invoke_open_wifi();
+    app.ui().invoke_open_update();
+    app.ui().invoke_soak_start();
+    fake.0.soak.set(Some((Soak::new(0, 0, 0), 1_000)));
+    step(&app, 1_000);
+    assert_eq!(app.ui().get_screen(), 4);
+    assert_eq!(app.ui().get_soak_title(), "Essai : 9:59");
+    assert!(app.ui().get_soak_running());
+    let lines = app.ui().get_soak_lines().to_string();
+    assert!(lines.starts_with("Wi-Fi : 0 perte\nHTTPS : 0 ok, 0 échec, 0 sautée\n"));
+    assert!(lines.ends_with("Images/s min : —"));
+    fake.0.soak.set(Some((Soak::new(0, 0, 0), 600_000)));
+    step(&app, 600_000);
+    assert_eq!(app.ui().get_soak_title(), "Essai réussi");
+    assert!(!app.ui().get_soak_running());
+}
+
+#[test]
+fn storage_enables_replay_and_shows_notices() {
+    let (app, fake, _guard) = app();
+    step(&app, 0);
+    assert!(!app.ui().get_replay_enabled());
+    fake.0.storage.set(StorageState::Ready {
+        used_kib: 4,
+        free_kib: 100,
+        clip: true,
+    });
+    step(&app, 10);
+    assert!(app.ui().get_replay_enabled());
+    assert_eq!(
+        app.ui().get_storage_line(),
+        "Stockage : 4 Kio occupés, 100 Kio libres"
+    );
+    fake.0.notice.set(ReplayNotice::Unreadable);
+    step(&app, 20);
+    assert_eq!(app.ui().get_replay_notice(), "Enregistrement illisible");
+    step(&app, 30);
+    assert_eq!(app.ui().get_replay_notice(), "Enregistrement illisible");
+    fake.0.mic.set(Some(mic::State::Recording));
+    step(&app, 40);
+    assert_eq!(app.ui().get_replay_notice(), "");
+    assert!(!app.ui().get_replay_enabled());
 }

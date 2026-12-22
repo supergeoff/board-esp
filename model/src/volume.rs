@@ -1,7 +1,7 @@
 //! Shared volume level. The button path and the BLE path both write it, and the Slint loop reads
 //! the change mark to update the screen and the audio.
 //!
-//! This file uses `core` only, so `rustc --test` runs its tests on the Mac.
+//! This file uses `core` only, so `cargo test` in `model/` runs its tests on the Mac.
 
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 

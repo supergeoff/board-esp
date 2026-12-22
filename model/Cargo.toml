@@ -17,6 +17,7 @@ std = ["slint/std"]
 nlms = []
 
 [dependencies]
+log = { version = "0.4.27", default-features = false }
 slint = { version = "=1.19.1", default-features = false, features = ["compat-1-2", "renderer-software"] }
 
 [build-dependencies]

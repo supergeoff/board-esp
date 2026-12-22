@@ -346,6 +346,7 @@ dependencies = [
 name = "board-model"
 version = "0.1.0"
 dependencies = [
+ "log",
  "slint",
  "slint-build",
 ]

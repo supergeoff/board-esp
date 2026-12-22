@@ -1,7 +1,7 @@
 //! Pure logic of the persistence: the header of the saved microphone clip, its checksum, the
 //! encoding of the volume, and the delay before a changed volume is saved.
 //!
-//! This file uses `core` only, so `rustc --test` runs its tests on the Mac.
+//! This file uses `core` only, so `cargo test` in `model/` runs its tests on the Mac.
 
 /// Bytes of the header that starts a saved clip.
 pub const HEADER_BYTES: usize = 20;
