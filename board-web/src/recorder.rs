@@ -275,3 +275,32 @@ impl Recorder {
         self.outbox.pop_front()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_of_one_take_are_resampled_as_one_signal() {
+        let signal: Vec<f32> = (0..3_000).map(|n| (n as f32 * 0.01).sin() * 0.5).collect();
+        let take = |blocks: usize| {
+            let mut recorder = Recorder::new(None);
+            recorder.enable();
+            assert!(recorder.press(0, false));
+            for block in signal.chunks(blocks) {
+                recorder.push(block, 48_000);
+            }
+            recorder.take
+        };
+        assert_eq!(take(1_000), take(3_000));
+    }
+
+    #[test]
+    fn one_tone_waits_and_the_next_is_refused() {
+        let mut recorder = Recorder::new(None);
+        assert!(recorder.tone(1, 0));
+        assert!(recorder.tone(1, 0));
+        assert!(!recorder.tone(1, 0));
+        assert_eq!(recorder.outbox.len(), 2);
+    }
+}
