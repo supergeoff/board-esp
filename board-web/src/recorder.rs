@@ -98,12 +98,19 @@ impl Recorder {
         self.take.clear();
         self.resampler = None;
         if playing {
-            self.outbox.push_back(Sound::Stop);
+            self.cut();
         }
     }
 
+    /// Cuts the sound, including what the page has not taken yet.
+    fn cut(&mut self) {
+        self.outbox.clear();
+        self.outbox.push_back(Sound::Stop);
+    }
+
     pub fn press(&mut self, now_ms: u64, from_test: bool) -> bool {
-        if !self.enabled || self.state != State::Idle {
+        // As the board, a take does not start over a tone.
+        if !self.enabled || self.state != State::Idle || self.tone_active(now_ms) {
             return false;
         }
         self.state = self.state.next(Event::Press);
@@ -140,13 +147,14 @@ impl Recorder {
         self.resampler = None;
         self.state = self.state.end(released, self.take.len(), level);
         if self.state == State::PlayingA {
-            self.start_stage(now_ms, Channel::A, level, false);
+            self.start_stage(now_ms, now_ms, Channel::A, level, false);
         } else {
             self.take.clear();
         }
     }
 
-    /// Plays the saved clip. The caller has checked that a replay is accepted.
+    /// Plays the saved clip, after the tones that are queued. The caller has checked that a
+    /// replay is accepted.
     pub fn replay(&mut self, now_ms: u64, level: u8) {
         let max = mic::max_bytes(tone::SAMPLE_RATE);
         let file = self.clip.as_deref().unwrap_or_default();
@@ -155,18 +163,23 @@ impl Recorder {
         } else if level != 0 {
             self.take = file[persist_logic::HEADER_BYTES..].to_vec();
             self.state = self.state.next(Event::Replay);
-            self.start_stage(now_ms, Channel::A, level, true);
+            let start = now_ms.max(self.tone_until_ms);
+            self.start_stage(start, now_ms, Channel::A, level, true);
         }
     }
 
-    fn start_stage(&mut self, at_ms: u64, channel: Channel, level: u8, replay: bool) {
+    /// A stage that starts at `at_ms`, seen at `now_ms`: the part that is over is not queued,
+    /// so what the page plays never outlives the state.
+    fn start_stage(&mut self, at_ms: u64, now_ms: u64, channel: Channel, level: u8, replay: bool) {
         let samples = sound::clip(&self.take, channel, level);
         let duration = samples.len() as u64 * 1_000 / u64::from(tone::SAMPLE_RATE);
-        self.playing = Some(Playing {
-            end_ms: at_ms + duration,
-            replay,
-        });
-        self.outbox.push_back(Sound::Play(samples));
+        let end_ms = at_ms + duration;
+        self.playing = Some(Playing { end_ms, replay });
+        let per_ms = (tone::SAMPLE_RATE / 1_000) as usize;
+        let skip = now_ms.saturating_sub(at_ms) as usize * per_ms;
+        if end_ms > now_ms && skip < samples.len() {
+            self.outbox.push_back(Sound::Play(samples[skip..].to_vec()));
+        }
     }
 
     /// Ends the take at the limit of time, and chains the stages that came due.
@@ -179,15 +192,15 @@ impl Recorder {
             if end_ms > now_ms {
                 break;
             }
-            self.finish_stage(end_ms, level);
+            self.finish_stage(end_ms, now_ms, level);
         }
     }
 
-    fn finish_stage(&mut self, at_ms: u64, level: u8) {
+    fn finish_stage(&mut self, at_ms: u64, now_ms: u64, level: u8) {
         self.state = self.state.next(Event::Finished);
         if self.state == State::PlayingB {
             let replay = self.playing.as_ref().is_some_and(|playing| playing.replay);
-            self.start_stage(at_ms, Channel::B, level, replay);
+            self.start_stage(at_ms, now_ms, Channel::B, level, replay);
             return;
         }
         let playing = self.playing.take();
@@ -204,11 +217,16 @@ impl Recorder {
         }
     }
 
-    /// A tone of `level`, after the ones that are queued. The caller has checked the rules.
-    pub fn tone(&mut self, level: u8, now_ms: u64) {
+    /// A tone of `level`, after the one that plays. One tone may wait: a further request finds
+    /// the queue full and is refused, as on the board. The caller has checked the other rules.
+    pub fn tone(&mut self, level: u8, now_ms: u64) -> bool {
         let duration = tone::FRAMES as u64 * 1_000 / u64::from(tone::SAMPLE_RATE);
+        if self.tone_until_ms.saturating_sub(now_ms) > duration {
+            return false;
+        }
         self.tone_until_ms = self.tone_until_ms.max(now_ms) + duration;
         self.outbox.push_back(Sound::Play(sound::tone(level)));
+        true
     }
 
     pub fn tone_active(&self, now_ms: u64) -> bool {
@@ -222,7 +240,7 @@ impl Recorder {
         if self.playing.is_some() {
             self.stop_take();
         } else if tone {
-            self.outbox.push_back(Sound::Stop);
+            self.cut();
         }
     }
 

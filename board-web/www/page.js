@@ -1,6 +1,14 @@
 // Drives the page: the canvas, the pointer, the buttons and the controls of the simulated board.
 import init, * as board from "./pkg/board_web.js";
-import { disableMic, enableMic, micActive, pump, unlockOnGesture } from "./audio.js";
+import {
+  disableMic,
+  enableMic,
+  micActive,
+  micPending,
+  pump,
+  syncCapture,
+  unlockOnGesture,
+} from "./audio.js";
 
 const SIZE = 466;
 const SAVED_KEY = "board-esp";
@@ -32,6 +40,7 @@ function readKept(key) {
 function keep(key, value) {
   try {
     localStorage.setItem(key, value);
+    storageFailed = false;
   } catch {
     storageFailed = true;
   }
@@ -87,7 +96,7 @@ function wireButtons() {
 
 function showMic(message) {
   const on = micActive();
-  byId("mic-on").disabled = on;
+  byId("mic-on").disabled = on || micPending();
   byId("mic-off").disabled = !on;
   byId("mic-note").textContent = message || (on ? "Micro activé." : "");
 }
@@ -98,8 +107,11 @@ function wireMic() {
     showMic("Le micro s'est arrêté.");
   };
   byId("mic-on").addEventListener("click", async () => {
-    byId("mic-on").disabled = true;
-    showMic(await enableMic(lost));
+    const request = enableMic(lost);
+    showMic("");
+    const message = await request;
+    // null: a cut or a reset overtook the request, and already set the buttons.
+    if (message !== null) showMic(message);
   });
   byId("mic-off").addEventListener("click", () => {
     disableMic();
@@ -170,6 +182,7 @@ function run() {
     const rgba = board.frame(now, Math.floor(Date.now() / 1000));
     if (rgba) context.putImageData(new ImageData(rgba, SIZE, SIZE), 0, 0);
     pump();
+    syncCapture();
     saveChanges();
     byId("storage-note").hidden = !storageFailed;
     const sleeping = board.asleep();

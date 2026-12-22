@@ -390,7 +390,8 @@ impl Sim {
     /// A tone is played when the rules of the audio path allow it.
     fn play(&mut self, level: u8) {
         if rules::check_tone(level, true, self.recorder.state()).is_ok() {
-            self.recorder.tone(level, self.now_ms);
+            // A full queue refuses the tone, which then leaves no trace.
+            let _ = self.recorder.tone(level, self.now_ms);
         }
     }
 
@@ -569,6 +570,11 @@ impl SimBoard {
     /// A block of the browser's capture, mono, at `rate` Hz.
     pub fn push_capture(&self, block: &[f32], rate: u32) {
         self.0.borrow_mut().recorder.push(block, rate);
+    }
+
+    /// A take is recording: the page captures only then.
+    pub fn capturing(&self) -> bool {
+        self.mic_state() == Some(mic::State::Recording)
     }
 
     /// The next thing to do with the speaker.
@@ -1137,9 +1143,80 @@ mod tests {
         let board = listening();
         record(&board, 2);
         board.mic_end(true);
+        // Channel A was queued at the release. Both stages are over at 60 s: nothing of B is
+        // queued, so nothing can outlive the state.
         board.advance(60_000, 0);
         assert_eq!(board.mic_state(), Some(State::Idle));
         assert!(board.take_clip_change().is_some());
+        assert_eq!(lengths(&sounds(&board)), [Some(32_000)]);
+    }
+
+    #[test]
+    fn returning_in_the_middle_of_b_queues_the_rest_of_b() {
+        let board = listening();
+        record(&board, 1);
+        board.mic_end(true);
+        sounds(&board);
+        board.advance(1_500, 0);
+        assert_eq!(board.mic_state(), Some(State::PlayingB));
+        assert_eq!(lengths(&sounds(&board)), [Some(8_000)]);
+        board.set_volume(0);
+        assert_eq!(board.mic_state(), Some(State::Idle));
+        assert_eq!(lengths(&sounds(&board)), [None]);
+    }
+
+    #[test]
+    fn muting_drops_the_sound_that_was_not_taken_yet() {
+        let board = listening();
+        record(&board, 1);
+        board.mic_end(true);
+        board.set_volume(0);
+        assert_eq!(lengths(&sounds(&board)), [None]);
+    }
+
+    #[test]
+    fn a_press_is_refused_while_a_tone_plays() {
+        let board = listening();
+        board.play(2);
+        assert!(!board.mic_press());
+        board.advance(204, 0);
+        assert!(board.mic_press());
+    }
+
+    #[test]
+    fn at_most_one_tone_waits_behind_the_one_that_plays() {
+        let board = board();
+        board.play(1);
+        board.play(1);
+        board.play(1);
+        assert_eq!(sounds(&board).len(), 2);
+        board.advance(204, 0);
+        board.play(1);
+        assert_eq!(sounds(&board).len(), 1);
+    }
+
+    #[test]
+    fn a_replay_after_a_tone_starts_with_its_sound() {
+        let data = vec![0x40; 16_000 * 4];
+        let board = SimBoard::with_clip(Saved::default(), Some(store::clip_file(&data)), 0);
+        board.set_mic(true);
+        board.play(1);
+        board.request_replay();
+        assert_eq!(board.mic_state(), Some(State::PlayingA));
+        board.advance(204 + 999, 0);
+        assert_eq!(board.mic_state(), Some(State::PlayingA));
+        board.advance(204 + 1_000, 0);
+        assert_eq!(board.mic_state(), Some(State::PlayingB));
+    }
+
+    #[test]
+    fn the_worklet_is_told_to_capture_only_during_a_take() {
+        let board = listening();
+        assert!(!board.capturing());
+        assert!(board.mic_press());
+        assert!(board.capturing());
+        board.mic_end(false);
+        assert!(!board.capturing());
     }
 
     #[test]
@@ -1249,6 +1326,8 @@ mod tests {
         board.request_replay();
         assert_eq!(board.mic_state(), Some(State::PlayingA));
         assert_eq!(board.sleep_blocker(), Some(Blocker::Playback));
+        board.advance(1_000, 0);
+        assert_eq!(board.mic_state(), Some(State::PlayingB));
         board.advance(2_000, 0);
         assert_eq!(board.mic_state(), Some(State::Idle));
         assert_eq!(lengths(&sounds(&board)), [Some(16_000), Some(16_000)]);

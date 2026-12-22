@@ -182,6 +182,7 @@ impl Runtime {
         }
         if self.step() == Some(Step::Sleep) {
             self.sleeping = true;
+            self.cut_sound = true;
             self.black_pending = true;
             return self.black_frame();
         }
@@ -330,6 +331,11 @@ impl Runtime {
         self.board.set_mic(available);
     }
 
+    /// A take is recording, so the page may send the capture.
+    pub fn capturing(&self) -> bool {
+        self.board.capturing()
+    }
+
     /// A block of the capture, mono, at `rate` Hz.
     pub fn capture(&mut self, block: &[f32], rate: u32) {
         self.board.push_capture(block, rate);
@@ -475,5 +481,16 @@ mod tests {
         assert_eq!(runtime.board.clip(), None);
         assert_eq!(runtime.take_saved(), None);
         assert_eq!(runtime.take_clip(), None);
+    }
+
+    #[test]
+    fn sleeping_cuts_the_sound() {
+        let mut runtime = Runtime::new(0, Saved::default(), None).unwrap();
+        runtime.frame(0, 0);
+        while runtime.next_sound().is_some() {}
+        runtime.board.request_sleep(false).unwrap();
+        runtime.frame(100, 0);
+        assert!(runtime.asleep());
+        assert_eq!(runtime.next_sound(), Some(Sound::Stop));
     }
 }

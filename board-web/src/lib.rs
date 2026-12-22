@@ -127,6 +127,12 @@ mod browser {
         with(|runtime| runtime.set_mic(available));
     }
 
+    /// Whether a take is recording: the page sends the capture only then.
+    #[wasm_bindgen]
+    pub fn capturing() -> bool {
+        with(|runtime| runtime.capturing()).unwrap_or(false)
+    }
+
     /// A block of the capture: mono samples at `rate` Hz. Only a take keeps them.
     #[wasm_bindgen]
     pub fn capture(block: &[f32], rate: u32) {

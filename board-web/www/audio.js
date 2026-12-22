@@ -10,6 +10,10 @@ let nextStart = 0;
 const playing = new Set();
 let mic = null;
 let workletLoaded = false;
+// Counts the requests and the cuts of the microphone: a request that finds the number changed
+// after an await was overtaken, and undoes what it made.
+let generation = 0;
+let pending = false;
 
 // The browser only starts audio after a gesture, so the context is created at the first one.
 function ensureContext() {
@@ -96,7 +100,25 @@ async function startCapture(audio, stream) {
   });
   node.port.onmessage = (event) => board.capture(event.data, audio.sampleRate);
   source.connect(node);
-  return { stream, source, node };
+  return { stream, source, node, gate: false };
+}
+
+function stopTracks(stream) {
+  stream.getTracks().forEach((track) => {
+    track.onended = null;
+    track.stop();
+  });
+}
+
+// Undoes a capture: the worklet ends, the graph is cut and the tracks stop.
+function release(parts) {
+  if (parts.node) {
+    parts.node.port.postMessage({ stop: true });
+    parts.node.port.onmessage = null;
+    parts.node.disconnect();
+  }
+  if (parts.source) parts.source.disconnect();
+  stopTracks(parts.stream);
 }
 
 // The board records raw sound, so the browser's own processing stays off.
@@ -109,47 +131,85 @@ const CONSTRAINTS = {
   },
 };
 
-// Asks for the microphone. Gives "" when it works, else a short message for the page.
+export function micPending() {
+  return pending;
+}
+
+export function micActive() {
+  return mic !== null;
+}
+
+// Asks for the microphone. Gives "" when it works, a short message when it fails, and null when
+// the request was overtaken (a cut, a reset or another request) and changed nothing.
 export async function enableMic(onLost) {
+  if (pending) return null;
   if (mic) return "";
-  const devices = navigator.mediaDevices;
+  generation += 1;
+  const mine = generation;
+  pending = true;
   let stream = null;
+  let parts = null;
+  let ended = false;
   try {
+    const devices = navigator.mediaDevices;
     if (!devices || !devices.getUserMedia) throw new Error("unsupported");
     const audio = ensureContext();
     if (!audio || !audio.audioWorklet) throw new Error("unsupported");
     stream = await devices.getUserMedia(CONSTRAINTS);
-    mic = await startCapture(audio, stream);
+    if (mine !== generation) {
+      stopTracks(stream);
+      return null;
+    }
+    // A device that goes away ends its tracks: the board loses its microphone. The handler is
+    // set before the next await, so an end during the setup is not missed.
+    stream.getTracks().forEach((track) => {
+      track.onended = () => {
+        ended = true;
+        if (mic && mic.stream === stream) onLost();
+      };
+    });
+    parts = await startCapture(audio, stream);
+    if (mine !== generation) {
+      release(parts);
+      return null;
+    }
+    if (ended || stream.getTracks().some((track) => track.readyState === "ended")) {
+      release(parts);
+      pending = false;
+      return "Le micro s'est arrêté.";
+    }
+    mic = parts;
   } catch (error) {
-    if (stream) stream.getTracks().forEach((track) => track.stop());
-    mic = null;
+    if (parts) release(parts);
+    else if (stream) stopTracks(stream);
+    if (mine !== generation) return null;
+    pending = false;
     return explain(error);
   }
-  // A device that goes away ends its tracks: the board loses its microphone.
-  mic.stream.getTracks().forEach((track) => {
-    track.onended = () => {
-      if (mic && mic.stream === stream) onLost();
-    };
-  });
+  pending = false;
   board.set_mic(true);
   return "";
 }
 
-// Stops the tracks. The board gets back to "no microphone", and cancels a take in progress.
+// Stops the tracks, and any request still pending. The board gets back to "no microphone", and
+// cancels a take in progress.
 export function disableMic() {
+  generation += 1;
+  pending = false;
   if (mic) {
-    mic.source.disconnect();
-    mic.node.port.onmessage = null;
-    mic.node.disconnect();
-    mic.stream.getTracks().forEach((track) => {
-      track.onended = null;
-      track.stop();
-    });
+    release(mic);
     mic = null;
   }
   board.set_mic(false);
 }
 
-export function micActive() {
-  return mic !== null;
+// Tells the worklet when a take records, as the board says: nothing captured outside a take
+// leaves the audio thread.
+export function syncCapture() {
+  if (!mic) return;
+  const on = board.capturing();
+  if (on !== mic.gate) {
+    mic.gate = on;
+    mic.node.port.postMessage({ gate: on });
+  }
 }
