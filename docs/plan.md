@@ -26,8 +26,8 @@ Ce plan reprend le document Google « Plan POC Rust et Slint ». Kaneo suit l’
 | Dossier | Contenu | Cible |
 | --- | --- | --- |
 | ui/ | Fichiers .slint de l'interface | Carte et navigateur |
-| model/ | Logique d'application en no_std et interface « carte » | Carte et navigateur |
-| board-esp/ | esp-hal, drivers, radio, branchement de Slint | Carte |
+| model/ | Logique d'application partagée et trait `Board`, compilés avec l'interface | Carte et navigateur |
+| src/ (racine) | Firmware : esp-hal, drivers, radio, branchement de Slint | Carte |
 | board-web/ | Équivalents navigateur, compilés en WebAssembly | Navigateur |
 
 Le code d'application n'appelle jamais esp-hal directement. Il passe par l'interface « carte » définie dans model/. Le modèle communautaire slint-esp-workshop sert de point de départ pour ce découpage. Il utilise esp-hal 1.0.0-beta.1, et les versions sont à aligner sur la série 1.3.
@@ -119,7 +119,7 @@ L'essai commence par trois vérifications, dans cet ordre :
 2. La documentation d'esp32sim ne montre que des firmwares ESP-IDF. Le démarrage d'un firmware esp-hal, avec esp-rtos, Embassy et 8 Mio de PSRAM, est à constater sur une phase déjà validée sur la carte.
 3. Les binaires précompilés existent pour macOS et Linux. Sous Windows, l'émulateur tourne dans WSL2, déjà prévu en repli.
 
-Si l'essai réussit, esp32sim sert à trois usages. Il raccourcit les itérations sur l'interface sans flasher, il permet de tester le Wi-Fi et l'OTA sur le PC, et son build WebAssembly fournit une démo du firmware réel dans un navigateur, à côté de la cible Slint. Il peut aussi comparer des captures d'écran de référence en intégration continue. Si l'essai échoue, la phase 7 se limite à la cible WebAssembly de Slint.
+Si l'essai réussit, esp32sim sert à trois usages. Il raccourcit les itérations sur l'interface sans flasher, il permet de tester le Wi-Fi et l'OTA sur le PC, et son build WebAssembly fournit une démo du firmware réel dans un navigateur, à côté de la cible Slint. Il peut aussi comparer des captures d'écran de référence en intégration continue. Si l'essai échoue, la phase 7 se limite à la cible WebAssembly de Slint. L'essai a montré que esp32sim demande un build sans Bluetooth et un modèle de carte dérivé pour la 1.75C, et qu'il complète la page web sans la remplacer.
 
 Deux autres outils ont été écartés. Wokwi émule l'ESP32-S3 et accepte Rust, mais il n'a aucun modèle de cette carte, ni de la dalle AMOLED en QSPI ni des puces d'alimentation et d'audio. Son moteur est propriétaire, et l'extension VS Code demande une licence payante après l'essai. Le QEMU d'Espressif est open source, mais il n'émule ni le Wi-Fi ni les périphériques de la carte, et son écran est un panneau RGB virtuel absent du matériel réel.
 
