@@ -574,8 +574,6 @@ impl Control {
         }
     }
 
-    /// Installs `available`. `ota::install` returns only when the update stopped, and the update
-    /// screen shows why. The Wi-Fi state carries on as before.
     /// Runs the saves still queued, and a volume change still inside its delay, so that the reset
     /// of an update does not drop them.
     async fn flush_jobs(&mut self) {
@@ -587,6 +585,8 @@ impl Control {
         }
     }
 
+    /// Installs `available`. `ota::install` returns only when the update stopped, and the update
+    /// screen shows why. The Wi-Fi state carries on as before.
     async fn install(&mut self) {
         let Some(release) = self.available else {
             warn!("OTA: no newer release to install");
