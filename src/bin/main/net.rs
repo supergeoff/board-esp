@@ -5,6 +5,7 @@
 
 pub use board_model::board::{Command, Work};
 use board_model::net_state as state;
+use board_model::rules::{command_accepted, work_of};
 
 use alloc::{boxed::Box, vec::Vec};
 use core::{
@@ -103,12 +104,14 @@ static STORE: StaticCell<Store> = StaticCell::new();
 /// the network's security mode cannot be joined, or when an update command runs before the network
 /// time is known.
 pub fn request(command: Command) -> bool {
-    if !RUNNING.load(Ordering::Relaxed) || !joinable(&command) {
-        return false;
-    }
     let work = work_of(&command);
     let accepted = BUSY.lock(|busy| {
-        if busy.get() || status() == Status::Connecting || !time_ok_for(&command, status()) {
+        if !command_accepted(
+            RUNNING.load(Ordering::Relaxed),
+            busy.get(),
+            status(),
+            &command,
+        ) {
             return false;
         }
         busy.set(true);
@@ -123,16 +126,6 @@ pub fn request(command: Command) -> bool {
     }
     end_busy();
     false
-}
-
-/// The work that a command stands for, if it keeps the board awake.
-fn work_of(command: &Command) -> Option<Work> {
-    match command {
-        // « Oublier » counts as a join: a sleep that dropped it would leave the network saved.
-        Command::Connect(..) | Command::Forget => Some(Work::Join),
-        Command::CheckUpdate | Command::Install => Some(Work::Update),
-        Command::Scan | Command::SoakTime => None,
-    }
 }
 
 /// Clears `BUSY` and the work with it.
@@ -160,27 +153,6 @@ pub async fn prepare_sleep() {
         .is_err()
     {
         warn!("Sleep: the saves did not finish in 15 s");
-    }
-}
-
-/// False for a connect request whose security mode cannot be joined. Scans and forgets always pass.
-fn joinable(command: &Command) -> bool {
-    match command {
-        Command::Connect(_, auth) => !matches!(auth, Auth::Wpa3 | Auth::Unsupported),
-        Command::Scan
-        | Command::Forget
-        | Command::CheckUpdate
-        | Command::Install
-        | Command::SoakTime => true,
-    }
-}
-
-/// False for an update command while the network time is not known, since the certificate dates
-/// depend on it. `Ready` is the status in which the link is up and the time is known.
-fn time_ok_for(command: &Command, status: Status) -> bool {
-    match command {
-        Command::CheckUpdate | Command::Install | Command::SoakTime => status == Status::Ready,
-        Command::Scan | Command::Connect(_, _) | Command::Forget => true,
     }
 }
 

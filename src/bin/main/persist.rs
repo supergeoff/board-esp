@@ -21,7 +21,9 @@ use embassy_time::{Instant, Timer};
 
 pub use board_model::board::{ReplayNotice, StorageState};
 
-use crate::{audio, files::LoadError, mic::State, persist_logic::VolumeSaver, soak, volume};
+use board_model::rules::replay_accepted;
+
+use crate::{audio, files::LoadError, persist_logic::VolumeSaver, soak, volume};
 
 /// Flash work of the control task.
 pub enum Job {
@@ -207,8 +209,13 @@ pub fn cancel_replay() {
 /// is saved, when the storage is unavailable, when a replay is already requested, when the
 /// microphone is not idle, or while a soak test runs.
 pub fn request_replay() -> bool {
-    let has_clip = matches!(state(), StorageState::Ready { clip: true, .. });
-    if !has_clip || soak::active() || audio::mic_state() != Some(State::Idle) {
+    let accepted = replay_accepted(
+        state(),
+        soak::active(),
+        REPLAY_WANTED.load(Ordering::Relaxed),
+        audio::mic_state(),
+    );
+    if !accepted {
         return false;
     }
     if REPLAY_WANTED.swap(true, Ordering::Relaxed) {

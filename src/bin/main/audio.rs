@@ -4,6 +4,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
 };
 
+use board_model::rules::{ToneRefusal, check_tone};
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_sync::{
@@ -183,14 +184,19 @@ pub fn request(level: u8) {
         info!("NLMS: request ignored: diagnostic campaign running");
         return;
     }
-    if level == 0 {
-        info!("Audio: tone rejected: muted");
-    } else if !READY.load(Ordering::Relaxed) {
-        incident();
-        info!("Audio: tone rejected: not ready");
-    } else if !mic_idle() {
-        incident();
-        info!("Audio: tone rejected: mic busy");
+    let checked = check_tone(level, READY.load(Ordering::Relaxed), mic_state());
+    if let Err(refusal) = checked {
+        match refusal {
+            ToneRefusal::Muted => info!("Audio: tone rejected: muted"),
+            ToneRefusal::NotReady => {
+                incident();
+                info!("Audio: tone rejected: not ready");
+            }
+            ToneRefusal::MicBusy => {
+                incident();
+                info!("Audio: tone rejected: mic busy");
+            }
+        }
     } else {
         let request = tone::PlaybackRequest::new(level, Instant::now().as_micros());
         #[cfg(feature = "nlms")]
@@ -334,10 +340,6 @@ static MIC_STATE: Mutex<CriticalSectionRawMutex, Cell<(Option<State>, bool)>> =
     Mutex::new(Cell::new((None, false)));
 static MIC_START: Signal<CriticalSectionRawMutex, Instant> = Signal::new();
 static MIC_END: Signal<CriticalSectionRawMutex, bool> = Signal::new();
-
-fn mic_idle() -> bool {
-    MIC_STATE.lock(|cell| matches!(cell.get().0, None | Some(State::Idle)))
-}
 
 fn publish(state: State) {
     MIC_STATE.lock(|cell| cell.set((Some(state), false)));

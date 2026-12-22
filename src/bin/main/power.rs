@@ -20,13 +20,11 @@ use esp_hal::{
 };
 use log::{error, info};
 
+use board_model::rules::{SleepInputs, activity, confirm_sleep};
+
 use crate::{
-    BUTTON_EVENTS, Device, TOUCH_EVENTS, audio, axp2101,
-    mic::State,
-    net::{self, Work},
-    ota::{self, UpdateStatus},
-    persist,
-    power_logic::{Activity, Battery, Blocker, blocker, runs_on_battery},
+    BUTTON_EVENTS, Device, TOUCH_EVENTS, audio, axp2101, net, ota, persist,
+    power_logic::{Battery, Blocker, blocker, runs_on_battery},
     soak,
 };
 
@@ -110,26 +108,16 @@ pub fn on_battery() -> bool {
 
 /// The activity that forbids a sleep now, if any.
 pub fn current_blocker() -> Option<Blocker> {
-    let update_status = ota::status();
-    let mic = audio::mic_state();
-    blocker(Activity {
-        update: net::work() == Some(Work::Update)
-            || matches!(
-                update_status,
-                UpdateStatus::Checking
-                    | UpdateStatus::Downloading(_)
-                    | UpdateStatus::Verifying
-                    | UpdateStatus::Restarting
-            ),
+    blocker(activity(SleepInputs {
+        update: ota::status(),
+        work: net::work(),
         self_test: ota::awaiting_verdict(),
-        recording: matches!(mic, Some(State::Recording | State::Waiting)),
-        playback: matches!(mic, Some(State::PlayingA | State::PlayingB))
-            || persist::replay_pending()
-            || audio::tone_active()
-            || nlms_campaign_running(),
+        mic: audio::mic_state(),
+        replay_pending: persist::replay_pending(),
+        tone: audio::tone_active(),
+        campaign: nlms_campaign_running(),
         soak: soak::active(),
-        connecting: net::work() == Some(Work::Join),
-    })
+    }))
 }
 
 #[cfg(feature = "nlms")]
@@ -170,13 +158,12 @@ pub fn confirm_request() -> Option<Result<(), Blocker>> {
         return None;
     }
     let blocker = current_blocker();
+    let mut automatic = false;
     if blocker.is_some() {
         REQUESTED.store(false, Ordering::Relaxed);
-        if AUTOMATIC.swap(false, Ordering::Relaxed) {
-            return None;
-        }
+        automatic = AUTOMATIC.swap(false, Ordering::Relaxed);
     }
-    Some(blocker.map_or(Ok(()), Err))
+    confirm_sleep(blocker, automatic)
 }
 
 /// Whether a deep sleep is requested.
