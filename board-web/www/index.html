@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self' data:">
+  <title>Simulateur de la carte</title>
+  <link rel="stylesheet" href="page.css">
+</head>
+<body>
+  <header>
+    <h1>Simulateur de la carte</h1>
+    <p>Les écrans de la carte, avec le même code que le firmware. Le réseau, la mise à jour et le BLE sont simulés.</p>
+  </header>
+
+  <main>
+    <section class="screen" aria-labelledby="screen-title">
+      <h2 id="screen-title">Écran</h2>
+      <div class="frame">
+        <canvas id="screen" width="466" height="466" aria-label="Écran rond de la carte, à toucher à la souris ou au doigt"></canvas>
+      </div>
+      <p id="state" role="status" aria-live="polite"></p>
+    </section>
+
+    <section class="controls" aria-labelledby="controls-title">
+      <h2 id="controls-title">Commandes</h2>
+
+      <fieldset>
+        <legend>Boutons</legend>
+        <div class="row">
+          <button type="button" id="boot">BOOT</button>
+          <button type="button" id="pwr">PWR</button>
+        </div>
+        <p class="hint">PWR monte le volume et BOOT le baisse. Sur la carte endormie, un bouton la réveille sans être compté.</p>
+      </fieldset>
+
+      <fieldset>
+        <legend>Inclinaison</legend>
+        <div class="field">
+          <label for="tilt-x">Gauche / droite</label>
+          <input type="range" id="tilt-x" min="-1" max="1" step="0.05" value="0">
+          <output for="tilt-x" id="tilt-x-out">0,00 g</output>
+        </div>
+        <div class="field">
+          <label for="tilt-y">Haut / bas</label>
+          <input type="range" id="tilt-y" min="-1" max="1" step="0.05" value="0">
+          <output for="tilt-y" id="tilt-y-out">0,00 g</output>
+        </div>
+        <div class="row">
+          <button type="button" id="tilt-zero">Remettre à plat</button>
+        </div>
+        <p class="hint">Un double-clic sur un curseur le remet à zéro.</p>
+      </fieldset>
+
+      <fieldset>
+        <legend>Batterie</legend>
+        <div class="field">
+          <label for="battery-level">Charge</label>
+          <input type="range" id="battery-level" min="0" max="100" step="1" value="80">
+          <output for="battery-level" id="battery-out">80 %</output>
+        </div>
+        <label class="check"><input type="checkbox" id="battery-present" checked> Batterie présente</label>
+        <label class="check"><input type="checkbox" id="usb" checked> USB branché</label>
+        <p class="hint">Sur batterie, sans USB, la carte s'endort après deux minutes sans geste.</p>
+      </fieldset>
+
+      <fieldset>
+        <legend>Réseau et mise à jour</legend>
+        <div class="field">
+          <label for="ble">Bluetooth (BLE)</label>
+          <select id="ble">
+            <option value="0" selected>En attente</option>
+            <option value="1">Connecté</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="scenario">Mise à jour</label>
+          <select id="scenario">
+            <option value="0" selected>Aucune nouvelle version</option>
+            <option value="1">Nouvelle version</option>
+            <option value="2">Échec du téléchargement</option>
+            <option value="3">Installation annulée</option>
+          </select>
+        </div>
+        <p class="hint">Réseaux fictifs : <b>demo</b> (ouvert), <b>Voisin</b> (protégé) et <b>Bureau</b> (non pris en charge). Mot de passe accepté : <code>demo1234</code>.</p>
+      </fieldset>
+
+      <fieldset>
+        <legend>Carte simulée</legend>
+        <div class="row">
+          <button type="button" id="reset">Réinitialiser</button>
+        </div>
+        <p class="hint">Efface le réseau, la version et le volume gardés, puis redémarre la carte. Le son et le micro ne sont pas simulés pour l'instant.</p>
+      </fieldset>
+    </section>
+  </main>
+
+  <script type="module" src="page.js"></script>
+</body>
+</html>

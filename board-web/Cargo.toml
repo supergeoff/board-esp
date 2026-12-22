@@ -1,0 +1,25 @@
+[package]
+name         = "board-web"
+version      = "0.1.0"
+edition      = "2024"
+license      = "GPL-3.0-or-later"
+rust-version = "1.100"
+publish      = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+board-model = { path = "../model", features = ["std"] }
+slint = { version = "=1.19.1", default-features = false, features = ["compat-1-2", "std", "renderer-software"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "=0.2.130"
+
+[profile.release]
+opt-level = "s"
+lto = true
+
+# Not part of the firmware workspace: it has its own lock file and its own toolchain settings.
+[workspace]

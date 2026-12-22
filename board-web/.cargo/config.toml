@@ -1,0 +1,6 @@
+[build]
+target = "wasm32-unknown-unknown"
+
+# An empty list would let the firmware's `-nostartfiles` through, which the WebAssembly linker refuses.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "strip=debuginfo"]

@@ -1,0 +1,107 @@
+// Drives the page: the canvas, the pointer, the buttons and the controls of the simulated board.
+import init, * as board from "./pkg/board_web.js";
+
+const SIZE = 466;
+const sleepText = "La carte dort. Touchez l'écran ou appuyez sur un bouton pour la réveiller.";
+
+const canvas = document.getElementById("screen");
+const context = canvas.getContext("2d");
+const state = document.getElementById("state");
+const byId = (id) => document.getElementById(id);
+
+function showError(message) {
+  state.textContent = message;
+}
+
+function wirePointer() {
+  const send = (kind) => (event) => {
+    if (!event.isPrimary || (event.pointerType === "mouse" && event.button > 0)) return;
+    const box = canvas.getBoundingClientRect();
+    const x = ((event.clientX - box.left) * SIZE) / box.width;
+    const y = ((event.clientY - box.top) * SIZE) / box.height;
+    if (kind === 0) canvas.setPointerCapture(event.pointerId);
+    board.pointer(kind, x, y);
+    event.preventDefault();
+  };
+  canvas.addEventListener("pointerdown", send(0));
+  canvas.addEventListener("pointermove", (event) => {
+    if (canvas.hasPointerCapture(event.pointerId)) send(1)(event);
+  });
+  canvas.addEventListener("pointerup", send(2));
+  canvas.addEventListener("pointercancel", send(3));
+  canvas.addEventListener("contextmenu", (event) => event.preventDefault());
+}
+
+function wireButtons() {
+  byId("boot").addEventListener("click", () => board.press(true));
+  byId("pwr").addEventListener("click", () => board.press(false));
+  byId("reset").addEventListener("click", () => board.reset());
+}
+
+function wireTilt() {
+  const x = byId("tilt-x");
+  const y = byId("tilt-y");
+  const text = (value) => `${Number(value).toFixed(2).replace(".", ",")} g`;
+  const apply = () => {
+    byId("tilt-x-out").textContent = text(x.value);
+    byId("tilt-y-out").textContent = text(y.value);
+    board.tilt(Number(x.value), Number(y.value));
+  };
+  const zero = (...sliders) => () => {
+    sliders.forEach((slider) => (slider.value = 0));
+    apply();
+  };
+  x.addEventListener("input", apply);
+  y.addEventListener("input", apply);
+  x.addEventListener("dblclick", zero(x));
+  y.addEventListener("dblclick", zero(y));
+  byId("tilt-zero").addEventListener("click", zero(x, y));
+}
+
+function wireBattery() {
+  const level = byId("battery-level");
+  const present = byId("battery-present");
+  const usb = byId("usb");
+  const apply = () => {
+    byId("battery-out").textContent = `${level.value} %`;
+    level.disabled = !present.checked;
+    board.set_battery(present.checked, Number(level.value), usb.checked);
+  };
+  [level, present, usb].forEach((control) => control.addEventListener("input", apply));
+  apply();
+}
+
+function wireChoices() {
+  byId("ble").addEventListener("change", (event) => board.set_ble(event.target.value === "1"));
+  const scenario = byId("scenario");
+  scenario.addEventListener("change", () => board.set_scenario(Number(scenario.value)));
+}
+
+function run() {
+  let asleep = false;
+  const tick = (now) => {
+    const rgba = board.frame(now, Math.floor(Date.now() / 1000));
+    if (rgba) context.putImageData(new ImageData(rgba, SIZE, SIZE), 0, 0);
+    const sleeping = board.asleep();
+    if (sleeping !== asleep) {
+      asleep = sleeping;
+      state.textContent = sleeping ? sleepText : "";
+    }
+    requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+}
+
+try {
+  await init();
+  board.start(performance.now());
+  wirePointer();
+  wireButtons();
+  wireTilt();
+  wireBattery();
+  wireChoices();
+  run();
+} catch (error) {
+  showError(`La carte simulée n'a pas démarré : ${error}`);
+  console.error(error);
+}
