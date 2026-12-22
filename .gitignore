@@ -35,5 +35,10 @@ reference-c/veille/build/
 reference-c/veille/sdkconfig
 reference-c/veille/sdkconfig.old
 
+# Programme de mesure C de la phase 18 : sorties de compilation et configuration générée
+reference-c/bilan/build/
+reference-c/bilan/sdkconfig
+reference-c/bilan/sdkconfig.old
+
 # Sortie de wasm-bindgen pour la page du simulateur
 board-web/www/pkg/

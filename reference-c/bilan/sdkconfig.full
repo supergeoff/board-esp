@@ -1,0 +1,6 @@
+# Same conditions as the Rust program: one core, one LVGL draw unit, code and data in flash,
+# one full-screen buffer in PSRAM, sent whole at the end of each frame.
+CONFIG_BILAN_CONFIG_FULL=y
+CONFIG_FREERTOS_UNICORE=y
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+CONFIG_LV_DRAW_SW_DRAW_UNIT_CNT=1
