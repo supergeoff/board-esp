@@ -180,6 +180,10 @@ impl Sim {
     /// Moves the network state machine and runs the effect it asks for.
     fn fire(&mut self, event: Event, at: u64) {
         let (phase, effect) = self.phase.next(event);
+        // As in the firmware, only a change of phase drops the pending retry.
+        if phase != self.phase {
+            self.retry = None;
+        }
         self.phase = phase;
         if let Some(effect) = effect {
             self.run_effect(effect, at);
@@ -234,7 +238,6 @@ impl Sim {
         if !rules::command_accepted(true, self.busy(), status, &command) {
             return false;
         }
-        self.retry = None;
         match command {
             Command::Scan => self.fire(Event::Command(Kind::Scan), self.now_ms),
             Command::Connect(credentials, _) => self.start_join(&credentials),
@@ -287,10 +290,11 @@ impl Sim {
         self.run_soak();
     }
 
-    /// The earliest step that is due now, and whether it is the retry.
+    /// The earliest step that is due now, and whether it is the retry. The retry waits for a
+    /// running job, so that it never overwrites it.
     fn next_due(&self) -> Option<(u64, bool)> {
         let job = self.job.as_ref().map(|(at, _)| (*at, false));
-        let retry = self.retry.map(|at| (at, true));
+        let retry = self.retry.filter(|_| self.job.is_none()).map(|at| (at, true));
         [job, retry]
             .into_iter()
             .flatten()
@@ -927,13 +931,52 @@ mod tests {
     }
 
     #[test]
-    fn a_new_command_cancels_the_retry() {
+    fn a_scan_keeps_the_retry() {
         let board = board();
         ready_on_demo(&board, 0);
         assert!(connect(&board, b"Voisin", b"wrongpass1", Auth::Wpa2));
         board.advance(3_700, 1_000);
         assert!(board.request(Command::Scan));
         board.advance(3_700 + 60_000, 1_000);
-        assert_eq!(board.network_status(), Status::Failed(Failure::Auth));
+        assert_eq!(board.network_status(), Status::Ready);
+    }
+
+    #[test]
+    fn a_scan_running_when_the_retry_is_due_is_not_overwritten() {
+        let board = board();
+        ready_on_demo(&board, 0);
+        assert!(connect(&board, b"Voisin", b"wrongpass1", Auth::Wpa2));
+        board.advance(3_700, 1_000);
+        board.advance(3_700 + 29_800, 1_000);
+        assert!(board.request(Command::Scan));
+        board.advance(3_700 + 30_000, 1_000);
+        let mut out = [Network::new(b"x", 0, Auth::Open).unwrap(); MAX_NETWORKS];
+        assert_eq!(board.take_scan(&mut out), None);
+        board.advance(3_700 + 60_000, 1_000);
+        assert_eq!(board.take_scan(&mut out), Some(3));
+        assert_eq!(board.network_status(), Status::Ready);
+    }
+
+    #[test]
+    fn connect_or_forget_cancels_the_retry() {
+        for forget in [false, true] {
+            let board = board();
+            ready_on_demo(&board, 0);
+            assert!(connect(&board, b"Voisin", b"wrongpass1", Auth::Wpa2));
+            board.advance(3_700, 1_000);
+            if forget {
+                assert!(board.request(Command::Forget));
+            } else {
+                assert!(connect(&board, b"Voisin", b"wrongpass2", Auth::Wpa2));
+            }
+            // The old retry was due at 33 700 ms, and a new attempt only fails at 4 700 ms.
+            board.advance(34_000, 1_000);
+            let expected = if forget {
+                Status::Unconfigured
+            } else {
+                Status::Failed(Failure::Auth)
+            };
+            assert_eq!(board.network_status(), expected);
+        }
     }
 }
