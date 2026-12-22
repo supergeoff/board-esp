@@ -1,6 +1,6 @@
 # Référence C de la veille profonde
 
-Ce programme ESP-IDF 6.1 met la carte dans l'état où le firmware Rust la laisse juste avant sa veille profonde, puis il s'endort. On compare ensuite les deux courants avec un multimètre. Il n'utilise ni Wi-Fi, ni Bluetooth, ni PSRAM.
+Ce programme ESP-IDF 6.1 met la carte dans l'état où le firmware Rust la laisse juste avant sa veille profonde, puis il s'endort. Il sert à comparer les deux courants avec un multimètre. Cette mesure n'a pas été faite, et le programme n'a pas encore été lancé sur la carte. Il n'utilise ni Wi-Fi, ni Bluetooth, ni PSRAM.
 
 ## Compiler
 

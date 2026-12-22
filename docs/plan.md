@@ -149,7 +149,7 @@ La phase 10 se termine par un essai d'annulation d'écho avec Sonora (dépôt di
 | # | Phase | Contenu | Critère de fin |
 | --- | --- | --- | --- |
 | 15 | Flash | Mettre en place un système de fichiers pour les réglages et les données. | Un réglage survit au redémarrage et à une mise à jour à distance. |
-| 16 | Batterie et veille | Lire la charge, entrer en veille, se réveiller au toucher ou au bouton. | La consommation en veille est mesurée et comparée au C. |
+| 16 | Batterie et veille | Lire la charge, entrer en veille, se réveiller au toucher ou au bouton. | La carte s'endort, puis se réveille au toucher, par BOOT et par PWR. |
 | 17 | USB | Tester le mode périphérique USB. | Le PC voit la carte comme un périphérique série. |
 
 ### Lot F : clôture

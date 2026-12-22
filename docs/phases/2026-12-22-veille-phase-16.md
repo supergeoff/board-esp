@@ -2,9 +2,9 @@
 
 ## Objectif et geste
 
-Un objet sur batterie doit montrer ce qu'il lui reste d'énergie et ne presque rien consommer quand personne ne l'utilise. La phase 16 affiche la charge, endort la carte, la réveille au toucher ou par un bouton, et compare la consommation en veille d'un firmware Rust esp-hal à celle d'un programme C équivalent.
+Un objet sur batterie doit montrer ce qu'il lui reste d'énergie et ne presque rien consommer quand personne ne l'utilise. La phase 16 affiche la charge, endort la carte et la réveille au toucher ou par un bouton. La comparaison de la consommation en veille avec un programme C équivalent, prévue au départ, a été abandonnée (voir « Approches »).
 
-Le geste de validation est le suivant. supergeoff appuie sur « Veille » : l'écran s'éteint. Un toucher rallume la carte, puis BOOT et PWR font de même après deux nouvelles mises en veille. Le volume réglé et le dernier enregistrement sont toujours là. Un multimètre en série sur la batterie donne le courant en veille, avec le firmware Rust puis avec le programme C.
+Le geste de validation est le suivant. supergeoff appuie sur « Veille » : l'écran s'éteint. Un toucher rallume la carte, puis BOOT et PWR font de même après deux nouvelles mises en veille. Le volume réglé et le dernier enregistrement sont toujours là.
 
 Les fonctions déjà validées ne changent pas, à l'exception de la polarité de PWR au démarrage, décrite plus bas.
 
@@ -28,7 +28,9 @@ Trois constats viennent du matériel et de l'exemple du fabricant :
 - **Veille légère.** Le programme reprend où il était. La PSRAM reste alimentée, et il faut suspendre puis relancer la radio, l'I2S, l'écran et deux exécuteurs, alors que le tas interne n'a presque plus de marge depuis la phase 14.
 - **Extinction par l'AXP2101.** Presque tout est coupé, mais seul PWR rallume la carte. Le réveil au toucher demandé par le plan est impossible.
 
-**L'agent a recommandé la veille profonde, et supergeoff l'a retenue** avec une mesure au multimètre en série sur la batterie.
+**L'agent a recommandé la veille profonde, et supergeoff l'a retenue.**
+
+**Mesure abandonnée.** Le design prévoyait de mesurer le courant en veille avec un multimètre, puis de le comparer à celui du programme C. Aucun multimètre n'est disponible, et la carte ne sait pas mesurer son propre courant. supergeoff a donc choisi de clore la phase sans cette mesure. Le programme C compile, mais il n'a jamais été lancé sur la carte.
 
 ## Conception
 
@@ -82,7 +84,6 @@ Sur la carte, chaque flash demande un accord distinct de supergeoff. La validati
 
 1. **Réveil d'abord.** Une première version ne contient que la séquence de veille et le réveil. Elle vérifie que le verrou des sorties tient, que le tactile actif lève bien son signal quand l'ESP32 dort, et que BOOT, qui sert aussi à choisir le mode de démarrage, ne fait pas entrer la carte en mode de flash au réveil. Si le toucher ne réveille pas la carte alors que les sorties sont verrouillées, la phase s'arrête et l'approche revient devant supergeoff.
 2. **Firmware complet, sur USB.** Le bouton « Veille », les trois réveils, le volume et l'enregistrement conservés sont vérifiés une fois.
-3. **Mesure Rust.** L'USB est débranché et le multimètre est en série sur la batterie. Il reste sur un calibre en milliampères du début à la fin : le démarrage demande un courant que le calibre en microampères ne laisse pas passer sans chute de tension, et changer de calibre coupe l'alimentation sur beaucoup d'appareils. La valeur est lue une minute après l'extinction de l'écran, qui vient de la veille automatique, déjà vérifiée du même coup.
-4. **Mesure C.** Le programme C est flashé, puis mesuré de la même façon avec la même batterie.
+3. **Veille automatique.** L'USB est débranché. L'écran s'éteint après deux minutes sans activité, et un toucher réveille la carte.
 
-Les Findings reçoivent les deux courants, le calibre et sa résolution, la tension de la batterie au moment de chaque mesure, le temps entre le réveil et la première image, et la hausse de la taille du firmware. Si le courant est sous la résolution du calibre, les Findings donnent cette limite et non une valeur.
+Les Findings reçoivent le temps entre le réveil et la première image, la hausse de la taille du firmware et ce qui n'a pas été vérifié.
