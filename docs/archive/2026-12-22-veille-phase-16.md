@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 2024 `no_std`, esp-hal 1.3.0 (`LowPower`, `WakeupConfig`), embassy, Slint 1.19.1 ; ESP-IDF 6.1 en conteneur pour la référence C.
 
-**Spec:** [Phase 16 : batterie et veille](../../phases/2026-12-22-veille-phase-16.md)
+**Spec:** [Phase 16 : batterie et veille](../phases/2026-12-22-veille-phase-16.md)
 
 ## Global Constraints
 
