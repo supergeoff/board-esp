@@ -113,6 +113,8 @@ mod ota_logic;
 mod persist;
 #[path = "main/persist_logic.rs"]
 mod persist_logic;
+#[path = "main/power_logic.rs"]
+mod power_logic;
 #[path = "main/release.rs"]
 mod release;
 #[path = "main/soak.rs"]
@@ -395,11 +397,13 @@ async fn read_buttons(boot: Input<'static>, pwr: Input<'static>) {
 async fn watch_button(mut pin: Input<'static>, key: Key) {
     let initial_high = pin.is_high();
     info!("Button {key:?}: initial high={initial_high}");
-    // shortcut: PWR learns idle at boot until its polarity is verified on the board.
-    let mut button = Button::new(match key {
+    // BOOT idles high and PWR idles low. A button held at boot starts from its level, so its
+    // release is not mistaken for a press.
+    let idle_high = match key {
         Key::Boot => true,
-        Key::Pwr => initial_high,
-    });
+        Key::Pwr => false,
+    };
+    let mut button = Button::starting(idle_high, initial_high);
     loop {
         if button.target_high() {
             pin.wait_for_high().await;
