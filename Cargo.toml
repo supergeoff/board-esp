@@ -1,4 +1,5 @@
 [package]
+default-run  = "board-esp"
 edition      = "2024"
 license      = "GPL-3.0-or-later"
 name         = "board-esp"
@@ -9,7 +10,15 @@ version      = "0.6.1"
 name = "board-esp"
 path = "./src/bin/main.rs"
 
+[[bin]]
+name = "bilan"
+path = "./src/bin/bilan.rs"
+required-features = ["bilan"]
+
 [features]
+# Measurement program of phase 18, `src/bin/bilan.rs`. `bilan-radios` also starts the BLE and the Wi-Fi.
+bilan = []
+bilan-radios = ["bilan"]
 nlms = ["dep:libm", "board-model/nlms"]
 # Test build for the rollback: it panics before its self-test. Never enabled in `main`.
 ota-broken = []
