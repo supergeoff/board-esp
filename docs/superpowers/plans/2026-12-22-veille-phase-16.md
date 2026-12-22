@@ -149,7 +149,7 @@ Cette tâche se fait avec supergeoff, après son accord pour le flash.
   1. Amplificateur GPIO 46 bas.
   2. Écran : impulsion basse de 10 ms sur GPIO 1, 150 ms d'attente, puis `0x11` (120 ms), `0x28` et `0x10` (120 ms), envoyés en SPI par GPIO 38 (horloge), 12 (sélection) et 4 (donnée), avec l'en-tête `0x02, 0x00, <commande>, 0x00`.
   3. Tactile : impulsion basse de 10 ms sur GPIO 2, puis 150 ms d'attente, et aucune commande de veille.
-  4. I2C sur GPIO 15 et 14 à 100 kHz : IMU et ALDO1 comme `bus_task`.
+  4. I2C sur GPIO 15 et 14 à 100 kHz : IMU et ALDO1 comme `bus_task`. L'IMU garde son oscillateur éteint après une veille : remettre d'abord à 0 le bit 0 de CTRL1, attendre 5 ms, puis l'arrêter.
   5. 10 s après le démarrage : `rtc_gpio_hold_en` sur GPIO 1 et 2, tirage RTC vers le haut sur GPIO 11, `ext1` au niveau bas sur GPIO 0 et 11, `ext0` au niveau haut sur GPIO 3, puis `esp_deep_sleep_start`. Au démarrage, le programme libère d'abord ces verrous et journalise la cause du réveil.
 - [ ] **Step 3: Compiler.** Attendu : `veille.bin` existe et `espflash` n'est pas appelé. Le README donne la commande de compilation, la commande d'écriture et le mode de veille par défaut de chaque plateforme.
 - [ ] **Step 4: Committer** (`Add the C reference for the sleep current`), puis faire relire toute la branche par un agent (`requesting-code-review`) et traiter ses remarques.
