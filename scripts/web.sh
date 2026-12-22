@@ -18,7 +18,7 @@ if [ ! -f "$crate/Cargo.lock" ]; then
   (cd "$crate" && cargo fetch >/dev/null)
 fi
 wanted="$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print; exit }' "$crate/Cargo.lock")"
-have="$(wasm-bindgen --version 2>/dev/null | awk '{ print $2 }')"
+have="$(wasm-bindgen --version 2>/dev/null | awk '{ print $2 }' || true)"
 if [ "$have" != "$wanted" ]; then
   echo "web.sh : wasm-bindgen-cli ${have:-absent}, mais board-web/Cargo.lock demande $wanted." >&2
   echo "Installer la bonne version : cargo install wasm-bindgen-cli --version $wanted --locked" >&2

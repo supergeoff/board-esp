@@ -16,7 +16,7 @@ use board_model::{
     power_logic::{self, Battery, Blocker},
     release::Version,
     rules::{self, SleepInputs},
-    soak_logic::{self, Outcome, Refusal, Soak},
+    soak_logic::{self, Outcome, Refusal, Soak, Verdict},
 };
 
 /// Password that the simulated protected networks accept.
@@ -118,6 +118,12 @@ struct Sim {
     phase: Phase,
     job: Option<(u64, Job)>,
     joining: Option<String>,
+    /// The typed network and password of a join in progress, dropped as it starts.
+    typed: Option<(Vec<u8>, Vec<u8>)>,
+    /// When the failed join of a saved network is tried again.
+    retry: Option<u64>,
+    /// The automatic update check ran once in this boot.
+    auto_checked: bool,
     scanned: Option<Vec<Network>>,
     scenario: Scenario,
     status: UpdateStatus,
@@ -146,6 +152,9 @@ impl Sim {
             phase: Phase::Unconfigured,
             job: None,
             joining: None,
+            typed: None,
+            retry: None,
+            auto_checked: false,
             scanned: None,
             scenario: Scenario::UpToDate,
             status: UpdateStatus::Idle,
@@ -163,22 +172,8 @@ impl Sim {
             soak_requests: 0,
             saved,
         };
-        let name = sim.saved.network.clone();
-        sim.fire(
-            Event::Boot {
-                saved: name.is_some(),
-            },
-            now_ms,
-        );
-        if let Some(name) = name {
-            sim.job = Some((
-                now_ms + CONNECT_MS,
-                Job::Connect {
-                    ssid: name.into_bytes(),
-                    password: None,
-                },
-            ));
-        }
+        let saved = sim.saved.network.is_some();
+        sim.fire(Event::Boot { saved }, now_ms);
         sim
     }
 
@@ -203,12 +198,23 @@ impl Sim {
                 self.saved.network = None;
                 self.fire(Event::Erased, at);
             }
-            // The attempt is scheduled by `request`, and no timer retries or refreshes.
-            Effect::Connect { .. }
-            | Effect::Disconnect
-            | Effect::RetryIn(_)
-            | Effect::RefreshIn(_) => {}
+            Effect::Connect { screen } => self.start_attempt(screen, at),
+            Effect::RetryIn(seconds) => self.retry = Some(at + u64::from(seconds) * 1_000),
+            // The hourly refresh never comes within a session of the page.
+            Effect::Disconnect | Effect::RefreshIn(_) => {}
         }
+    }
+
+    /// Schedules an attempt: the typed network with its password, or the saved one without.
+    fn start_attempt(&mut self, screen: bool, at: u64) {
+        let (ssid, password) = match self.typed.take() {
+            Some((ssid, password)) if screen => (ssid, Some(password)),
+            _ => match self.saved.network.clone() {
+                Some(name) => (name.into_bytes(), None),
+                None => return,
+            },
+        };
+        self.job = Some((at + CONNECT_MS, Job::Connect { ssid, password }));
     }
 
     fn busy(&self) -> bool {
@@ -228,6 +234,7 @@ impl Sim {
         if !rules::command_accepted(true, self.busy(), status, &command) {
             return false;
         }
+        self.retry = None;
         match command {
             Command::Scan => self.fire(Event::Command(Kind::Scan), self.now_ms),
             Command::Connect(credentials, _) => self.start_join(&credentials),
@@ -247,9 +254,8 @@ impl Sim {
     fn start_join(&mut self, credentials: &board_model::credentials::Credentials) {
         let ssid = credentials.ssid().to_vec();
         self.joining = Some(String::from_utf8_lossy(&ssid).into_owned());
-        let password = Some(credentials.password().to_vec());
+        self.typed = Some((ssid, credentials.password().to_vec()));
         self.fire(Event::Command(Kind::Connect), self.now_ms);
-        self.job = Some((self.now_ms + CONNECT_MS, Job::Connect { ssid, password }));
     }
 
     fn start_install(&mut self) -> bool {
@@ -269,16 +275,27 @@ impl Sim {
     fn advance(&mut self, now_ms: u64, unix: u64) {
         self.now_ms = self.now_ms.max(now_ms);
         self.unix = unix;
-        while let Some(at) = self.job.as_ref().map(|(at, _)| *at) {
-            if at > self.now_ms {
-                break;
-            }
-            if let Some((_, job)) = self.job.take() {
+        while let Some((at, is_retry)) = self.next_due() {
+            if is_retry {
+                self.retry = None;
+                self.fire(Event::Timer, at);
+            } else if let Some((_, job)) = self.job.take() {
                 self.finish(job, at);
             }
         }
         self.run_install();
         self.run_soak();
+    }
+
+    /// The earliest step that is due now, and whether it is the retry.
+    fn next_due(&self) -> Option<(u64, bool)> {
+        let job = self.job.as_ref().map(|(at, _)| (*at, false));
+        let retry = self.retry.map(|at| (at, true));
+        [job, retry]
+            .into_iter()
+            .flatten()
+            .filter(|(at, _)| *at <= self.now_ms)
+            .min_by_key(|(at, _)| *at)
     }
 
     fn finish(&mut self, job: Job, at: u64) {
@@ -288,8 +305,20 @@ impl Sim {
                 let event = join_outcome(&ssid, password.as_deref());
                 self.fire(event, at);
             }
-            Job::Time => self.fire(Event::TimeOk, at),
+            Job::Time => {
+                self.fire(Event::TimeOk, at);
+                self.start_auto_check(at);
+            }
             Job::Check => self.finish_check(),
+        }
+    }
+
+    /// Once the time is known, the board looks for an update by itself, once per boot.
+    fn start_auto_check(&mut self, at: u64) {
+        if self.phase == Phase::Ready && !self.auto_checked {
+            self.auto_checked = true;
+            self.status = UpdateStatus::Checking;
+            self.job = Some((at + CHECK_MS, Job::Check));
         }
     }
 
@@ -298,10 +327,11 @@ impl Sim {
             Scenario::UpToDate => self.booted.version,
             _ => NEXT,
         };
+        let offered = latest > self.booted.version && self.booted.rejected != Some(latest);
+        self.available = offered.then_some(latest);
         self.status = if self.booted.rejected == Some(latest) {
             UpdateStatus::Rejected(latest)
-        } else if latest > self.booted.version {
-            self.available = Some(latest);
+        } else if offered {
             UpdateStatus::Available(latest)
         } else {
             UpdateStatus::UpToDate
@@ -378,10 +408,16 @@ impl Sim {
     /// Counts what a running test would: a request every 15 s, and the state of the phone.
     fn run_soak(&mut self) {
         let (now, ble) = (self.now_ms, self.ble);
-        let Some(soak) = self.soak.as_mut().filter(|soak| !soak.finished(now)) else {
+        let Some(soak) = self.soak.as_mut() else {
             return;
         };
-        soak.observe_ble(ble);
+        if !soak.finished(now) {
+            soak.observe_ble(ble);
+        }
+        if soak.verdict(now) == Verdict::Failed {
+            return;
+        }
+        // The elapsed time stops at the deadline and at a stop, so a late call catches up to there.
         let due = soak.elapsed_ms(now) / soak_logic::REQUEST_PERIOD_MS;
         for _ in self.soak_requests..due {
             soak.record_request(Outcome::Ok);
@@ -652,7 +688,8 @@ mod tests {
 
     fn ready_on_demo(board: &SimBoard, at: u64) {
         assert!(connect(board, b"demo", b"", Auth::Open));
-        board.advance(at + 1_700, 1_000);
+        // Joined, timed, and the automatic update check over.
+        board.advance(at + 2_700, 1_000);
         assert_eq!(board.network_status(), Status::Ready);
     }
 
@@ -739,11 +776,11 @@ mod tests {
     fn download_progresses_to_a_restart() {
         let board = board();
         ready_on_demo(&board, 0);
-        check_update(&board, Scenario::NewVersion, 1_700);
+        check_update(&board, Scenario::NewVersion, 2_700);
         assert_eq!(board.update_status(), UpdateStatus::Available(NEXT));
         assert_eq!(board.available(), Some(NEXT));
         assert!(board.request(Command::Install));
-        let start = 2_700;
+        let start = 3_700;
         let mut last = 0;
         let mut seen_full = false;
         for at in (start..start + 11_500).step_by(100) {
@@ -768,7 +805,7 @@ mod tests {
     fn failed_download_keeps_the_version() {
         let board = board();
         ready_on_demo(&board, 0);
-        check_update(&board, Scenario::DownloadFails, 1_700);
+        check_update(&board, Scenario::DownloadFails, 2_700);
         assert!(board.request(Command::Install));
         board.advance(30_000, 1_000);
         assert!(matches!(board.update_status(), UpdateStatus::Failed(_)));
@@ -781,9 +818,9 @@ mod tests {
     fn rolled_back_install_is_rejected_next_time() {
         let board = board();
         ready_on_demo(&board, 0);
-        check_update(&board, Scenario::RolledBack, 1_700);
+        check_update(&board, Scenario::RolledBack, 2_700);
         assert!(board.request(Command::Install));
-        board.advance(2_700 + 11_500, 1_000);
+        board.advance(3_700 + 11_500, 1_000);
         assert!(board.restart_due());
         let saved = board.saved();
         assert!(saved.rolled_back);
@@ -791,9 +828,9 @@ mod tests {
         assert_eq!((saved.version, saved.slot), (START, 0));
 
         let again = SimBoard::new(saved, 0);
-        again.advance(1_700, 2_000);
+        again.advance(2_700, 2_000);
         assert_eq!(again.network_status(), Status::Ready);
-        check_update(&again, Scenario::RolledBack, 1_700);
+        check_update(&again, Scenario::RolledBack, 2_700);
         assert_eq!(again.update_status(), UpdateStatus::Rejected(NEXT));
     }
 
@@ -801,9 +838,9 @@ mod tests {
     fn long_gap_finishes_the_download() {
         let board = board();
         ready_on_demo(&board, 0);
-        check_update(&board, Scenario::NewVersion, 1_700);
+        check_update(&board, Scenario::NewVersion, 2_700);
         assert!(board.request(Command::Install));
-        board.advance(2_700 + 60_000, 1_000);
+        board.advance(3_700 + 60_000, 1_000);
         assert_eq!(board.update_status(), UpdateStatus::Restarting);
         assert!(board.restart_due());
     }
@@ -816,10 +853,87 @@ mod tests {
         board.set_ble(true);
         assert!(board.soak_start().is_ok());
         assert!(board.soak_active());
-        board.advance(1_700 + 600_000, 1_000);
+        board.advance(2_700 + 600_000, 1_000);
         let (soak, now) = board.soak().unwrap();
         assert_eq!(soak.verdict(now), Verdict::Passed);
         assert_eq!(soak.min_free, [usize::MAX; 2]);
         assert!(!board.soak_active());
+    }
+
+    #[test]
+    fn soak_catches_up_after_a_long_gap() {
+        let board = board();
+        ready_on_demo(&board, 0);
+        board.set_ble(true);
+        board.soak_start().unwrap();
+        board.advance(2_700 + 60_000, 1_000);
+        assert_eq!(board.soak().unwrap().0.counters.https_ok, 4);
+        board.advance(2_700 + 700_000, 1_000);
+        assert_eq!(board.soak().unwrap().0.counters.https_ok, 40);
+    }
+
+    #[test]
+    fn soak_counts_nothing_after_a_stop() {
+        let board = board();
+        ready_on_demo(&board, 0);
+        board.set_ble(true);
+        board.soak_start().unwrap();
+        board.advance(2_700 + 31_000, 1_000);
+        board.soak_stop();
+        board.advance(2_700 + 300_000, 1_000);
+        assert_eq!(board.soak().unwrap().0.counters.https_ok, 2);
+    }
+
+    #[test]
+    fn a_check_that_offers_nothing_clears_available() {
+        let board = board();
+        ready_on_demo(&board, 0);
+        check_update(&board, Scenario::NewVersion, 2_700);
+        assert_eq!(board.available(), Some(NEXT));
+        check_update(&board, Scenario::UpToDate, 3_700);
+        assert_eq!(board.update_status(), UpdateStatus::UpToDate);
+        assert_eq!(board.available(), None);
+    }
+
+    #[test]
+    fn the_time_starts_an_automatic_check() {
+        let board = board();
+        board.set_scenario(Scenario::NewVersion);
+        assert!(connect(&board, b"demo", b"", Auth::Open));
+        board.advance(1_700, 1_000);
+        assert_eq!(board.update_status(), UpdateStatus::Checking);
+        assert!(!board.request(Command::CheckUpdate));
+        board.advance(2_699, 1_000);
+        assert_eq!(board.available(), None);
+        board.advance(2_700, 1_000);
+        assert_eq!(board.update_status(), UpdateStatus::Available(NEXT));
+        assert_eq!(board.available(), Some(NEXT));
+    }
+
+    #[test]
+    fn a_failed_join_retries_the_saved_network() {
+        let board = board();
+        ready_on_demo(&board, 0);
+        assert!(connect(&board, b"Voisin", b"wrongpass1", Auth::Wpa2));
+        board.advance(3_700, 1_000);
+        assert_eq!(board.network_status(), Status::Failed(Failure::Auth));
+        assert!(board.sleep_blocker().is_none());
+        board.advance(3_700 + 29_999, 1_000);
+        assert_eq!(board.network_status(), Status::Failed(Failure::Auth));
+        board.advance(3_700 + 30_000, 1_000);
+        assert_eq!(board.network_status(), Status::Connecting);
+        board.advance(3_700 + 31_700, 1_000);
+        assert_eq!(board.network_status(), Status::Ready);
+    }
+
+    #[test]
+    fn a_new_command_cancels_the_retry() {
+        let board = board();
+        ready_on_demo(&board, 0);
+        assert!(connect(&board, b"Voisin", b"wrongpass1", Auth::Wpa2));
+        board.advance(3_700, 1_000);
+        assert!(board.request(Command::Scan));
+        board.advance(3_700 + 60_000, 1_000);
+        assert_eq!(board.network_status(), Status::Failed(Failure::Auth));
     }
 }

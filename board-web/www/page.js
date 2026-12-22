@@ -15,7 +15,9 @@ function showError(message) {
 
 function wirePointer() {
   const send = (kind) => (event) => {
-    if (!event.isPrimary || (event.pointerType === "mouse" && event.button > 0)) return;
+    if (!event.isPrimary) return;
+    // Only the press is filtered by button: a second button must not end or restart the touch.
+    if (kind === 0 && event.pointerType === "mouse" && event.button !== 0) return;
     const box = canvas.getBoundingClientRect();
     const x = ((event.clientX - box.left) * SIZE) / box.width;
     const y = ((event.clientY - box.top) * SIZE) / box.height;
@@ -53,6 +55,7 @@ function wireTilt() {
   };
   x.addEventListener("input", apply);
   y.addEventListener("input", apply);
+  apply();
   x.addEventListener("dblclick", zero(x));
   y.addEventListener("dblclick", zero(y));
   byId("tilt-zero").addEventListener("click", zero(x, y));
@@ -72,14 +75,30 @@ function wireBattery() {
 }
 
 function wireChoices() {
-  byId("ble").addEventListener("change", (event) => board.set_ble(event.target.value === "1"));
+  // A browser can restore form state on reload, so the board gets the values the page shows.
+  const ble = byId("ble");
   const scenario = byId("scenario");
-  scenario.addEventListener("change", () => board.set_scenario(Number(scenario.value)));
+  const applyBle = () => board.set_ble(ble.value === "1");
+  const applyScenario = () => board.set_scenario(Number(scenario.value));
+  ble.addEventListener("change", applyBle);
+  scenario.addEventListener("change", applyScenario);
+  applyBle();
+  applyScenario();
 }
 
 function run() {
   let asleep = false;
   const tick = (now) => {
+    try {
+      step(now);
+    } catch (error) {
+      showError(`La carte simulée s'est arrêtée : ${error}`);
+      console.error(error);
+      return;
+    }
+    requestAnimationFrame(tick);
+  };
+  const step = (now) => {
     const rgba = board.frame(now, Math.floor(Date.now() / 1000));
     if (rgba) context.putImageData(new ImageData(rgba, SIZE, SIZE), 0, 0);
     const sleeping = board.asleep();
@@ -87,7 +106,6 @@ function run() {
       asleep = sleeping;
       state.textContent = sleeping ? sleepText : "";
     }
-    requestAnimationFrame(tick);
   };
   requestAnimationFrame(tick);
 }

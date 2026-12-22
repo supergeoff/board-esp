@@ -37,7 +37,9 @@ main {
 canvas {
   display: block;
   width: 466px;
-  height: 466px;
+  max-width: 100%;
+  height: auto;
+  aspect-ratio: 1;
   border-radius: 50%;
   background: #000;
   touch-action: none;
