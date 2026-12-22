@@ -146,9 +146,10 @@ pub fn request(command: Command) -> bool {
 /// The work that a command stands for, if it keeps the board awake.
 fn work_of(command: &Command) -> Option<Work> {
     match command {
-        Command::Connect(..) => Some(Work::Join),
+        // « Oublier » counts as a join: a sleep that dropped it would leave the network saved.
+        Command::Connect(..) | Command::Forget => Some(Work::Join),
         Command::CheckUpdate | Command::Install => Some(Work::Update),
-        Command::Scan | Command::Forget | Command::SoakTime => None,
+        Command::Scan | Command::SoakTime => None,
     }
 }
 
@@ -623,10 +624,19 @@ impl Control {
     /// so that a command is refused meanwhile. A success is never repeated during this boot, and a
     /// failure is retried after `CHECK_RETRY_SECS`.
     async fn auto_check(&mut self) {
-        BUSY.lock(|busy| {
+        // A command accepted meanwhile owns `BUSY` and its work: leave both alone. The loop takes
+        // that command next, and `after_dispatch` offers the check again afterwards.
+        let started = BUSY.lock(|busy| {
+            if busy.get() {
+                return false;
+            }
             busy.set(true);
             WORK.lock(|cell| cell.set(Some(Work::Update)));
+            true
         });
+        if !started {
+            return;
+        }
         let succeeded = self.check_update().await;
         end_busy();
         self.check_at = Some(if succeeded {

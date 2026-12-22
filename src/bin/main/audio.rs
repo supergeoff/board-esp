@@ -77,8 +77,9 @@ const AUDIO_PRIORITY: usize = 1;
 type QueuedPlayback = tone::PlaybackRequest;
 #[cfg(feature = "nlms")]
 type QueuedPlayback = (tone::PlaybackRequest, u32);
-/// True from the moment a tone is queued until `playback` has dealt with it, refusal included.
-static TONE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Tones queued or playing: one may play while another waits. Counted from the moment a tone is
+/// queued until `playback` has dealt with it, refusal included.
+static TONES: AtomicU8 = AtomicU8::new(0);
 static PLAY: Channel<CriticalSectionRawMutex, QueuedPlayback, 1> = Channel::new();
 static DMA_START: Signal<CriticalSectionRawMutex, Option<Instant>> = Signal::new();
 static VOLUME: AtomicU8 = AtomicU8::new(tone::INITIAL);
@@ -173,7 +174,7 @@ pub fn incidents() -> u32 {
 
 /// Whether a tone is queued or playing.
 pub fn tone_active() -> bool {
-    TONE_ACTIVE.load(Ordering::Relaxed)
+    TONES.load(Ordering::Relaxed) != 0
 }
 
 pub fn request(level: u8) {
@@ -197,11 +198,11 @@ pub fn request(level: u8) {
             info!("NLMS: request rejected: muted");
             return;
         };
-        TONE_ACTIVE.store(true, Ordering::Relaxed);
+        TONES.fetch_add(1, Ordering::Relaxed);
         match PLAY.try_send(request) {
             Ok(()) => info!("Audio: tone queued level={level}/4"),
             Err(_) => {
-                TONE_ACTIVE.store(false, Ordering::Relaxed);
+                TONES.fetch_sub(1, Ordering::Relaxed);
                 incident();
                 error!("Audio: tone rejected: queue full");
             }
@@ -861,7 +862,7 @@ async fn playback(
                     incident();
                     info!("Audio: tone rejected: mic busy at dequeue");
                 }
-                TONE_ACTIVE.store(false, Ordering::Relaxed);
+                TONES.fetch_sub(1, Ordering::Relaxed);
             }
         }
     }

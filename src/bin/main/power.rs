@@ -101,6 +101,20 @@ pub fn request() -> Result<(), Blocker> {
     }
 }
 
+/// Called by the Slint loop when it sees a request: an activity may have started since it was
+/// accepted. `None` when nothing is requested, `Ok` to go to sleep, `Err` with the blocker after
+/// cancelling the request.
+pub fn confirm_request() -> Option<Result<(), Blocker>> {
+    if !requested() {
+        return None;
+    }
+    let blocker = current_blocker();
+    if blocker.is_some() {
+        REQUESTED.store(false, Ordering::Relaxed);
+    }
+    Some(blocker.map_or(Ok(()), Err))
+}
+
 /// Whether a deep sleep is requested.
 pub fn requested() -> bool {
     REQUESTED.load(Ordering::Relaxed)

@@ -1155,6 +1155,12 @@ impl WifiScreen {
         self.dirty = true;
     }
 
+    /// Shows `text` in the action notice of the update screen.
+    fn show_notice(&mut self, text: &'static str) {
+        self.action_notice = text;
+        self.dirty = true;
+    }
+
     /// « Veille » on the update screen: asks for a deep sleep.
     fn sleep(&mut self) {
         if self.screen != Screen::Update {
@@ -1540,8 +1546,10 @@ async fn run_slint(
     let mut next_heartbeat = Instant::now();
     let mut ble_shown: Option<u8> = None;
     loop {
-        if power::requested() {
-            return Ok(());
+        match power::confirm_request() {
+            Some(Ok(())) => return Ok(()),
+            Some(Err(blocker)) => wifi.borrow_mut().show_notice(blocker.text()),
+            None => {}
         }
         slint::platform::update_timers_and_animations();
         drain_button_events(&ui);
