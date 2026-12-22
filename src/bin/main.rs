@@ -466,6 +466,8 @@ async fn poll_imu(mut device: Device) {
         error!("QMI8658: no matching device at 0x6A or 0x6B");
         return;
     };
+    // A previous sleep leaves the IMU with its oscillator off, which blocks the soft reset of init.
+    power::imu_wake(&mut device, address.as_u8()).await;
     let mut imu = Qmi8658Async::new_i2c(device, address, Delay);
     let config = qmi8658::config::Config::new()
         .with_accel(

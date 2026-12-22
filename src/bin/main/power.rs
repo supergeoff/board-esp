@@ -111,23 +111,45 @@ async fn transact(
     })
 }
 
+/// QMI8658 identity register.
+const IMU_WHO_AM_I: u8 = 0x00;
+/// QMI8658 CTRL1 register. Bit 0 switches the internal oscillator off.
+const IMU_CTRL1: u8 = 0x02;
+/// QMI8658 CTRL7 register (sensor enables).
+const IMU_CTRL7: u8 = 0x08;
+
+/// Clears the oscillator-off bit that `imu_stop` left in CTRL1. The IMU stays powered through the
+/// reset and refuses the driver's soft reset while the bit is set. A normal boot finds the bit
+/// clear and writes nothing. A failure is logged: the caller still tries the init.
+pub async fn imu_wake(device: &mut Device, address: u8) {
+    let mut ctrl1 = [0];
+    match transact(device, address, &[IMU_CTRL1], &mut ctrl1).await {
+        Ok(()) if ctrl1[0] & 1 == 0 => {}
+        Ok(()) => {
+            if let Err(err) = transact(device, address, &[IMU_CTRL1, ctrl1[0] & !1], &mut []).await
+            {
+                error!("QMI8658: clearing the power-down bit failed: {err:?}");
+            }
+            Timer::after_millis(5).await;
+        }
+        Err(err) => error!("QMI8658: reading CTRL1 failed: {err:?}"),
+    }
+}
+
 /// Puts the IMU in power-down. It looks for the chip at 0x6B, then at 0x6A, and tells whether it
 /// found one.
 async fn imu_stop(device: &mut Device) -> Result<bool, I2cError> {
-    const WHO_AM_I: u8 = 0x00;
-    const CTRL1: u8 = 0x02;
-    const CTRL7: u8 = 0x08;
     for address in [0x6b, 0x6a] {
         let mut id = [0];
-        if transact(device, address, &[WHO_AM_I], &mut id)
+        if transact(device, address, &[IMU_WHO_AM_I], &mut id)
             .await
             .is_ok()
             && id[0] == 0x05
         {
-            transact(device, address, &[CTRL7, 0x00], &mut []).await?;
+            transact(device, address, &[IMU_CTRL7, 0x00], &mut []).await?;
             let mut ctrl1 = [0];
-            transact(device, address, &[CTRL1], &mut ctrl1).await?;
-            transact(device, address, &[CTRL1, ctrl1[0] | 1], &mut []).await?;
+            transact(device, address, &[IMU_CTRL1], &mut ctrl1).await?;
+            transact(device, address, &[IMU_CTRL1, ctrl1[0] | 1], &mut []).await?;
             return Ok(true);
         }
     }
