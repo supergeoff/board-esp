@@ -389,7 +389,7 @@ fn start_io_tasks(
                     power::record_wake(power::pin_that_woke(&irq, &boot, &pwr));
                     if let Some(i2c) = i2c {
                         let bus = I2C_BUS.init(Mutex::new(i2c.into_async()));
-                        match power::bus_task(I2cDevice::new(bus)) {
+                        match power::bus_task(I2cDevice::new(bus), bus) {
                             Ok(token) => spawner.spawn(token),
                             Err(err) => error!("Sleep: task allocation failed: {err}"),
                         }

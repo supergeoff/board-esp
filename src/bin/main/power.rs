@@ -30,10 +30,14 @@ use crate::{
     soak,
 };
 
+/// The shared I2C bus.
+type BusMutex = embassy_sync::mutex::Mutex<CriticalSectionRawMutex, crate::Bus>;
 type I2cError = esp_hal::i2c::master::Error;
 
 /// Longest wait for `bus_task` to finish.
 const BUS_WAIT: Duration = Duration::from_secs(1);
+/// Longest wait for the bus freeze.
+const FREEZE_WAIT: Duration = Duration::from_millis(100);
 /// Longest wait for the wake pins to rest.
 const REST_LIMIT_MS: u64 = 5_000;
 /// Step of the wait for the wake pins.
@@ -51,6 +55,10 @@ static AUTOMATIC: AtomicBool = AtomicBool::new(false);
 static STOP_BUS: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// Raised by `bus_task` once the peripherals are down.
 static BUS_DONE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// Asks `bus_task` to take the bus for good.
+static FREEZE_BUS: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// Raised by `bus_task` once it holds the bus.
+static BUS_FROZEN: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// Name of the pin that ended the last sleep.
 static WAKE_PIN: Mutex<CriticalSectionRawMutex, Cell<Option<&'static str>>> =
     Mutex::new(Cell::new(None));
@@ -277,7 +285,7 @@ async fn imu_stop(device: &mut Device) -> Result<bool, I2cError> {
 /// Powers the IMU and ALDO1 down when `enter` asks, then tells that it is done. It runs in the
 /// input thread, where the I2C bus tasks live.
 #[embassy_executor::task]
-pub async fn bus_task(mut device: Device) {
+pub async fn bus_task(mut device: Device, bus: &'static BusMutex) {
     STOP_BUS.wait().await;
     match imu_stop(&mut device).await {
         Ok(true) => info!("Sleep: IMU in power-down"),
@@ -292,6 +300,11 @@ pub async fn bus_task(mut device: Device) {
         Err(err) => error!("Sleep: ALDO1 off failed: {err:?}"),
     }
     BUS_DONE.signal(());
+    FREEZE_BUS.wait().await;
+    // The guard is never released: no other task touches the bus until the chip sleeps.
+    let _frozen = bus.lock().await;
+    BUS_FROZEN.signal(());
+    core::future::pending::<()>().await;
 }
 
 /// Empties the touch and button queues, so that a full queue never blocks the tasks that feed them.
@@ -385,6 +398,10 @@ fn arm_and_sleep<'a>(
 /// Enters deep sleep. The radio needs no step of its own: the sleep entry of esp-hal powers it
 /// down, and a refused sleep ends in a restart anyway.
 pub async fn enter(lpwr: LPWR<'static>) -> ! {
+    // Clear answers left by an earlier attempt, so that none is taken for this one.
+    BUS_DONE.reset();
+    BUS_FROZEN.reset();
+    FREEZE_BUS.reset();
     STOP_BUS.signal(());
     if with_timeout(BUS_WAIT, BUS_DONE.wait()).await.is_err() {
         error!("Sleep: the I2C shutdown did not finish in 1 s");
@@ -399,6 +416,13 @@ pub async fn enter(lpwr: LPWR<'static>) -> ! {
         )
     };
     wait_for_rest(&touch, &boot, &pwr).await;
+    // The freeze comes after the rest wait: until then `read_touch` must keep reading the touch
+    // chip, or its interrupt line stays low. A touch in the next milliseconds makes the hardware
+    // refuse the sleep, and the restart below handles it.
+    FREEZE_BUS.signal(());
+    if with_timeout(FREEZE_WAIT, BUS_FROZEN.wait()).await.is_err() {
+        error!("Sleep: the I2C bus was not frozen in 100 ms");
+    }
     arm_and_sleep(&mut touch, &mut boot, &mut pwr, lpwr);
     error!("Sleep: refused, restarting");
     software_reset()
