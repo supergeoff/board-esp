@@ -30,10 +30,9 @@ Il suffit de réécrire l'image Rust à la même adresse, avec la commande habit
 | Plateforme | Mode par défaut | Ce que cela change ici |
 | --- | --- | --- |
 | ESP-IDF (ce programme) | Aucun : la veille ne se lance que sur appel de `esp_deep_sleep_start`. Les domaines RTC sont en automatique, et le domaine des périphériques RTC reste allumé parce que `ext0` est armé. | Le programme le force aussi à allumer pour garder le tirage interne de GPIO 11. |
-| esp-hal (firmware Rust) | `RtcSleepConfig::deep()` : les périphériques RTC sont éteints en veille profonde, et les broches de réveil passent par les chemins basse consommation (`ext0` ou `ext1`) de la bibliothèque. | Le domaine des périphériques RTC est éteint côté Rust, allumé côté C : cette différence peut changer le courant de quelques microampères. |
+| esp-hal (firmware Rust) | `RtcSleepConfig::deep()` demande l'arrêt des périphériques RTC, mais le réveil par `ext0` les garde allumés. | Même état que le programme C : BOOT et le tactile passent par `ext1` au niveau bas, PWR par `ext0` au niveau haut. |
 
 ## Différences connues avec l'état du firmware Rust
 
 - Le firmware initialise la PSRAM et le panneau complet avant de les endormir. Ce programme n'initialise pas la PSRAM, et il n'envoie au panneau que `0x11`, `0x28` et `0x10` après une impulsion de reset. L'état de la PSRAM et de la flash pendant la veille peut donc différer, et l'état interne du panneau aussi.
-- Le domaine des périphériques RTC reste allumé dans ce programme, pour garder le tirage interne de GPIO 11 actif, alors que `RtcSleepConfig::deep()` l'éteint. Le courant de veille du C peut donc dépasser celui du Rust pour cette seule raison.
 - GPIO 46 est mis au niveau bas sans verrou : la résistance externe R31 (10 kΩ vers la masse) garde l'amplificateur éteint, comme dans le firmware.

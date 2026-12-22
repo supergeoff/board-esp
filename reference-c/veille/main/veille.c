@@ -4,8 +4,8 @@
 // sleeps, so that both currents can be compared with a multimeter. Every step is logged, and
 // every failure is logged without stopping: a silent failure would falsify the comparison.
 //
-// State to reach: amplifier off (GPIO 46 low), panel in sleep mode, touch controller in reset,
-// IMU in power-down, ALDO1 off, GPIO 1 and 2 held high, wake on touch (GPIO 11, low), BOOT
+// State to reach: amplifier off (GPIO 46 low), panel in sleep mode, touch controller
+// running, IMU in power-down, ALDO1 off, GPIO 1 and 2 held high, wake on touch (GPIO 11, low), BOOT
 // (GPIO 0, low) and PWR (GPIO 3, high).
 
 #include <stdbool.h>
