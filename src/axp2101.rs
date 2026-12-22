@@ -372,7 +372,7 @@ mod tests {
                     aldo1_enabled: true,
                     aldo1_setpoint_mv: Some(3300),
                     usb_present: false,
-                    flow: Flow::from_status(code)
+                    flow: Flow::Unknown
                 }
             );
         }

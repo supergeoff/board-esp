@@ -26,7 +26,7 @@ use crate::{
     net::{self, Work},
     ota::{self, UpdateStatus},
     persist,
-    power_logic::{Activity, Blocker, blocker},
+    power_logic::{Activity, Battery, Blocker, blocker, runs_on_battery},
     soak,
 };
 
@@ -45,6 +45,8 @@ const REPORT_AFTER_MS: u64 = 10_000;
 
 /// Set by the screen, read by the Slint loop.
 static REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Whether the pending request comes from the idle delay and not from the user.
+static AUTOMATIC: AtomicBool = AtomicBool::new(false);
 /// Asks `bus_task` to power the peripherals down.
 static STOP_BUS: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// Raised by `bus_task` once the peripherals are down.
@@ -55,6 +57,48 @@ static WAKE_PIN: Mutex<CriticalSectionRawMutex, Cell<Option<&'static str>>> =
 /// Time of the first frame, in milliseconds since the start.
 static FIRST_FRAME_MS: Mutex<CriticalSectionRawMutex, Cell<Option<u64>>> =
     Mutex::new(Cell::new(None));
+
+/// Last gauge reading.
+static BATTERY: Mutex<CriticalSectionRawMutex, Cell<Battery>> =
+    Mutex::new(Cell::new(Battery::Unknown));
+/// Whether the reading changed since `take_battery_change` looked. True at the start, so that the
+/// first frame shows the line.
+static BATTERY_CHANGED: AtomicBool = AtomicBool::new(true);
+/// Whether a battery is connected and USB is absent. False until the first good reading.
+static ON_BATTERY: AtomicBool = AtomicBool::new(false);
+
+/// Records the result of a gauge read. `None` (a failed read) shows an unknown battery and keeps
+/// the last `on_battery`, so that a bus error neither starts nor prevents a sleep.
+pub fn publish(sample: Option<&axp2101::Telemetry>) {
+    let Some(sample) = sample else {
+        set_battery(Battery::Unknown);
+        return;
+    };
+    let charging = sample.flow == axp2101::Flow::Charging;
+    set_battery(Battery::from_gauge(sample.battery_percent, charging));
+    ON_BATTERY.store(
+        runs_on_battery(sample.battery_percent.is_some(), sample.usb_present),
+        Ordering::Relaxed,
+    );
+}
+
+fn set_battery(battery: Battery) {
+    if BATTERY.lock(|cell| cell.replace(battery)) != battery {
+        BATTERY_CHANGED.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The last gauge reading, once after each change.
+pub fn take_battery_change() -> Option<Battery> {
+    BATTERY_CHANGED
+        .swap(false, Ordering::Relaxed)
+        .then(|| BATTERY.lock(Cell::get))
+}
+
+/// Whether the board runs on its battery.
+pub fn on_battery() -> bool {
+    ON_BATTERY.load(Ordering::Relaxed)
+}
 
 /// The activity that forbids a sleep now, if any.
 pub fn current_blocker() -> Option<Blocker> {
@@ -95,15 +139,24 @@ pub fn request() -> Result<(), Blocker> {
     match current_blocker() {
         Some(blocker) => Err(blocker),
         None => {
+            AUTOMATIC.store(false, Ordering::Relaxed);
             REQUESTED.store(true, Ordering::Relaxed);
             Ok(())
         }
     }
 }
 
+/// Asks for a deep sleep after an idle delay. Like `request`, but a late refusal by
+/// `confirm_request` stays silent, since the user asked for nothing.
+pub fn request_automatic() -> Result<(), Blocker> {
+    request()?;
+    AUTOMATIC.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
 /// Called by the Slint loop when it sees a request: an activity may have started since it was
-/// accepted. `None` when nothing is requested, `Ok` to go to sleep, `Err` with the blocker after
-/// cancelling the request.
+/// accepted. `None` when nothing is requested or when an automatic request was cancelled, `Ok` to
+/// go to sleep, `Err` with the blocker after cancelling a request of the user.
 pub fn confirm_request() -> Option<Result<(), Blocker>> {
     if !requested() {
         return None;
@@ -111,6 +164,9 @@ pub fn confirm_request() -> Option<Result<(), Blocker>> {
     let blocker = current_blocker();
     if blocker.is_some() {
         REQUESTED.store(false, Ordering::Relaxed);
+        if AUTOMATIC.swap(false, Ordering::Relaxed) {
+            return None;
+        }
     }
     Some(blocker.map_or(Ok(()), Err))
 }

@@ -51,6 +51,7 @@ use esp_rtos::{
     thread::{Stack, ThreadSpawner},
 };
 use log::{error, info};
+use power_logic::{IdleTimer, battery_text};
 use qmi8658::{
     DeviceAddress, Qmi8658Async,
     config::{AccelConfig, GyroConfig},
@@ -543,13 +544,20 @@ async fn poll_axp2101(mut i2c: Device) {
         Ok(id) => info!("AXP2101: addr=0x34 id=0x{id:02X}"),
         Err(err) => {
             error!("AXP2101: probe failed: {err:?}");
+            power::publish(None);
             return;
         }
     }
     loop {
         match axp2101::sample(&mut transport).await {
-            Ok(sample) => info!("AXP2101: {sample}"),
-            Err(err) => error!("AXP2101: sample failed: {err:?}"),
+            Ok(sample) => {
+                info!("AXP2101: {sample}");
+                power::publish(Some(&sample));
+            }
+            Err(err) => {
+                error!("AXP2101: sample failed: {err:?}");
+                power::publish(None);
+            }
         }
         Timer::after_secs(5).await;
     }
@@ -660,11 +668,14 @@ fn init_display(
     Ok(display)
 }
 
-fn drain_touch_events(ui: &Phase3) {
+/// Handles the queued touch events and tells whether there was one.
+fn drain_touch_events(ui: &Phase3) -> bool {
+    let mut seen = false;
     for _ in 0..TOUCH_QUEUE_DEPTH {
         let Ok(event) = TOUCH_EVENTS.try_receive() else {
             break;
         };
+        seen = true;
         match event {
             touch::Event::Press(x, y) | touch::Event::Move(x, y) => {
                 ui.set_touch_x(f32::from(x));
@@ -677,6 +688,7 @@ fn drain_touch_events(ui: &Phase3) {
             error!("Slint: pointer dispatch failed: {err}");
         }
     }
+    seen
 }
 
 fn drain_imu(ui: &Phase3, position: &mut [f32; 2]) {
@@ -687,16 +699,61 @@ fn drain_imu(ui: &Phase3, position: &mut [f32; 2]) {
     }
 }
 
-fn drain_button_events(ui: &Phase3) {
+/// Handles the queued button events and tells whether there was one.
+fn drain_button_events(ui: &Phase3) -> bool {
+    let mut seen = false;
     for _ in 0..BUTTON_QUEUE_DEPTH {
         let Ok(key) = BUTTON_EVENTS.try_receive() else {
             break;
         };
+        seen = true;
         match key {
             Key::Boot => ui.set_boot_count(ui.get_boot_count().saturating_add(1)),
             Key::Pwr => ui.set_pwr_count(ui.get_pwr_count().saturating_add(1)),
         }
         volume::set(tone::adjust(volume::get(), matches!(key, Key::Pwr)));
+    }
+    seen
+}
+
+/// Handles the button and touch events and the volume, and tells whether the user did something.
+/// A finger held on the screen counts, even without new events.
+#[inline(never)]
+fn drain_inputs(ui: &Phase3) -> bool {
+    let mut active = drain_button_events(ui);
+    apply_volume(ui);
+    active |= drain_touch_events(ui);
+    active | ui.get_touch_active()
+}
+
+/// The idle delay. It lives here and not in `run_slint`, whose stack frame is near its limit.
+static IDLE: embassy_sync::blocking_mutex::Mutex<
+    CriticalSectionRawMutex,
+    core::cell::Cell<IdleTimer>,
+> = embassy_sync::blocking_mutex::Mutex::new(core::cell::Cell::new(IdleTimer::new()));
+
+/// Counts the idle time and asks for a sleep when it ends.
+#[inline(never)]
+fn auto_sleep(active: bool) {
+    let blocked = power::current_blocker().is_some();
+    let now_ms = Instant::now().as_millis();
+    let expired = IDLE.lock(|cell| {
+        let mut idle = cell.get();
+        let expired = idle.step(now_ms, active, blocked, power::on_battery());
+        cell.set(idle);
+        expired
+    });
+    if expired && !power::requested() {
+        // A refusal is silent: the blocker was checked just above.
+        let _ = power::request_automatic();
+    }
+}
+
+/// Writes the battery line when the gauge reading changed.
+#[inline(never)]
+fn show_battery(ui: &Phase3) {
+    if let Some(battery) = power::take_battery_change() {
+        ui.set_battery_text(battery_text(battery).as_str().into());
     }
 }
 
@@ -1552,9 +1609,9 @@ async fn run_slint(
             None => {}
         }
         slint::platform::update_timers_and_animations();
-        drain_button_events(&ui);
-        apply_volume(&ui);
-        drain_touch_events(&ui);
+        let active = drain_inputs(&ui);
+        auto_sleep(active);
+        show_battery(&ui);
         show_ble_status(&ui, &mut ble_shown);
         wifi.borrow_mut().update(&ui);
         if ui.get_screen() == Screen::Soak as i32 {

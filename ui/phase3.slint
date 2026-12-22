@@ -69,6 +69,7 @@ export component Phase3 inherits Window {
     in property <string> status-text;
     // BLE link state, written by the Rust side: « BLE : annonce », « BLE : connecté », etc.
     in property <string> ble-text;
+    in property <string> battery-text;
     in property <[WifiRow]> networks;
     in property <string> network-name;
     in property <string> notice-text;
@@ -154,8 +155,26 @@ export component Phase3 inherits Window {
         text: "Stockage : Kio occupés, Kio libres Enregistrement illisible Stockage indisponible 0123456789";
     }
 
+    // Embeds the glyphs of the battery line that the Rust side writes.
+    Text {
+        visible: false;
+        text: "Batterie inconnue Sans batterie en charge 0123456789 %,";
+    }
+
     changed screen => {
         root.page = 0;
+    }
+
+    if root.screen == 0 : Text {
+        x: 133px;
+        y: 22px;
+        width: 200px;
+        height: 18px;
+        text: root.battery-text;
+        color: #cfe0f5;
+        font-size: 14px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
     }
 
     if root.screen == 0 : Rectangle {

@@ -4,11 +4,9 @@
 //! This file uses `core` only, so `rustc --test` runs its tests on the Mac.
 
 /// Milliseconds without activity after which the board sleeps on battery.
-#[allow(dead_code, reason = "used by task 5 of phase 16")]
 pub const IDLE_MS: u64 = 120_000;
 
 /// What the battery gauge tells.
-#[allow(dead_code, reason = "used by task 5 of phase 16")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Battery {
     /// The last read failed.
@@ -21,18 +19,31 @@ pub enum Battery {
     },
 }
 
+impl Battery {
+    /// The state that the gauge reports: `percent` is `None` when no battery is connected.
+    pub fn from_gauge(percent: Option<u8>, charging: bool) -> Self {
+        match percent {
+            Some(percent) => Self::Present { percent, charging },
+            None => Self::Absent,
+        }
+    }
+}
+
+/// Whether the board runs on its battery: one is connected and USB is absent.
+pub fn runs_on_battery(battery_present: bool, usb_present: bool) -> bool {
+    battery_present && !usb_present
+}
+
 /// Longest battery line, in bytes.
 const LINE_BYTES: usize = 32;
 
 /// The battery line of the screen, built in a fixed buffer because the module has no allocator.
-#[allow(dead_code, reason = "used by task 5 of phase 16")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BatteryText {
     bytes: [u8; LINE_BYTES],
     len: usize,
 }
 
-#[allow(dead_code, reason = "used by task 5 of phase 16")]
 impl BatteryText {
     fn from_str(text: &str) -> Self {
         let mut line = Self {
@@ -78,7 +89,6 @@ impl BatteryText {
 }
 
 /// Text of the battery line.
-#[allow(dead_code, reason = "used by task 5 of phase 16")]
 pub fn battery_text(battery: Battery) -> BatteryText {
     match battery {
         Battery::Unknown => BatteryText::from_str("Batterie inconnue"),
@@ -146,13 +156,11 @@ pub fn blocker(activity: Activity) -> Option<Blocker> {
 }
 
 /// Counts the idle time that leads to an automatic sleep.
-#[allow(dead_code, reason = "used by task 5 of phase 16")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IdleTimer {
     since_ms: Option<u64>,
 }
 
-#[allow(dead_code, reason = "used by task 5 of phase 16")]
 impl IdleTimer {
     pub const fn new() -> Self {
         Self { since_ms: None }
@@ -181,6 +189,26 @@ mod tests {
         assert_eq!(text(100, true).as_str(), "Batterie 100 %, en charge");
         assert_eq!(text(0, false).as_str(), "Batterie 0 %");
         assert_eq!(battery_text(Battery::Absent).as_str(), "Sans batterie");
+    }
+
+    #[test]
+    fn gauge_states() {
+        assert_eq!(
+            Battery::from_gauge(Some(40), true),
+            Battery::Present {
+                percent: 40,
+                charging: true
+            }
+        );
+        assert_eq!(Battery::from_gauge(None, true), Battery::Absent);
+    }
+
+    #[test]
+    fn battery_power_needs_a_battery_and_no_usb() {
+        assert!(runs_on_battery(true, false));
+        assert!(!runs_on_battery(true, true));
+        assert!(!runs_on_battery(false, false));
+        assert!(!runs_on_battery(false, true));
     }
 
     #[test]
