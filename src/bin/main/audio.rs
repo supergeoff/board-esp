@@ -64,10 +64,11 @@ const STALL: Duration = Duration::from_millis(150);
 type Tx = I2sTx<'static, Async>;
 type Rx = I2sRx<'static, Async>;
 // The experiment inspects four folded waveforms before it runs the filter.
+// The replay path adds poll depth to the ordinary build, so it gets 8 KiB there.
 const AUDIO_STACK_BYTES: usize = if cfg!(feature = "nlms") {
     16 * 1024
 } else {
-    4096
+    8 * 1024
 };
 static AUDIO_STACK: ConstStaticCell<Stack<AUDIO_STACK_BYTES>> = ConstStaticCell::new(Stack::new());
 static AUDIO_EXECUTOR: StaticCell<Executor> = StaticCell::new();
@@ -621,10 +622,11 @@ async fn play_both(
 }
 
 /// Gives a copy of a fresh take to the control task, which saves it, when the take played to its
-/// end. The copy is made here, while the take is still in `samples`.
+/// end. The copy is made here, while the take is still in `samples`. Nothing is copied while the
+/// storage is unavailable, since no save could follow.
 #[cfg(not(feature = "nlms"))]
 fn keep_fresh_capture(played_to_end: bool, clip: &[u8]) {
-    if !played_to_end {
+    if !played_to_end || persist::state() == persist::StorageState::Unavailable {
         return;
     }
     let mut copy = Vec::new();

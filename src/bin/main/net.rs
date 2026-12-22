@@ -262,6 +262,10 @@ fn fail_radio() {
     set_status(Status::Failed(Failure::Radio));
     // No control task runs, so nothing checks the storage: it stays unavailable.
     persist::set_storage(StorageState::Unavailable);
+    warn!(
+        "Persist: no control task, volume stays at {}, recordings are not saved",
+        volume::INITIAL
+    );
 }
 
 fn set_status(status: Status) {
@@ -419,9 +423,10 @@ impl Control {
                 }
             }
             Job::SaveClip(clip) => {
-                // The store logs a failed save. The state is published either way, so the usage
-                // shown follows the flash.
-                self.store.save_clip(&clip).await;
+                // The published state follows the flash, whether or not the save worked.
+                if !self.store.save_clip(&clip).await {
+                    warn!("Persist: clip not saved");
+                }
                 self.publish_storage();
             }
             Job::LoadClip => persist::load_finished(self.store.load_clip()),
