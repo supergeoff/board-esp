@@ -19,33 +19,11 @@ use embassy_sync::{
 };
 use embassy_time::{Instant, Timer};
 
-use crate::{audio, files::LoadError, mic::State, persist_logic::VolumeSaver, soak, volume};
+pub use board_model::board::{ReplayNotice, StorageState};
 
-/// What the storage looks like to the screen.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StorageState {
-    /// The control task has not checked the storage yet.
-    Pending,
-    /// The storage is missing, or its filesystem could not be used. It stays so until the next boot.
-    Unavailable,
-    /// The filesystem is mounted. `used_kib` and `free_kib` describe the partition, and `clip` tells
-    /// whether a clip is saved and can be replayed.
-    Ready {
-        used_kib: u32,
-        free_kib: u32,
-        clip: bool,
-    },
-}
+use board_model::rules::replay_accepted;
 
-/// Why a "Relire" did not play.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReplayNotice {
-    None,
-    /// The saved clip is missing, or fails a check.
-    Unreadable,
-    /// The filesystem could not be read.
-    Unavailable,
-}
+use crate::{audio, files::LoadError, persist_logic::VolumeSaver, soak, volume};
 
 /// Flash work of the control task.
 pub enum Job {
@@ -231,8 +209,13 @@ pub fn cancel_replay() {
 /// is saved, when the storage is unavailable, when a replay is already requested, when the
 /// microphone is not idle, or while a soak test runs.
 pub fn request_replay() -> bool {
-    let has_clip = matches!(state(), StorageState::Ready { clip: true, .. });
-    if !has_clip || soak::active() || audio::mic_state() != Some(State::Idle) {
+    let accepted = replay_accepted(
+        state(),
+        soak::active(),
+        REPLAY_WANTED.load(Ordering::Relaxed),
+        audio::mic_state(),
+    );
+    if !accepted {
         return false;
     }
     if REPLAY_WANTED.swap(true, Ordering::Relaxed) {

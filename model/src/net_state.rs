@@ -1,7 +1,8 @@
 //! Wi-Fi state machine: what the board does next, given what happened.
 //!
-//! This file uses `core` only, so `rustc --test` runs its tests on the Mac. `net.rs` includes it,
-//! performs the effects it returns and feeds the results back as events.
+//! This file uses `core` only, so `cargo test` in `model/` runs its tests on the Mac. The firmware's
+//! `net.rs` uses it through the `board-model` crate, performs the effects it returns and feeds the
+//! results back as events.
 
 /// Why a step failed. The status line shows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

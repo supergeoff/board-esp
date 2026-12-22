@@ -8,7 +8,7 @@
 
 extern crate alloc;
 
-#[path = "../../../src/bin/main/persist_logic.rs"]
+#[path = "../../../model/src/persist_logic.rs"]
 mod persist_logic;
 
 #[path = "../../../src/bin/main/files.rs"]

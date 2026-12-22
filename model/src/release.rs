@@ -1,17 +1,10 @@
 //! Version and firmware asset of a GitHub release, read from the JSON that
 //! `GET /repos/supergeoff/board-esp/releases/latest` returns.
 //!
-//! This file uses `core` only, so `rustc --test` runs its tests on the Mac. `ota.rs` uses it.
+//! This file uses `core` only, so `cargo test` in `model/` runs its tests on the Mac. The firmware's
+//! `ota.rs` uses it through the `board-model` crate.
 
-// The firmware takes the digit readers from the crate root. The host tests compile this file on
-// its own, so they load the same file here.
-#[cfg(not(test))]
 use crate::digits::{hex_digit, number, version_triplet};
-#[cfg(test)]
-#[path = "digits.rs"]
-mod digits;
-#[cfg(test)]
-use digits::{hex_digit, number, version_triplet};
 
 /// Name of the firmware file in a release.
 pub const ASSET: &[u8] = b"board-esp.bin";

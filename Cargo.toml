@@ -3,18 +3,19 @@ edition      = "2024"
 license      = "GPL-3.0-or-later"
 name         = "board-esp"
 rust-version = "1.100"
-version      = "0.6.0"
+version      = "0.6.1"
 
 [[bin]]
 name = "board-esp"
 path = "./src/bin/main.rs"
 
 [features]
-nlms = ["dep:libm"]
+nlms = ["dep:libm", "board-model/nlms"]
 # Test build for the rollback: it panics before its self-test. Never enabled in `main`.
 ota-broken = []
 
 [dependencies]
+board-model = { path = "model" }
 libm = { version = "=0.2.16", optional = true }
 esp-alloc = { version = "0.12.0", default-features = false, features = ["esp32s3", "global-allocator", "compat", "internal-heap-stats"] }
 esp-hal = { version = "~1.3.0", features = ["esp32s3", "log-04", "unstable"] }
@@ -63,9 +64,6 @@ esp-println = { version = "0.19.0", default-features = false, features = [
   "log-04",
 ] }
 
-
-[build-dependencies]
-slint-build = "=1.19.1"
 
 # For fine tuning these settings, please refer to https://doc.rust-lang.org/cargo/reference/profiles.html
 [profile.dev.package.esp-radio]

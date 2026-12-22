@@ -1,7 +1,7 @@
 //! Decisions of the battery display and of the automatic sleep: the battery line, what blocks a
 //! sleep, and the idle delay.
 //!
-//! This file uses `core` only, so `rustc --test` runs its tests on the Mac.
+//! This file uses `core` only, so `cargo test` in `model/` runs its tests on the Mac.
 
 /// Milliseconds without activity after which the board sleeps on battery.
 pub const IDLE_MS: u64 = 120_000;

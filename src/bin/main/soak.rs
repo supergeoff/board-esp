@@ -18,6 +18,8 @@ use embassy_time::{Instant, Timer};
 use esp_alloc::MemoryCapability;
 use log::{error, info};
 
+use board_model::status_views::free_text;
+
 use crate::audio;
 use crate::ble;
 use crate::ble_logic::BleStatus;
@@ -303,24 +305,6 @@ fn freeze(now: u64) {
 /// Copy of the stored test, or `None` when there is none.
 fn current() -> Option<Soak> {
     net::read_cell(&SOAK)
-}
-
-/// A minimum of free heap, shown as `-` while no region was sampled.
-struct Slot(usize);
-
-impl core::fmt::Display for Slot {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        if self.0 == usize::MAX {
-            f.write_str("-")
-        } else {
-            write!(f, "{}", self.0)
-        }
-    }
-}
-
-/// Text of one minimum of free heap: the byte count, or `-` while no region was sampled.
-pub fn free_text(free: usize) -> String {
-    Slot(free).to_string()
 }
 
 /// Text of the lowest frame rate, with one decimal, or `-` before the first report.
