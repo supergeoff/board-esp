@@ -1,7 +1,6 @@
 pub const MAX_SECONDS: u32 = 5;
 pub const FRAME_BYTES: usize = 4;
 
-#[cfg(any(test, not(feature = "nlms")))]
 pub const fn max_bytes(rate: u32) -> usize {
     rate as usize * MAX_SECONDS as usize * FRAME_BYTES
 }
@@ -22,6 +21,11 @@ pub enum Event {
     Cancel,
     Finished,
     Fault,
+    #[cfg_attr(
+        feature = "nlms",
+        allow(dead_code, reason = "the nlms build has no replay")
+    )]
+    Replay,
 }
 
 impl State {
@@ -36,6 +40,7 @@ impl State {
     pub fn next(self, event: Event) -> Self {
         match (self, event) {
             (Self::Idle, Event::Press) => Self::Recording,
+            (Self::Idle, Event::Replay) => Self::PlayingA,
             (Self::Recording, Event::Limit) => Self::Waiting,
             (Self::Recording | Self::Waiting, Event::Release(true)) => Self::PlayingA,
             (Self::PlayingA, Event::Finished) => Self::PlayingB,
@@ -228,5 +233,13 @@ mod tests {
         assert_eq!(out, [7, 8, 7, 8, 0, 0, 0, 0, 42, 42, 42, 42]);
         assert_eq!(fill_clip(&data, &mut out, 12, 16, A, 4), 4);
         assert_eq!(&out[..4], &[0; 4]);
+    }
+
+    #[test]
+    fn replay_starts_playback_only_when_idle() {
+        assert_eq!(Idle.next(Replay), PlayingA);
+        for state in [Recording, Waiting, PlayingA, PlayingB] {
+            assert_eq!(state.next(Replay), state);
+        }
     }
 }

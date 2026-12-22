@@ -5,7 +5,7 @@ use core::{
 };
 
 use embassy_executor::Spawner;
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_sync::{
     blocking_mutex::{Mutex, raw::CriticalSectionRawMutex},
     channel::Channel,
@@ -36,7 +36,7 @@ use static_cell::{ConstStaticCell, StaticCell};
 use crate::{
     axp2101,
     mic::{self, Event, State},
-    tone,
+    persist, soak, tone,
 };
 
 #[cfg(feature = "nlms")]
@@ -64,10 +64,11 @@ const STALL: Duration = Duration::from_millis(150);
 type Tx = I2sTx<'static, Async>;
 type Rx = I2sRx<'static, Async>;
 // The experiment inspects four folded waveforms before it runs the filter.
+// The replay path adds poll depth to the ordinary build, so it gets 8 KiB there.
 const AUDIO_STACK_BYTES: usize = if cfg!(feature = "nlms") {
     16 * 1024
 } else {
-    4096
+    8 * 1024
 };
 static AUDIO_STACK: ConstStaticCell<Stack<AUDIO_STACK_BYTES>> = ConstStaticCell::new(Stack::new());
 static AUDIO_EXECUTOR: StaticCell<Executor> = StaticCell::new();
@@ -336,9 +337,26 @@ pub fn press() -> bool {
     });
     if start {
         MIC_END.reset();
+        // A new take drops a replay that was requested but not played yet.
+        persist::cancel_replay();
         MIC_START.signal(Instant::now());
     }
     start
+}
+
+/// Moves an idle microphone to the playback of a replay, as `press` does for a take. Gives `false`
+/// when the microphone is busy. An accepted replay lifts the mute that a volume of 0 left, as the
+/// tone and the release do.
+#[cfg(not(feature = "nlms"))]
+fn begin_replay() -> bool {
+    MIC_STATE.lock(|cell| {
+        if cell.get() != (Some(State::Idle), false) {
+            return false;
+        }
+        cell.set((Some(State::Idle.next(Event::Replay)), false));
+        MUTED.store(false, Ordering::Relaxed);
+        true
+    })
 }
 
 pub fn release() {
@@ -518,8 +536,10 @@ impl MicInput {
 
     async fn run(&mut self, tx: Tx, amp: &mut Output<'static>, pressed: Instant) -> Tx {
         amp.set_low();
+        // Decided when the take begins: a soak test may end before the take does.
+        let from_test = soak::active();
         let deadline = pressed + Duration::from_secs(u64::from(mic::MAX_SECONDS));
-        let (mut tx, result) = self.capture(tx, deadline).await;
+        let (tx, result) = self.capture(tx, deadline).await;
         let Ok((len, end)) = result else {
             publish(State::Recording.next(Event::Fault));
             return tx;
@@ -542,27 +562,111 @@ impl MicInput {
                 len / mic::FRAME_BYTES
             );
         }
-        while matches!(state, State::PlayingA | State::PlayingB) {
-            publish(state);
-            let channel = if state == State::PlayingA {
-                mic::Channel::A
-            } else {
-                mic::Channel::B
-            };
-            let buffer = self.clip.take().expect("audio task owns clip TX buffer");
-            let (output, data, finished) =
-                play_clip(tx, buffer, amp, &self.samples[..len], channel, volume()).await;
-            tx = output;
-            self.clip = Some(data);
-            state = state.next(if finished {
-                Event::Finished
-            } else {
-                Event::Fault
-            });
-        }
-        publish(state);
+        let (tx, played_to_end) =
+            play_both(tx, &mut self.clip, amp, &self.samples[..len], state).await;
+        keep_fresh_capture(played_to_end, from_test, &self.samples[..len]);
         tx
     }
+
+    /// Plays a clip that the control task loaded for "Relire", as A then B. The clip is already in
+    /// flash, so it is not kept again.
+    #[cfg(not(feature = "nlms"))]
+    async fn replay(&mut self, tx: Tx, amp: &mut Output<'static>, clip: Vec<u8>) -> Tx {
+        if clip.len() > self.samples.len() {
+            error!("Audio: replayed clip does not fit the recording buffer");
+            return tx;
+        }
+        // The real level, not `volume()`: a mute left by a volume of 0 does not count here.
+        if VOLUME.load(Ordering::Relaxed) == 0 {
+            info!("Audio: replay refused: volume is 0");
+            return tx;
+        }
+        if !begin_replay() {
+            info!("Audio: replay refused: mic busy");
+            return tx;
+        }
+        let len = clip.len();
+        self.samples[..len].copy_from_slice(&clip);
+        drop(clip);
+        let (tx, _) = play_both(
+            tx,
+            &mut self.clip,
+            amp,
+            &self.samples[..len],
+            State::PlayingA,
+        )
+        .await;
+        tx
+    }
+}
+
+/// Plays `input` on channel A, then on channel B, as `state` asks. Gives the transmitter back, and
+/// whether channel B played to its end.
+async fn play_both(
+    mut tx: Tx,
+    clip: &mut Option<DmaTxStreamBuf>,
+    amp: &mut Output<'static>,
+    input: &[u8],
+    mut state: State,
+) -> (Tx, bool) {
+    let mut b_finished = false;
+    while matches!(state, State::PlayingA | State::PlayingB) {
+        publish(state);
+        let channel = if state == State::PlayingA {
+            mic::Channel::A
+        } else {
+            mic::Channel::B
+        };
+        let buffer = clip.take().expect("audio task owns clip TX buffer");
+        let (output, data, finished) = play_clip(tx, buffer, amp, input, channel, volume()).await;
+        tx = output;
+        *clip = Some(data);
+        b_finished = state == State::PlayingB && finished;
+        state = state.next(if finished {
+            Event::Finished
+        } else {
+            Event::Fault
+        });
+    }
+    publish(state);
+    (tx, b_finished)
+}
+
+/// Gives a copy of a fresh take to the control task, which saves it, when the decision of
+/// `persist_logic::keeps_take` says so. The copy is made here, while the take is still in
+/// `samples`, and nothing is copied when the take is not kept.
+#[cfg(not(feature = "nlms"))]
+fn keep_fresh_capture(played_to_end: bool, from_test: bool, clip: &[u8]) {
+    let storage_available = persist::state() != persist::StorageState::Unavailable;
+    if !crate::persist_logic::keeps_take(played_to_end, from_test, storage_available) {
+        return;
+    }
+    let mut copy = Vec::new();
+    if copy.try_reserve_exact(clip.len()).is_err() {
+        error!("Audio: PSRAM too short to keep the recording, it is not saved");
+        return;
+    }
+    copy.extend_from_slice(clip);
+    persist::offer_clip(copy);
+}
+
+/// The nlms experiment keeps no ordinary take.
+#[cfg(feature = "nlms")]
+fn keep_fresh_capture(_played_to_end: bool, _from_test: bool, _clip: &[u8]) {}
+
+/// Plays the clip that the control task loaded for "Relire", when there is a microphone to play it.
+#[cfg(not(feature = "nlms"))]
+async fn replay_loaded(input: Option<&mut MicInput>, tx: Tx, amp: &mut Output<'static>) -> Tx {
+    match (input, persist::take_replay_clip()) {
+        (Some(mic), Some(clip)) => mic.replay(tx, amp, clip).await,
+        _ => tx,
+    }
+}
+
+/// The nlms build loads no clip, so there is nothing to play.
+#[cfg(feature = "nlms")]
+async fn replay_loaded(_input: Option<&mut MicInput>, tx: Tx, _amp: &mut Output<'static>) -> Tx {
+    tx
 }
 
 async fn play_clip(
@@ -699,13 +803,16 @@ async fn playback(
         publish(State::Idle);
     }
     loop {
-        match select(MIC_START.wait(), PLAY.receive()).await {
-            Either::First(pressed) => {
+        match select3(MIC_START.wait(), PLAY.receive(), persist::replay_ready()).await {
+            Either3::First(pressed) => {
                 if let Some(mic) = input.as_mut() {
                     tx = mic.run(tx, &mut amp, pressed).await;
                 }
             }
-            Either::Second(request) => {
+            Either3::Third(()) => {
+                tx = replay_loaded(input.as_mut(), tx, &mut amp).await;
+            }
+            Either3::Second(request) => {
                 let can_play = MIC_STATE.lock(|cell| {
                     let (state, _) = cell.get();
                     if !matches!(state, None | Some(State::Idle)) {

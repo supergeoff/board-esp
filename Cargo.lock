@@ -468,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "board-esp"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "cst92xx",
  "embassy-embedded-hal",
@@ -490,6 +490,7 @@ dependencies = [
  "esp-radio",
  "esp-rtos",
  "libm",
+ "littlefs-rust",
  "log",
  "qmi8658",
  "sequential-storage",
@@ -3800,6 +3801,20 @@ name = "litrs"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
+
+[[package]]
+name = "littlefs-rust"
+version = "0.1.1"
+source = "git+https://github.com/light-player/littlefs-rust?rev=732d038b684803edb713a0f87d00b6878674276a#732d038b684803edb713a0f87d00b6878674276a"
+dependencies = [
+ "bitflags 2.13.2",
+ "littlefs-rust-core",
+]
+
+[[package]]
+name = "littlefs-rust-core"
+version = "0.1.1"
+source = "git+https://github.com/light-player/littlefs-rust?rev=732d038b684803edb713a0f87d00b6878674276a#732d038b684803edb713a0f87d00b6878674276a"
 
 [[package]]
 name = "lock_api"

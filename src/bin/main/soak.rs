@@ -81,6 +81,13 @@ pub fn start() -> Result<(), Refusal> {
     Ok(())
 }
 
+/// True from the start of a test until its last take is over and its branches have returned. The
+/// temporary volume of the test is set inside this window, so the volume saver and the saves of
+/// takes skip it.
+pub fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
 /// Ends the running test now: its end time is frozen at once, and the branches exit at their next
 /// check.
 pub fn stop() {
