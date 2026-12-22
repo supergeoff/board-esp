@@ -3,10 +3,11 @@
 //! writes the flash, and no network name leaves this file.
 
 use embassy_executor::Spawner;
-use embassy_futures::select::select;
+use embassy_futures::select::{Either, select};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
 use embassy_time::{Duration, with_timeout};
 use esp_hal::peripherals::{BT, WIFI};
+use esp_println::println;
 use esp_radio::{
     ble::controller::BleConnector,
     wifi::{ControllerConfig, PowerSaveMode, WifiController, scan::ScanConfig},
@@ -48,31 +49,44 @@ pub async fn start(spawner: Spawner, bt: BT<'static>, wifi: WIFI<'static>) -> Ra
 async fn start_ble(spawner: Spawner, bt: BT<'static>) -> bool {
     // Modem sleep, as in the firmware.
     let config = esp_radio::ble::Config::default().with_modem_sleep(true);
-    let Ok(connector) = BleConnector::new(bt, config) else {
-        return false;
+    let connector = match BleConnector::new(bt, config) {
+        Ok(connector) => connector,
+        Err(err) => return fail("ble controller", &err),
     };
     let controller: ExternalController<BleConnector<'static>, 1> =
         ExternalController::new(connector);
-    let Ok(token) = ble_task(controller) else {
-        return false;
+    let token = match ble_task(controller) {
+        Ok(token) => token,
+        Err(err) => return fail("ble task", &err),
     };
     spawner.spawn(token);
-    with_timeout(BLE_TIMEOUT, ADVERTISING.wait())
-        .await
-        .unwrap_or(false)
+    match with_timeout(BLE_TIMEOUT, ADVERTISING.wait()).await {
+        Ok(started) => started,
+        Err(err) => fail("ble advertising", &err),
+    }
+}
+
+/// Prints the cause of a radio failure, never a network name, and gives `false`.
+fn fail(what: &str, err: &dyn core::fmt::Debug) -> bool {
+    println!("BILAN error {what} {err:?}");
+    false
 }
 
 /// Returns whether the scan worked, the number of networks and the controller to keep alive.
 async fn scan_wifi(wifi: WIFI<'static>) -> (bool, usize, Option<WifiController<'static>>) {
-    let Ok(mut controller) = WifiController::new(wifi, ControllerConfig::default()) else {
-        return (false, 0, None);
+    let mut controller = match WifiController::new(wifi, ControllerConfig::default()) {
+        Ok(controller) => controller,
+        Err(err) => return (fail("wifi controller", &err), 0, None),
     };
-    // Minimum power save, as in the firmware. A refusal leaves the default mode.
-    let _ = controller.set_power_saving(PowerSaveMode::Minimum);
+    // Minimum power save, as in the firmware. A refusal is printed and leaves the default mode.
+    if let Err(err) = controller.set_power_saving(PowerSaveMode::Minimum) {
+        fail("wifi power save", &err);
+    }
     let scan = with_timeout(SCAN_TIMEOUT, controller.scan_async(&ScanConfig::default())).await;
     match scan {
         Ok(Ok(access_points)) => (true, access_points.len(), Some(controller)),
-        _ => (false, 0, Some(controller)),
+        Ok(Err(err)) => (fail("wifi scan", &err), 0, Some(controller)),
+        Err(err) => (fail("wifi scan", &err), 0, Some(controller)),
     }
 }
 
@@ -87,7 +101,9 @@ async fn ble_task(controller: ExternalController<BleConnector<'static>, 1>) {
     let mut runner = stack.runner();
     // `run` returns only on an error. Either future ending before the advertising starts is a
     // failure, which `start_ble` reads as `false`.
-    select(runner.run(), advertise(&mut peripheral)).await;
+    if let Either::First(Err(err)) = select(runner.run(), advertise(&mut peripheral)).await {
+        println!("BILAN error ble host {err:?}");
+    }
     ADVERTISING.signal(false);
 }
 
@@ -107,6 +123,7 @@ async fn advertise(
         ],
         &mut data[..],
     ) else {
+        println!("BILAN error ble advertising data");
         return;
     };
     let params = AdvertisementParameters {
@@ -118,8 +135,9 @@ async fn advertise(
         adv_data: &data[..len],
         scan_data: &[],
     };
-    let Ok(_advertiser) = peripheral.advertise(&params, advertisement).await else {
-        return;
+    let _advertiser = match peripheral.advertise(&params, advertisement).await {
+        Ok(advertiser) => advertiser,
+        Err(err) => return println!("BILAN error ble advertise {err:?}"),
     };
     ADVERTISING.signal(true);
     core::future::pending::<()>().await;

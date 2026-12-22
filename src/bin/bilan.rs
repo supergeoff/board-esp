@@ -165,8 +165,8 @@ fn internal_free() -> usize {
 
 impl Bench<'_> {
     /// Renders and sends one frame. Gives the render time and the transfer time in microseconds,
-    /// or `None` when nothing was drawn or sent.
-    fn frame(&mut self, sending: Sending) -> Option<(u64, u64)> {
+    /// `None` when nothing was drawn or sent, or `Err` after printing the first transfer error.
+    fn frame(&mut self, sending: Sending) -> Result<Option<(u64, u64)>, ()> {
         let phase = Instant::now().as_millis() % 2000;
         self.ui.set_ms(phase as i32);
         let mut rendered = None;
@@ -176,21 +176,42 @@ impl Bench<'_> {
             let region = renderer.render(framebuffer, usize::from(FRAME_WIDTH));
             rendered = Some((region, start.elapsed().as_micros()));
         });
-        let (region, render_us) = rendered?;
+        let Some((region, render_us)) = rendered else {
+            return Ok(None);
+        };
         let start = Instant::now();
         let sent = match sending {
-            Sending::Full => self.send(0, 0, SIDE, SIDE),
-            Sending::Partial => region.iter().fold(false, |sent, (origin, size)| {
-                let area = area::even_area(origin.x, origin.y, size.width, size.height, SIDE);
-                area.is_some_and(|(x, y, w, h)| self.send(x, y, w, h)) || sent
-            }),
+            Sending::Full => self.send_full()?,
+            Sending::Partial => {
+                let mut sent = false;
+                for (origin, size) in region.iter() {
+                    let area = area::even_area(origin.x, origin.y, size.width, size.height, SIDE);
+                    if let Some((x, y, width, height)) = area {
+                        self.send(x, y, width, height)?;
+                        sent = true;
+                    }
+                }
+                sent
+            }
         };
+        // The elapsed time is taken before the heap sampling, which is not part of the transfer.
+        let transfer_us = start.elapsed().as_micros();
         self.int_min_free = self.int_min_free.min(internal_free());
-        sent.then(|| (render_us, start.elapsed().as_micros()))
+        Ok(sent.then_some((render_us, transfer_us)))
+    }
+
+    /// Sends the whole framebuffer and waits for the end of the transfer, as the firmware does.
+    fn send_full(&mut self) -> Result<bool, ()> {
+        let pixels = self.framebuffer.iter().map(|pixel| pixel.0);
+        let result = self.display.write_pixels(0, 0, SIDE, SIDE, pixels);
+        self.display.wait();
+        result
+            .map(|()| true)
+            .map_err(|err| println!("BILAN error transfer {err:?}"))
     }
 
     /// Sends a rectangle of the framebuffer and waits for the end of the transfer.
-    fn send(&mut self, x: u16, y: u16, width: u16, height: u16) -> bool {
+    fn send(&mut self, x: u16, y: u16, width: u16, height: u16) -> Result<(), ()> {
         let stride = usize::from(FRAME_WIDTH);
         let rows = &*self.framebuffer;
         let pixels = (usize::from(y)..usize::from(y + height)).flat_map(|row| {
@@ -199,26 +220,25 @@ impl Bench<'_> {
                 .iter()
                 .map(|pixel| pixel.0)
         });
-        let sent = self
-            .display
-            .write_pixels(x, y, width, height, pixels)
-            .is_ok();
+        let result = self.display.write_pixels(x, y, width, height, pixels);
         self.display.wait();
-        sent
+        result.map_err(|err| println!("BILAN error transfer {err:?}"))
     }
 
-    /// Measures one scene: a second that is not counted, then three windows of five seconds.
-    fn measure(&mut self, sending: Sending, kind: Kind, radios: bool) {
+    /// Measures one scene: a second that is not counted, then three windows of five seconds. The
+    /// task yields once per frame, as the firmware does, so that the radio tasks run.
+    async fn measure(&mut self, sending: Sending, kind: Kind, radios: bool) -> Result<(), ()> {
         self.ui.set_scene(kind as i32);
         let settled = Instant::now() + SETTLE;
         while Instant::now() < settled {
-            self.frame(sending);
+            self.frame(sending)?;
+            Timer::after_ticks(1).await;
         }
         let mut stats = FrameStats::default();
         let mut start = Instant::now();
         let mut windows = 0;
         while windows < WINDOWS {
-            if let Some((render_us, transfer_us)) = self.frame(sending) {
+            if let Some((render_us, transfer_us)) = self.frame(sending)? {
                 let done = Instant::now();
                 stats.record(render_us, transfer_us);
                 if let Some(report) = stats.take_if_ready((done - start).as_micros()) {
@@ -235,14 +255,16 @@ impl Bench<'_> {
                     );
                 }
             }
+            Timer::after_ticks(1).await;
         }
+        Ok(())
     }
 
     /// Measures both scenes with one sending mode, then prints the memory line.
-    fn run_config(&mut self, sending: Sending, radios: bool) {
+    async fn run_config(&mut self, sending: Sending, radios: bool) -> Result<(), ()> {
         self.int_min_free = internal_free();
-        self.measure(sending, Kind::Disk, radios);
-        self.measure(sending, Kind::Grid, radios);
+        self.measure(sending, Kind::Disk, radios).await?;
+        self.measure(sending, Kind::Grid, radios).await?;
         let (int_used, psram_used) = heap_used();
         println!(
             "BILAN mem lang=rust config={} radios={} int_used={} int_free={} int_min_free={} psram_used={}",
@@ -253,11 +275,12 @@ impl Bench<'_> {
             self.int_min_free,
             psram_used
         );
+        Ok(())
     }
 
-    fn run_all(&mut self, radios: bool) {
-        self.run_config(Sending::Full, radios);
-        self.run_config(Sending::Partial, radios);
+    async fn run_all(&mut self, radios: bool) -> Result<(), ()> {
+        self.run_config(Sending::Full, radios).await?;
+        self.run_config(Sending::Partial, radios).await
     }
 }
 
@@ -377,23 +400,29 @@ async fn main(spawner: Spawner) -> ! {
         ui,
         int_min_free: usize::MAX,
     };
-    bench.run_all(false);
-    #[cfg(feature = "bilan-radios")]
-    {
-        let radios = radios::start(spawner, peripherals.BT, peripherals.WIFI).await;
-        println!(
-            "BILAN radio ble={} wifi={} networks={}",
-            if radios.ble_ok { "ok" } else { "error" },
-            if radios.wifi_ok { "ok" } else { "error" },
-            radios.networks
-        );
-        bench.run_all(true);
-        // The Wi-Fi controller lives until here: dropping it would stop the radio.
-        let _radios = radios;
+    let finished: Result<(), ()> = async {
+        bench.run_all(false).await?;
+        #[cfg(feature = "bilan-radios")]
+        {
+            let radios = radios::start(spawner, peripherals.BT, peripherals.WIFI).await;
+            println!(
+                "BILAN radio ble={} wifi={} networks={}",
+                if radios.ble_ok { "ok" } else { "error" },
+                if radios.wifi_ok { "ok" } else { "error" },
+                radios.networks
+            );
+            bench.run_all(true).await?;
+            // The Wi-Fi controller lives until here: dropping it would stop the radio.
+            let _radios = radios;
+        }
+        #[cfg(not(feature = "bilan-radios"))]
+        let _ = spawner;
+        Ok(())
     }
-    #[cfg(not(feature = "bilan-radios"))]
-    let _ = spawner;
-    println!("BILAN done");
+    .await;
+    if finished.is_ok() {
+        println!("BILAN done");
+    }
     loop {
         Timer::after_secs(1).await;
     }
