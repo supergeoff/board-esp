@@ -143,16 +143,56 @@ test("thirty seconds of voice are kept at most", () => {
   assert.equal(s.wire().filter((sent) => sent.startsWith("voice")).length, 30);
 });
 
-test("a closed microphone releases the send", () => {
+test("send waits 200 ms at most for a last block that does not come", () => {
   const s = setup();
   s.relay.start();
   s.socket().onopen();
   s.relay.begin(1);
   s.say("start", 1);
   s.say("send", 1);
+  s.relay.closing(1);
   s.relay.pump();
-  s.relay.endAll();
-  assert.deepEqual(s.wire(), ["hello", "start", "send"]);
+  assert.deepEqual(s.wire(), ["hello", "start"]);
+  assert.deepEqual(s.timers.map((timer) => timer.ms), [200]);
+  s.timers.shift().run();
+  assert.deepEqual(s.wire().slice(2), ["send"]);
+});
+
+test("no block of a discarded turn leaves", () => {
+  const s = setup();
+  s.relay.start();
+  s.socket().onopen();
+  s.relay.begin(1);
+  s.say("start", 1);
+  s.say("discard", 1);
+  s.relay.pump();
+  s.relay.voice(1, block());
+  assert.deepEqual(s.wire(), ["hello", "start", "discard"]);
+});
+
+test("voice of a take cut by the link does not go out on the next socket", () => {
+  const s = setup();
+  s.relay.start();
+  s.socket().onopen();
+  s.relay.begin(1);
+  s.say("start", 1);
+  s.relay.pump();
+  s.socket().onclose({ code: 1006 });
+  s.timers.shift().run();
+  s.socket().onopen();
+  s.relay.voice(1, block());
+  assert.deepEqual(s.wire(), ["hello"]);
+});
+
+test("stopping closes the socket even when the badge has crashed", () => {
+  const s = setup();
+  s.relay.start();
+  s.socket().onopen();
+  s.board.badge_relay_link = () => {
+    throw new Error("unreachable");
+  };
+  s.relay.stop();
+  assert.equal(s.socket().closed, true);
 });
 
 test("a lost link tells the badge and tries again two seconds later", () => {

@@ -14,10 +14,15 @@ const SHOWN_MESSAGES: usize = 6;
 
 #[derive(Default)]
 pub struct RelayPhone {
+    /// The socket of the page is open.
+    open: bool,
+    /// The relay has said `link` on it: only then do the messages of the badge leave.
     linked: bool,
+    /// The relay shows a pairing code.
+    pairing: bool,
     /// Messages for the badge.
     inbox: VecDeque<FromPhone>,
-    /// Texts for the relay, which the page takes while linked.
+    /// Texts for the relay, which the page takes while the socket is open.
     outbox: VecDeque<String>,
     /// Messages of the badge that wait for the link.
     held: VecDeque<ToPhone>,
@@ -47,44 +52,68 @@ impl Phone for RelayPhone {
 impl RelayPhone {
     /// The page opened its socket and said hello, or lost it.
     pub fn link(&mut self, open: bool) {
-        if open == self.linked {
+        if open == self.open {
             return;
         }
-        self.linked = open;
+        self.open = open;
         if open {
             self.outbox.extend(self.output.map(encode_output));
-            self.outbox.extend(self.held.drain(..).map(|m| encode(&m)));
         } else {
-            // What the page had not taken waits, under the same rules.
-            for text in std::mem::take(&mut self.outbox) {
-                if let Some(message) = decode_own(&text) {
-                    self.hold(message);
-                }
-            }
+            self.unlink();
+            self.outbox.clear();
             self.inbox.push_back(FromPhone::Link(false));
+        }
+    }
+
+    /// What the page had not taken waits again, under the same rules.
+    fn unlink(&mut self) {
+        self.linked = false;
+        for text in std::mem::take(&mut self.outbox) {
+            if let Some(message) = decode_own(&text) {
+                self.hold(message);
+            }
         }
     }
 
     /// A text of the relay. Tells whether it was a message for the badge.
     pub fn receive(&mut self, text: &str) -> bool {
         let message = serde_json::from_str(text).ok().and_then(|v| decode(&v));
-        let known = message.is_some();
-        self.inbox.extend(message);
-        known
+        let Some(message) = message else {
+            return false;
+        };
+        match message {
+            FromPhone::Link(true) if !self.linked => self.relay_linked(),
+            FromPhone::Link(false) => {
+                self.unlink();
+                self.inbox.push_back(message);
+            }
+            FromPhone::PairingCode(code) => {
+                self.pairing = code.is_some();
+                self.inbox.push_back(message);
+            }
+            _ => self.inbox.push_back(message),
+        }
+        true
+    }
+
+    fn relay_linked(&mut self) {
+        self.linked = true;
+        self.inbox.push_back(FromPhone::Link(true));
+        // The end of a pairing may have been lost with the link: the badge would stay on it.
+        if std::mem::take(&mut self.pairing) {
+            self.inbox.push_back(FromPhone::PairingCode(None));
+        }
+        self.outbox.extend(self.held.drain(..).map(|m| encode(&m)));
     }
 
     /// The next text for the relay.
     pub fn take(&mut self) -> Option<String> {
-        if self.linked {
-            self.outbox.pop_front()
-        } else {
-            None
-        }
+        self.outbox.pop_front()
     }
 
     pub fn output(&mut self, ear: bool, speaker: bool) {
         self.output = Some((ear, speaker));
-        if self.linked {
+        if self.open {
             self.outbox.push_back(encode_output((ear, speaker)));
         }
     }

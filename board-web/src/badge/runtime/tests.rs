@@ -539,3 +539,28 @@ fn another_phone_makes_a_new_badge_with_the_same_settings() {
     sim.run(3_500);
     assert!(sim.runtime.scene().get_discreet());
 }
+
+#[test]
+fn a_take_survives_a_socket_lost_before_the_relay_is_linked() {
+    let mut sim = Sim::new();
+    sim.runtime.use_phone(true).unwrap();
+    sim.speak();
+    sim.runtime.relay_link(true);
+    sim.run(100);
+    // The page takes what may leave, and the socket closes before the relay says `link`.
+    while sim.runtime.relay_take().is_some() {}
+    sim.runtime.relay_link(false);
+    sim.run(100);
+    sim.runtime.press(false);
+    sim.run(100);
+    assert_eq!(sim.status(), "Traitement");
+    sim.runtime.relay_link(true);
+    sim.runtime.relay_receive(r#"{"type":"link","on":true}"#);
+    sim.run(100);
+    let sent: Vec<String> = std::iter::from_fn(|| sim.runtime.relay_take()).collect();
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert!(
+        sent[1].contains("start") && sent[2].contains("send"),
+        "{sent:?}"
+    );
+}

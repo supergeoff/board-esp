@@ -11,8 +11,15 @@ fn taken(phone: &mut RelayPhone) -> Vec<Value> {
 
 fn linked() -> RelayPhone {
     let mut phone = RelayPhone::default();
-    phone.link(true);
+    ready(&mut phone);
+    assert_eq!(phone.poll(0), Some(FromPhone::Link(true)));
     phone
+}
+
+/// The socket opens, then the relay says that it is linked.
+fn ready(phone: &mut RelayPhone) {
+    phone.link(true);
+    assert!(phone.receive(r#"{"type":"link","on":true}"#));
 }
 
 fn send(phone: &mut RelayPhone, messages: &[ToPhone]) {
@@ -176,7 +183,7 @@ fn nothing_leaves_without_a_link_then_the_output_goes_first() {
     phone.output(false, true);
     send(&mut phone, &[ToPhone::Start(1), ToPhone::Send(1)]);
     assert_eq!(phone.take(), None);
-    phone.link(true);
+    ready(&mut phone);
     assert_eq!(
         taken(&mut phone),
         [
@@ -190,7 +197,7 @@ fn nothing_leaves_without_a_link_then_the_output_goes_first() {
 fn held(messages: &[ToPhone]) -> Vec<Value> {
     let mut phone = RelayPhone::default();
     send(&mut phone, messages);
-    phone.link(true);
+    ready(&mut phone);
     taken(&mut phone)
 }
 
@@ -212,13 +219,43 @@ fn held_phrases_follow_the_rules() {
 #[test]
 fn a_lost_link_tells_the_badge_and_keeps_what_was_not_taken() {
     let mut phone = linked();
-    phone.link(true);
     send(&mut phone, &[ToPhone::Send(1), ToPhone::Start(2)]);
     phone.link(false);
     phone.link(false);
     assert_eq!(phone.poll(0), Some(FromPhone::Link(false)));
     assert_eq!(phone.poll(0), None);
     assert_eq!(phone.take(), None);
-    phone.link(true);
+    ready(&mut phone);
     assert_eq!(taken(&mut phone), [json!({"type": "start", "turn": 2})]);
+}
+
+#[test]
+fn only_the_output_leaves_before_the_relay_is_linked() {
+    let mut phone = RelayPhone::default();
+    phone.output(true, false);
+    send(&mut phone, &[ToPhone::Start(1), ToPhone::Send(1)]);
+    phone.link(true);
+    assert_eq!(
+        taken(&mut phone),
+        [json!({"type": "output", "ear": true, "speaker": false})]
+    );
+    phone.receive(r#"{"type":"link","on":true}"#);
+    assert_eq!(taken(&mut phone).len(), 2);
+}
+
+#[test]
+fn a_link_lost_during_a_pairing_ends_it_when_it_returns() {
+    let mut phone = linked();
+    phone.receive(r#"{"type":"pairing_code","code":123456}"#);
+    phone.link(false);
+    while phone.poll(0).is_some() {}
+    ready(&mut phone);
+    assert_eq!(phone.poll(0), Some(FromPhone::Link(true)));
+    assert_eq!(phone.poll(0), Some(FromPhone::PairingCode(None)));
+    // Once only.
+    phone.link(false);
+    while phone.poll(0).is_some() {}
+    ready(&mut phone);
+    assert_eq!(phone.poll(0), Some(FromPhone::Link(true)));
+    assert_eq!(phone.poll(0), None);
 }

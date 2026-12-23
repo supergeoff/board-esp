@@ -10,6 +10,7 @@ const SLEEP_TEXT = "Le badge dort. Touche l'écran ou appuie sur un bouton pour 
 const FAKE_NOTE = "Micro coupé : une voix fictive est simulée.";
 const RELAY_NOTE = "Micro coupé. Active-le pour parler au relais.";
 const RELAY_NEEDS_MIC = "Active le micro pour parler au relais.";
+const HIDDEN_NOTE = "La prise a été annulée, car la page était cachée.";
 const RATE_NOTE = "Ce navigateur ne capte pas le micro à 16 kHz. Rien n'est envoyé.";
 // What the notice of the relay says in each state: its colour, then its sentence.
 const NOTICES = {
@@ -83,9 +84,12 @@ let stopped = false;
 // The relay of the Mac is chosen. `relay` stays null when this page cannot reach it.
 let relayMode = false;
 let relay = null;
+let screenName = "";
 const loadedContexts = new WeakSet();
 
 const offNote = () => (relayMode ? RELAY_NOTE : FAKE_NOTE);
+// The relay only accepts the page at this address: elsewhere, no microphone is asked for.
+const reachable = location.origin === PAGE_ORIGIN;
 
 function level(samples) {
   if (board.badge_status() !== LISTENING) return;
@@ -134,23 +138,32 @@ async function openMic(toRelay) {
   }
 }
 
+// Ends the take that the microphone records: its last block comes, then the confirmation.
+function closeGate() {
+  if (mic.turn === null) return;
+  mic.node.port.postMessage({ gate: false, flush: true });
+  relay?.closing(mic.turn);
+  mic.turn = null;
+}
+
 function release(opened) {
   opened.node.port.postMessage({ stop: true });
-  opened.node.port.onmessage = null;
+  // The relay mic may still owe the last block of a take: its handler stays for it.
+  if (!opened.own) opened.node.port.onmessage = null;
   opened.source.disconnect();
   opened.stream.getTracks().forEach((track) => track.stop());
-  opened.own?.close();
+  if (opened.own) setTimeout(() => opened.own.close(), 500);
 }
 
 function closeMic(note = offNote()) {
   if (mic) {
+    if (relayMode) {
+      // Without a microphone the take cannot go on.
+      if (!stopped && board.badge_status() === LISTENING) board.badge_press(true);
+      closeGate();
+    }
     release(mic);
     mic = null;
-    if (relayMode) {
-      // Without a microphone the take cannot go on, and no last block will come.
-      if (!stopped && board.badge_status() === LISTENING) board.badge_press(true);
-      relay?.endAll();
-    }
   }
   byId("mic").textContent = "Activer le micro";
   byId("mic-note").textContent = note;
@@ -160,7 +173,7 @@ function closeMic(note = offNote()) {
 let opening = false;
 
 async function startMic() {
-  if (opening || mic) return;
+  if (opening || mic || (relayMode && !reachable)) return;
   const button = byId("mic");
   const toRelay = relayMode;
   opening = true;
@@ -190,11 +203,18 @@ async function startMic() {
   if (toRelay !== relayMode && relayMode) startMic();
 }
 
+// A screen reader says a sentence again only if it changed: the line empties first.
+function say(sentence) {
+  byId("live").textContent = "";
+  setTimeout(() => (byId("live").textContent = sentence), 100);
+}
+
 // With the relay, PWR without a microphone would send an empty take.
 function press(boot) {
   if (!boot && relayMode && !mic) {
-    byId("mic-note").textContent = RELAY_NEEDS_MIC;
-    byId("live").textContent = RELAY_NEEDS_MIC;
+    if (!reachable) return say(NOTICES.origin[1]);
+    if (byId("mic-note").textContent !== RELAY_NEEDS_MIC) byId("mic-note").textContent = RELAY_NEEDS_MIC;
+    say(RELAY_NEEDS_MIC);
     return;
   }
   board.badge_press(boot);
@@ -212,7 +232,7 @@ function showRelay(state) {
 }
 
 function connectRelay() {
-  if (location.origin !== PAGE_ORIGIN) return showRelay("origin");
+  if (!reachable) return showRelay("origin");
   relay = createRelay({
     board,
     // Drawn with each badge: the relay knows a restarted one, whose turns start again at 1.
@@ -239,8 +259,9 @@ function choosePhone(toRelay) {
   byId("failure-field").hidden = toRelay;
   byId("relay-notice").hidden = true;
   byId("mic-note").textContent = offNote();
+  for (const id of ["mic", "mic-note", "privacy"]) byId(id).hidden = toRelay && !reachable;
   byId("privacy").textContent = toRelay
-    ? "Avec le relais, ta voix part vers Open WebUI. La page ne la garde pas."
+    ? "Avec le relais, ta voix part vers Open WebUI. La page ne l'enregistre pas."
     : "Le son du micro n'est ni gardé ni envoyé.";
   if (toRelay) {
     connectRelay();
@@ -254,7 +275,37 @@ function wirePhone() {
   document.querySelectorAll("[data-phone]").forEach((button) =>
     button.addEventListener("click", () => choosePhone(button.dataset.phone === "relay")),
   );
-  byId("relay-resume").addEventListener("click", () => relay?.start());
+  byId("relay-resume").addEventListener("click", () => {
+    // The button goes away with the notice: the focus must not fall back to the page.
+    document.querySelector('[data-phone="relay"]').focus();
+    relay?.start();
+  });
+}
+
+function draw(now) {
+  const rgba = board.badge_frame(now);
+  if (rgba) context.putImageData(new ImageData(rgba, SIZE, SIZE), 0, 0);
+}
+
+// A hidden page runs no frame: with the relay, the take is dropped at once rather than sent late.
+function wireVisibility() {
+  let cancelled = false;
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      if (!relayMode || stopped || board.badge_status() !== LISTENING) return;
+      board.badge_press(true);
+      // The badge hands its discard to the phone now, without waiting for a frame.
+      draw(performance.now());
+      relay?.pump();
+      if (mic) closeGate();
+      cancelled = true;
+    } else if (cancelled) {
+      cancelled = false;
+      screenName = board.badge_status();
+      say(HIDDEN_NOTE);
+      byId("mic-note").textContent = HIDDEN_NOTE;
+    }
+  });
 }
 
 // A held Enter would click again and again: the real button gives one press.
@@ -350,16 +401,14 @@ function wireControls() {
 }
 
 function run() {
-  let name = "";
   let fakeAt = 0;
   const step = (now) => {
-    const rgba = board.badge_frame(now);
-    if (rgba) context.putImageData(new ImageData(rgba, SIZE, SIZE), 0, 0);
+    draw(now);
     if (board.badge_take_beep()) beep();
 
     const status = board.badge_status();
-    if (status !== name) {
-      name = status;
+    if (status !== screenName) {
+      screenName = status;
       byId("live").textContent = status === "Veille" ? SLEEP_TEXT : `Écran du badge : ${status}`;
     }
     const says = board.badge_voice();
@@ -369,7 +418,7 @@ function run() {
     if (relayMode) {
       const turn = listening && mic ? board.badge_relay_turn() : null;
       if (mic && mic.turn !== turn) {
-        if (mic.turn !== null) mic.node.port.postMessage({ gate: false, flush: true });
+        closeGate();
         if (turn !== null) {
           relay?.begin(turn);
           mic.node.port.postMessage({ gate: true, turn });
@@ -394,8 +443,9 @@ function run() {
       console.error(error);
       // Nothing reads the capture any more.
       stopped = true;
-      closeMic();
+      // The link first: it must close even when nothing answers in the wasm any more.
       relay?.stop();
+      closeMic();
       return;
     }
     requestAnimationFrame(tick);
@@ -414,6 +464,7 @@ try {
   wireButtons();
   wireMic();
   wirePhone();
+  wireVisibility();
   wireControls();
   run();
 } catch (error) {

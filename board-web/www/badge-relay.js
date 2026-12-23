@@ -1,6 +1,6 @@
 // The link to the relay of the Mac. The badge in Rust keeps its messages and their order; this
 // side carries them over the WebSocket, and holds the voice so that it leaves in its place:
-// after the `start` of its turn and before its `send`. Nothing here is stored or logged.
+// after the `start` of its turn and before its `send`, and never after its `discard`. Nothing here is stored or logged.
 
 export const URL = "ws://127.0.0.1:8766/badge";
 /** The only page that the relay accepts. */
@@ -8,6 +8,8 @@ export const PAGE_ORIGIN = "http://127.0.0.1:8765";
 export const RATE = 16000;
 const VERSION = 1;
 const RETRY_MS = 2000;
+/** How long `send` waits for the last block of a closed take. */
+const LAST_BLOCK_MS = 200;
 /** Voice kept while its turn cannot leave yet. */
 const KEPT_SAMPLES = 30 * RATE;
 /** Close codes after which the page does not try again on its own. */
@@ -53,8 +55,9 @@ export function createRelay({ board, session, WebSocket, setTimeout, clearTimeou
           kept.blocks.forEach((samples) => socket.send(voiceFrame(turn, samples)));
           kept = null;
         }
-      } else if (type === "discard" && kept?.turn === turn) {
-        kept = null;
+      } else if (type === "discard") {
+        if (sentTurn === turn) sentTurn = null;
+        if (kept?.turn === turn) kept = null;
       }
     }
   }
@@ -78,16 +81,20 @@ export function createRelay({ board, session, WebSocket, setTimeout, clearTimeou
     pump();
   }
 
-  function endAll() {
-    recording.clear();
-    pump();
+  // The last block may never come: the microphone went away, or its audio thread sleeps.
+  function closing(turn) {
+    setTimeout(() => end(turn), LAST_BLOCK_MS);
   }
 
   function reset() {
     open = false;
     queue = [];
     sentTurn = null;
-    board.badge_relay_link(false);
+    try {
+      board.badge_relay_link(false);
+    } catch {
+      // A badge that crashed hears nothing more.
+    }
   }
 
   function connect() {
@@ -123,5 +130,5 @@ export function createRelay({ board, session, WebSocket, setTimeout, clearTimeou
     reset();
   }
 
-  return { start, stop, pump, begin, voice, end, endAll };
+  return { start, stop, pump, begin, voice, end, closing };
 }
