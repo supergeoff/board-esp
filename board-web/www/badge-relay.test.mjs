@@ -233,3 +233,23 @@ test("stopping closes the socket without another try", () => {
   assert.equal(s.socket().onclose, null);
   assert.deepEqual(s.timers, []);
 });
+
+test("positive and negative samples use their own full scale", () => {
+  const view = new DataView(voiceFrame(1, new Float32Array([0.5, -0.5])));
+  assert.deepEqual([view.getInt16(4, true), view.getInt16(6, true)], [16383, -16384]);
+});
+
+test("nothing is taken from the badge without an open socket", () => {
+  const s = setup();
+  const takenWhileClosed = () => {
+    s.board.badge_relay_link(true);
+    s.say("replay");
+    s.relay.pump();
+    return 1 - s.board.queue.splice(0).length;
+  };
+  assert.equal(takenWhileClosed(), 0);
+  s.relay.start();
+  s.socket().onopen();
+  s.socket().onclose({ code: 1006 });
+  assert.equal(takenWhileClosed(), 0);
+});
