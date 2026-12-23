@@ -259,3 +259,39 @@ fn a_link_lost_during_a_pairing_ends_it_when_it_returns() {
     assert_eq!(phone.poll(0), Some(FromPhone::Link(true)));
     assert_eq!(phone.poll(0), None);
 }
+
+#[test]
+fn every_untaken_message_waits_again_when_the_link_is_lost() {
+    use ToPhone::*;
+    let mut phone = linked();
+    send(
+        &mut phone,
+        &[
+            Start(3),
+            Send(3),
+            Discard(4),
+            Mute(5),
+            Replay,
+            Select("c2".into()),
+            NewConversation,
+            AskMessages,
+            ForgetPhone,
+        ],
+    );
+    phone.link(false);
+    ready(&mut phone);
+    assert_eq!(
+        taken(&mut phone),
+        [
+            json!({"type": "start", "turn": 3}),
+            json!({"type": "send", "turn": 3}),
+            json!({"type": "discard", "turn": 4}),
+            json!({"type": "mute", "turn": 5}),
+            json!({"type": "replay"}),
+            json!({"type": "select", "id": "c2"}),
+            json!({"type": "new_conversation"}),
+            json!({"type": "ask_messages"}),
+            json!({"type": "forget_phone"}),
+        ]
+    );
+}
