@@ -104,9 +104,11 @@ static void tune_display(lv_display_t *disp)
 
 #if CONFIG_BILAN_CONFIG_FULL
 
-// The SPI bus cuts a transfer into pieces of this size. The PSRAM buffer is not given to the DMA
+// Limit given to the SPI bus, which rounds it up to two DMA descriptors: the pieces are 8184
+// bytes. The PSRAM buffer is not given to the DMA
 // directly (the board package leaves psram_dma_direct off): the driver copies each piece into an
-// internal DMA buffer first, as the Rust driver does with its two 4 KiB buffers (the queue depth is 2, see sdkconfig.full).
+// internal DMA buffer first, as the Rust driver does with its two 4 KiB buffers. The queue depth
+// is 2, see sdkconfig.full.
 #define TRANSFER_CHUNK_BYTES 4096
 
 static esp_lcd_panel_handle_t s_panel;
