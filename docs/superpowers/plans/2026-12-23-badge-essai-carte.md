@@ -14,8 +14,7 @@
 
 | Moment | Geste | Durée |
 | --- | --- | --- |
-| Avant de commencer | Donner la marque, le modèle et la version d'Android du téléphone. | |
-| Essai sur la table | Accepter le flash, installer l'application, taper le code à six chiffres, puis dire une phrase entre deux appuis sur PWR et la réécouter. | 10 minutes |
+| Essai sur la table | Accepter le flash, installer l'application, faire les trois réglages d'HyperOS, taper le code à six chiffres, puis dire une phrase entre deux appuis sur PWR et la réécouter. | 15 minutes |
 | Un matin | Badge chargé et débranché : toucher « Commencer », puis appuyer sur PWR. | 1 minute |
 | La journée et la nuit qui suit | Porter le badge et le téléphone comme d'habitude. La nuit, laisser si possible le téléphone hors charge. | Aucun geste |
 | Le lendemain matin | Ouvrir l'application et toucher « Partager le relevé ». | 1 minute |
@@ -34,10 +33,20 @@
 - Le firmware se construit sur le Mac. L'application se construit sur la machine de développement, qui a déjà le SDK 35 et sa licence acceptée. Aucun SDK n'est installé sur le Mac.
 - Code et commentaires en anglais ; textes de l'application en français.
 
+## Téléphone de l'essai
+
+Poco F8 Ultra, vendu avec Android 16 et HyperOS 3. La version réelle est relevée par l'application et inscrite dans le CSV. HyperOS arrête volontiers les applications en arrière-plan, même avec un service de premier plan. Trois réglages réduisent ce risque et sont faits avant toute mesure :
+
+1. **Démarrage automatique** en arrière-plan autorisé pour l'application, sans quoi elle peut ne pas repartir après un redémarrage.
+2. **Économiseur de batterie** de l'application sur « Aucune restriction ».
+3. Application **verrouillée** dans la liste des applications récentes.
+
+L'installation par `adb` exige sur Xiaomi l'option « Installer via USB », qui demande un compte Xiaomi et une carte SIM. L'APK est donc ouvert sur le téléphone, et `adb` reste facultatif.
+
 ## Review Focus
 
 - Le téléphone est absent ou son Bluetooth est coupé : le badge abandonne après 30 secondes, note l'échec et se rendort. Il ne vide pas sa batterie à s'annoncer.
-- Le téléphone redémarre ou Android arrête l'application pendant la journée : le relevé montre le trou, avec l'heure du dernier réveil réussi, au lieu de le cacher.
+- Le téléphone redémarre ou Android arrête l'application pendant la journée : le relevé montre le trou, avec l'heure du dernier réveil réussi, au lieu de le cacher. L'application note aussi chaque démarrage de son processus et la raison du dernier arrêt (`getHistoricalProcessExitReasons`), pour distinguer HyperOS d'une panne du Bluetooth.
 - Le lien d'association est perdu d'un seul côté : l'application affiche « À associer de nouveau » et le badge note la cause, sans boucle rapide de connexions.
 - La batterie se vide complètement : les relevés déjà transmis restent sur le téléphone. Seuls ceux de la mémoire RTC sont perdus.
 - PWR ou l'écran est touché dans une poche : la session s'arrête seule et le réveil est compté à part. Une broche qui reste active 5 secondes est désarmée pour cette veille, et `flags` le note : le badge ne redémarre jamais en boucle.
@@ -125,7 +134,7 @@ Le firmware part d'un worktree `~/dev/board-esp-essai`, branche `essai-carte` de
   Permissions : `BLUETOOTH_SCAN` (`neverForLocation`), `BLUETOOTH_CONNECT`, `POST_NOTIFICATIONS`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_CONNECTED_DEVICE`, `RECEIVE_BOOT_COMPLETED`, `WAKE_LOCK`, `INTERNET`, `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`. L'application demande l'exemption d'optimisation de batterie, comme le fera la vraie. `allowBackup` vaut `false`.
 - [ ] **Step 3:** pendant chaque session, le service demande `https://connectivitycheck.gstatic.com/generate_204` et note la durée ou l'échec. Cela montre si le réseau répond téléphone verrouillé.
 - [ ] **Step 4:** chaque session s'ajoute à un fichier CSV interne : relevé du badge, blocs reçus et manquants, temps entre connexion et premier bloc reçu, durée réelle, délai réseau, téléphone verrouillé, en Doze, en charge, casque Bluetooth relié, exemption accordée.
-- [ ] **Step 5:** un seul écran : « Associer », état de la liaison et dernier réveil, « Essai : 10 réveils » (1 minute, 10 secondes, sans écran), « Commencer » (20 minutes, 60 secondes, avec écran, 48 sessions), « Arrêter », « Écouter » la dernière prise de voix gardée en mémoire, « Partager le relevé » (CSV en texte par `ACTION_SEND`). Une commande touchée pendant que le badge dort est gardée, et l'écran dit « Appuie sur PWR pour l'appliquer ».
+- [ ] **Step 5:** un seul écran : « Associer », état de la liaison et dernier réveil, un bouton vers la fiche système de l'application avec le rappel des trois réglages d'HyperOS, « Essai : 10 réveils » (1 minute, 10 secondes, sans écran), « Commencer » (20 minutes, 60 secondes, avec écran, 48 sessions), « Arrêter », « Écouter » la dernière prise de voix gardée en mémoire, « Partager le relevé » (CSV en texte par `ACTION_SEND`). Une commande touchée pendant que le badge dort est gardée, et l'écran dit « Appuie sur PWR pour l'appliquer ».
 - [ ] **Step 6:** `./gradlew testDebugUnitTest lintDebug assembleDebug` passe. Commit local « Add the board trial app ».
 
 ### Task 5: Relecture et essai sur la table
@@ -134,7 +143,7 @@ Réservée à l'agent principal, avec supergeoff.
 
 - [ ] **Step 1:** un relecteur contrôle les deux programmes avant tout flash : échanges identiques des deux côtés, sortie de chaque attente, rien d'écrit dans `nvs`, aucune voix captée envoyée en session automatique.
 - [ ] **Step 2:** **demander l'accord pour le flash 1.** Construire et garder d'abord l'image 0.6.1, car `ota_0` sera écrasée. Réveiller la carte avant chaque flash, puis flasher le binaire `essai` par USB dans `ota_0`.
-- [ ] **Step 3:** supergeoff installe l'application. Si la machine de développement et le téléphone sont sur le même réseau, `adb` par Wi-Fi ; sinon l'APK lui est envoyé. Il associe le badge avec le code lu sur le port série.
+- [ ] **Step 3:** supergeoff ouvre l'APK sur son téléphone et fait les trois réglages d'HyperOS. Il associe le badge avec le code lu sur le port série.
 - [ ] **Step 4:** supergeoff dit une phrase entre deux appuis sur PWR et la réécoute. Il juge si la voix est claire.
 - [ ] **Step 5:** « Essai : 10 réveils », téléphone verrouillé. Si `adb` est disponible, une seconde série avec Doze forcé, puis retour à l'état normal du téléphone.
 - [ ] **Step 6:** continuer si aucune session n'a perdu plus de 1 % de ses blocs et si au moins neuf réveils sur dix aboutissent. Sinon, chercher la cause avant la campagne. Chaque nouveau flash redemande un accord.
