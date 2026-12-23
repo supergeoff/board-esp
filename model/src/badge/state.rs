@@ -45,8 +45,12 @@ pub enum Screen {
 }
 
 /// What the scene draws.
-#[allow(dead_code)] // The scene reads it next.
 pub(crate) struct View<'a> {
+    /// The screen of the exchange, which goes on under a consulted one.
+    pub main: Screen,
+    /// The conversation in use; `None` is a new one.
+    pub current: Option<&'a str>,
+    pub can_replay: bool,
     pub title: &'a str,
     /// The phrase as the phone understood it.
     pub heard: &'a str,
@@ -92,6 +96,7 @@ pub struct Badge {
     cancelled_until_ms: u64,
     pub(super) muted: bool,
     title: String,
+    pub(super) current: Option<String>,
     heard: String,
     text: String,
     cut: bool,
@@ -131,6 +136,7 @@ impl Badge {
             cancelled_until_ms: 0,
             muted: false,
             title: String::from(NEW_CONVERSATION),
+            current: None,
             heard: String::new(),
             text: String::new(),
             cut: false,
@@ -175,7 +181,10 @@ impl Badge {
             }
             FromPhone::Conversations(list) => self.conversations = list,
             FromPhone::Messages(list) => self.messages = list,
-            FromPhone::Current { title, .. } => self.title = title,
+            FromPhone::Current { id, title } => {
+                self.current = id;
+                self.title = title;
+            }
             FromPhone::Understood(turn, heard) if self.awaits(turn) => self.heard = heard,
             FromPhone::Answer { turn, text, cut } if self.awaits(turn) => {
                 self.active_ms = now_ms;
@@ -244,10 +253,12 @@ impl Badge {
         }
     }
 
-    #[allow(dead_code)] // The scene reads it next.
     pub(crate) fn view(&self, now_ms: u64) -> View<'_> {
         let listening = self.screen == Screen::Listening;
         View {
+            main: self.screen,
+            current: self.current.as_deref(),
+            can_replay: self.can_replay,
             title: &self.title,
             heard: &self.heard,
             text: &self.text,
@@ -374,6 +385,7 @@ impl Badge {
         self.sent = None;
         self.end_turn();
         self.title = title;
+        self.current = None;
         self.clear_exchange();
         self.messages.clear();
         self.leave_browsing();

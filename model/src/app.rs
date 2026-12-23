@@ -212,7 +212,7 @@ impl<B: Board + 'static> App<B> {
     }
 }
 
-fn dispatch_touch(window: &Window, event: touch::Event) -> Result<(), PlatformError> {
+pub(crate) fn dispatch_touch(window: &Window, event: touch::Event) -> Result<(), PlatformError> {
     let position = |x, y| LogicalPosition::new(f32::from(x), f32::from(y));
     let button = PointerEventButton::Left;
     let pointer_event = match event {

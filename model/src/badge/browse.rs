@@ -106,6 +106,7 @@ impl Badge {
         let (id, title) = (chosen.id.clone(), chosen.title.clone());
         self.cut_voice();
         self.start_over(title);
+        self.current = Some(id.clone());
         self.send(ToPhone::Select(id));
     }
 

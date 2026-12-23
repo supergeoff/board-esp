@@ -1,0 +1,673 @@
+// The voice badge. Positions are those of the approved mockup: one of its units is 1.6 px.
+// Every color, text size and radius comes from Stack; black is the sleeping AMOLED screen.
+import "stack-ui/Figtree-Variable.ttf";
+import { Stack } from "stack_tokens.slint";
+
+export enum Page { home, listening, working, answer, failure, approval, pairing, conversations, messages, settings, asleep }
+export enum Fault { phone-missing, no-network, link-lost, voice-unavailable, not-understood, model-failed, session-expired }
+
+export struct ConversationRow { title: string, sub: string, selected: bool }
+export struct MessageRow { mine: bool, text: string }
+
+// A line-height factor is Stack UI's line height over Figtree's own, a whole number of pixels
+// close to 1.2 times the size: 28 px at 24 px.
+component Caption inherits Text {
+    color: Stack.muted-foreground;
+    font-size: Stack.caption-size;
+    font-weight: Stack.caption-weight;
+    line-height-factor: 1.2;
+    horizontal-alignment: center;
+    wrap: word-wrap;
+}
+
+component Body inherits Text {
+    color: Stack.foreground;
+    font-size: Stack.body-size;
+    font-weight: Stack.body-weight;
+    line-height-factor: 1.286;
+    horizontal-alignment: center;
+    wrap: word-wrap;
+}
+
+component ModalTitle inherits Text {
+    color: Stack.foreground;
+    font-size: Stack.title-modal-size;
+    font-weight: Stack.title-modal-weight;
+    line-height-factor: 1.048;
+    horizontal-alignment: center;
+    wrap: word-wrap;
+}
+
+component ItemTitle inherits Text {
+    color: Stack.foreground;
+    font-size: Stack.title-item-size;
+    font-weight: Stack.title-item-weight;
+    line-height-factor: 1.065;
+    horizontal-alignment: center;
+    wrap: word-wrap;
+}
+
+// A badge of Stack UI, centered in the width it is given.
+component Pill inherits HorizontalLayout {
+    in property <string> text;
+    in property <color> ink: Stack.muted-foreground;
+    in property <color> surface: Stack.muted;
+    in property <bool> dot;
+    in property <bool> hollow;
+    alignment: center;
+
+    Rectangle {
+        height: 42px;
+        background: root.surface;
+        border-radius: self.height / 2;
+
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 10px;
+
+            if root.dot: VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 11px;
+                    height: 11px;
+                    border-radius: 5.5px;
+                    background: root.hollow ? transparent : root.ink;
+                    border-width: root.hollow ? 2px : 0px;
+                    border-color: root.ink;
+                }
+            }
+
+            Text {
+                text: root.text;
+                color: root.ink;
+                font-size: Stack.caption-strong-size;
+                font-weight: Stack.caption-strong-weight;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+component Button inherits Rectangle {
+    in property <string> text;
+    in property <color> ink: Stack.foreground;
+    in property <color> surface: Stack.button-secondary-bg;
+    callback clicked();
+
+    height: 77px;
+    min-width: label.preferred-width + 58px;
+    background: root.surface;
+    border-radius: Stack.radius-md;
+
+    label := Text {
+        text: root.text;
+        color: root.ink;
+        font-size: Stack.body-size;
+        font-weight: Stack.caption-strong-weight;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    TouchArea { clicked => { root.clicked(); } }
+}
+
+// A column in the middle of the disc.
+component Center inherits VerticalLayout {
+    x: 57px;
+    y: 0px;
+    width: 352px;
+    height: 466px;
+    alignment: center;
+    spacing: 19px;
+}
+
+// The advice at the bottom of the disc.
+component Hint inherits Caption {
+    x: 89px;
+    width: 288px;
+}
+
+component Home inherits Rectangle {
+    in property <string> title;
+    in property <bool> offline;
+    in property <string> battery;
+    in property <bool> cancelled;
+
+    HorizontalLayout {
+        y: 54px;
+        height: 42px;
+        alignment: center;
+        spacing: 10px;
+        Pill {
+            text: root.offline ? "Hors ligne" : "Téléphone";
+            dot: true;
+            hollow: root.offline;
+        }
+        Pill { text: root.battery; }
+    }
+
+    Center {
+        ModalTitle {
+            text: root.title;
+            max-lines: 3;
+            overflow: elide;
+        }
+    }
+
+    Hint {
+        y: 355px;
+        text: root.cancelled ? "Phrase annulée" : "Appuie sur PWR pour parler";
+    }
+}
+
+component Listening inherits Rectangle {
+    in property <float> level;
+    in property <string> elapsed;
+
+    Rectangle {
+        x: 8px;
+        y: 8px;
+        width: 450px;
+        height: 450px;
+        border-radius: 225px;
+        border-width: 6px;
+        border-color: Stack.foreground;
+    }
+
+    Center {
+        Text {
+            text: "Je t'écoute";
+            color: Stack.foreground;
+            font-size: Stack.title-page-size;
+            font-weight: Stack.title-page-weight;
+            letter-spacing: -1px;
+            line-height-factor: 0.918;
+            horizontal-alignment: center;
+        }
+        HorizontalLayout {
+            height: 90px;
+            alignment: center;
+            spacing: 10px;
+            for i in 11: VerticalLayout {
+                alignment: center;
+                // Taller in the middle than on the sides.
+                Rectangle {
+                    width: 13px;
+                    height: 13px + 77px * root.level * (1 - abs(i - 5) / 8);
+                    border-radius: 6.5px;
+                    background: Stack.foreground;
+                }
+            }
+        }
+        ItemTitle { text: root.elapsed; }
+    }
+
+    Hint {
+        y: 365px;
+        text: "PWR pour envoyer\nBOOT pour annuler";
+    }
+}
+
+component Working inherits Rectangle {
+    in property <string> question;
+    in property <bool> muted;
+
+    Center {
+        if root.question == "": Text {
+            text: "Je transcris ta question";
+            color: Stack.foreground;
+            font-size: Stack.title-section-size;
+            font-weight: Stack.title-section-weight;
+            line-height-factor: 1.057;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        if root.question != "": Body {
+            text: root.question;
+            max-lines: 5;
+            overflow: elide;
+        }
+        if root.question != "": Pill { text: "En cours"; }
+        if root.muted: Pill { text: "Sans la voix"; }
+    }
+}
+
+// The fixed parts of the answer; the text itself scrolls.
+component AnswerFrame inherits Rectangle {
+    in property <string> question;
+    in property <bool> speaking;
+    in property <bool> discreet;
+
+    Caption {
+        x: 105px;
+        y: 54px;
+        width: 256px;
+        height: 30px;
+        text: root.question;
+        wrap: no-wrap;
+        overflow: elide;
+    }
+
+    Hint {
+        y: root.speaking || root.discreet ? 336px : 365px;
+        text: root.speaking ? "PWR pour enchaîner\nBOOT pour couper la voix"
+            : root.discreet ? "Appui long pour écouter\nPWR pour enchaîner"
+            : "PWR pour enchaîner";
+    }
+}
+
+component AnswerText inherits VerticalLayout {
+    in property <string> text;
+    in property <bool> cut;
+    alignment: start;
+
+    Body {
+        text: root.text;
+        horizontal-alignment: left;
+    }
+    // One empty line, as between two paragraphs.
+    if root.cut: Rectangle { height: 36px; }
+    if root.cut: Caption {
+        text: "Suite dans Open WebUI";
+        horizontal-alignment: left;
+    }
+}
+
+component Failure inherits Rectangle {
+    in property <Fault> fault;
+    property <bool> session: root.fault == Fault.session-expired;
+    property <bool> retries: root.session || root.fault == Fault.voice-unavailable
+        || root.fault == Fault.not-understood;
+
+    Center {
+        Pill {
+            text: root.session ? "À faire" : "Panne";
+            ink: root.session ? Stack.warning : Stack.destructive;
+            surface: root.session ? Stack.warning-surface : Stack.destructive-surface;
+            dot: true;
+        }
+        ModalTitle {
+            text: root.fault == Fault.phone-missing ? "Téléphone introuvable"
+                : root.fault == Fault.no-network ? "Pas de réseau"
+                : root.fault == Fault.link-lost ? "Liaison Bluetooth coupée"
+                : root.fault == Fault.voice-unavailable ? "Service vocal indisponible"
+                : root.fault == Fault.not-understood ? "Je n'ai pas compris"
+                : root.fault == Fault.model-failed ? "Échec"
+                : "Reconnecte-toi sur le téléphone";
+        }
+        Caption {
+            text: root.fault == Fault.phone-missing ? "Ta phrase est abandonnée et ne sera pas renvoyée."
+                : root.fault == Fault.no-network ? "Ta phrase ne sera pas envoyée plus tard."
+                : root.fault == Fault.link-lost ? "Ce qui est déjà enregistré reste dans la conversation."
+                : root.fault == Fault.voice-unavailable ? "Appuie sur PWR pour réessayer."
+                : root.fault == Fault.not-understood ? "Appuie sur PWR pour recommencer."
+                : root.fault == Fault.model-failed ? "La réponse du modèle n'a pas abouti."
+                : "Ta session a expiré.";
+        }
+    }
+
+    if !root.retries: Hint {
+        y: 355px;
+        text: "PWR pour parler";
+    }
+}
+
+component Approval inherits Center {
+    Pill {
+        text: "En attente";
+        ink: Stack.warning;
+        surface: Stack.warning-surface;
+        dot: true;
+    }
+    ModalTitle { text: "À valider dans Open WebUI"; }
+    Caption { text: "Ouvre la notification du téléphone."; }
+}
+
+component Pairing inherits Center {
+    in property <string> code;
+
+    Caption { text: "Code d'association"; }
+    Text {
+        text: root.code;
+        color: Stack.foreground;
+        font-size: Stack.title-page-size;
+        font-weight: Stack.title-page-weight;
+        letter-spacing: -1px;
+        line-height-factor: 0.918;
+        horizontal-alignment: center;
+    }
+    Text {
+        text: "Saisis ce code sur ton téléphone.";
+        color: Stack.foreground;
+        font-size: Stack.body-sm-size;
+        font-weight: Stack.body-sm-weight;
+        line-height-factor: 1.231;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+}
+
+component Confirm inherits Center {
+    callback answered(bool);
+
+    ItemTitle { text: "Oublier le téléphone ?"; }
+    Caption { text: "Il faudra l'associer à nouveau."; }
+    HorizontalLayout {
+        alignment: center;
+        Button {
+            text: "Oublier";
+            ink: Stack.button-danger-text;
+            surface: Stack.button-danger-bg;
+            clicked => { root.answered(true); }
+        }
+    }
+    HorizontalLayout {
+        alignment: center;
+        Button {
+            text: "Annuler";
+            clicked => { root.answered(false); }
+        }
+    }
+}
+
+// The column of a list that scrolls over the whole disc.
+component List inherits VerticalLayout {
+    in property <bool> ready;
+    padding-top: root.ready ? 6px : 64px;
+    padding-left: 61px;
+    padding-right: 61px;
+    padding-bottom: 122px;
+    spacing: 16px;
+    alignment: start;
+}
+
+component Group inherits Rectangle {
+    background: Stack.card;
+    border-width: 1px;
+    border-color: Stack.border;
+    border-radius: Stack.radius-xl;
+    height: rows.preferred-height;
+
+    rows := VerticalLayout {
+        padding: 1px;
+        @children
+    }
+}
+
+// A row of a group: a title on one line and, under it, a detail.
+component Row inherits Rectangle {
+    in property <string> title;
+    in property <string> sub;
+    in property <bool> separator;
+    in property <bool> selected;
+    in property <bool> first;
+    in property <bool> last;
+    callback clicked();
+
+    height: max(90px, column.preferred-height);
+    background: root.selected ? Stack.accent : transparent;
+    border-top-left-radius: root.first ? Stack.radius-xl : 0px;
+    border-top-right-radius: root.first ? Stack.radius-xl : 0px;
+    border-bottom-left-radius: root.last ? Stack.radius-xl : 0px;
+    border-bottom-right-radius: root.last ? Stack.radius-xl : 0px;
+
+    column := VerticalLayout {
+        padding: 19px;
+        padding-left: 25px;
+        padding-right: 25px;
+        spacing: 3px;
+        alignment: center;
+
+        Text {
+            text: root.title;
+            color: Stack.foreground;
+            font-size: Stack.body-size;
+            font-weight: Stack.caption-weight;
+            line-height-factor: 1.107;
+            overflow: elide;
+            // A long title never widens the row.
+            min-width: 0px;
+        }
+        if root.sub != "": Text {
+            text: root.sub;
+            color: Stack.muted-foreground;
+            font-size: Stack.caption-size;
+            font-weight: Stack.body-weight;
+            line-height-factor: 1.16;
+            wrap: word-wrap;
+        }
+    }
+
+    if root.separator: Rectangle {
+        y: 0px;
+        height: 1px;
+        background: Stack.border;
+    }
+
+    TouchArea { clicked => { root.clicked(); } }
+}
+
+component Conversations inherits List {
+    in property <[ConversationRow]> rows;
+    in property <bool> offline;
+    callback chosen(int);
+
+    if !root.offline: Caption { text: "Conversations"; }
+    if root.offline: Pill {
+        text: "Hors ligne";
+        ink: Stack.warning;
+        surface: Stack.warning-surface;
+    }
+    Group {
+        for row[i] in root.rows: Row {
+            title: row.title;
+            sub: row.sub;
+            selected: row.selected;
+            separator: i > 0;
+            first: i == 0;
+            last: i == root.rows.length - 1;
+            clicked => { root.chosen(i); }
+        }
+    }
+}
+
+component Messages inherits List {
+    in property <[MessageRow]> messages;
+
+    Caption { text: "Derniers messages"; }
+    for message in root.messages: HorizontalLayout {
+        alignment: message.mine ? end : stretch;
+
+        Rectangle {
+            property <length> pad-x: message.mine ? 19px : 0px;
+            property <length> pad-y: message.mine ? 13px : 0px;
+            // The user's words are in a bubble that hugs them.
+            width: message.mine ? min(282px, words.preferred-width + 2 * self.pad-x) : 344px;
+            height: column.preferred-height;
+            background: message.mine ? Stack.muted : transparent;
+            border-radius: Stack.radius-lg;
+
+            // Measures the text on one line.
+            words := Text {
+                visible: false;
+                text: message.text;
+                font-size: Stack.body-sm-size;
+                font-weight: Stack.body-sm-weight;
+            }
+
+            column := VerticalLayout {
+                padding-left: parent.pad-x;
+                padding-right: parent.pad-x;
+                padding-top: parent.pad-y;
+                padding-bottom: parent.pad-y;
+
+                Text {
+                    text: message.mine ? "Toi" : "Assistant";
+                    color: Stack.muted-foreground;
+                    font-size: Stack.caption-strong-size;
+                    font-weight: Stack.caption-strong-weight;
+                    line-height-factor: 1.045;
+                    horizontal-alignment: message.mine ? right : left;
+                }
+                Text {
+                    text: message.text;
+                    color: Stack.foreground;
+                    font-size: Stack.body-sm-size;
+                    font-weight: Stack.body-sm-weight;
+                    line-height-factor: 1.231;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}
+
+component Settings inherits List {
+    in property <string> battery;
+    in property <string> phone;
+    callback forget();
+
+    Caption { text: "Réglages"; }
+    Group {
+        Row { title: "Batterie"; sub: root.battery; first: true; }
+        Row { title: "Téléphone associé"; sub: root.phone; separator: true; }
+        Row { title: "Wi-Fi"; sub: "Éteint, utile pour la mise à jour"; separator: true; }
+        Row { title: "Mise à jour"; sub: "Version 1.0.0, à jour"; separator: true; last: true; }
+    }
+    Button {
+        text: "Oublier le téléphone";
+        ink: Stack.button-danger-text;
+        surface: Stack.button-danger-bg;
+        clicked => { root.forget(); }
+    }
+}
+
+export component BadgeScene inherits Window {
+    // Every character the badge can draw: Slint embeds no other one. Same list as `CHARSET`.
+    out property <string> charset: " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~àâäáãçéèêëíîïñóôöõúùûüÿœæÀÂÄÁÇÉÈÊËÍÎÏÑÓÔÖÚÙÛÜŸŒÆ«»‘’“”€£…°–—•·×÷±µ§²³";
+
+    in property <Page> page;
+    in property <Fault> fault;
+    in property <bool> offline;
+    in property <string> heading;
+    in property <string> battery;
+    in property <bool> cancelled;
+    in property <float> level;
+    in property <string> elapsed;
+    in property <string> question;
+    in property <string> answer;
+    in property <bool> cut;
+    in property <bool> muted;
+    in property <bool> speaking;
+    in property <bool> discreet;
+    in property <string> code;
+    in property <string> phone;
+    in property <[ConversationRow]> conversations;
+    in property <[MessageRow]> messages;
+    in property <bool> confirm;
+    // « Réponse prête » or « Sans la voix », over a consulted screen.
+    in property <string> notice;
+
+    in-out property <length> scroll <=> flick.content-y;
+    out property <length> scroll-max: max(0px, flick.content-height - flick.height);
+
+    callback chosen(int);
+    callback forget();
+    callback forgetting(bool);
+
+    property <bool> listing: root.page == Page.conversations || root.page == Page.messages
+        || (root.page == Page.settings && !root.confirm);
+    property <bool> answering: root.page == Page.answer;
+
+    width: 466px;
+    height: 466px;
+    default-font-family: "Figtree";
+    background: root.page == Page.asleep ? #000000 : Stack.background;
+
+    if root.page == Page.home: Home {
+        title: root.heading;
+        offline: root.offline;
+        battery: root.battery;
+        cancelled: root.cancelled;
+    }
+    if root.page == Page.listening: Listening {
+        level: root.level;
+        elapsed: root.elapsed;
+    }
+    if root.page == Page.working: Working {
+        question: root.question;
+        muted: root.muted;
+    }
+    if root.page == Page.answer: AnswerFrame {
+        question: root.question;
+        speaking: root.speaking;
+        discreet: root.discreet;
+    }
+    if root.page == Page.failure: Failure { fault: root.fault; }
+    if root.page == Page.approval: Approval {}
+    if root.page == Page.pairing: Pairing { code: root.code; }
+    if root.page == Page.settings && root.confirm: Confirm {
+        answered(yes) => { root.forgetting(yes); }
+    }
+
+    // One scrolled area for every screen that has one.
+    flick := Flickable {
+        x: root.answering ? 64px : 0px;
+        y: root.answering ? 96px : root.notice != "" ? 77px : 0px;
+        width: root.answering ? 332px : 466px;
+        // Whole lines: seven of them, or six above a two-line advice.
+        height: !root.answering ? (root.listing ? 466px - self.y : 0px)
+            : root.speaking || root.discreet ? 216px : 252px;
+        content-width: self.width;
+        content-height: max(self.height, content.preferred-height);
+        // Content that fits does not move.
+        interactive: content.preferred-height > self.height;
+
+        content := VerticalLayout {
+            y: 0px;
+            width: flick.width;
+            height: self.preferred-height;
+            alignment: start;
+
+            if root.answering: AnswerText {
+                text: root.answer;
+                cut: root.cut;
+            }
+            if root.page == Page.conversations: Conversations {
+                ready: root.notice != "";
+                rows: root.conversations;
+                offline: root.offline;
+                chosen(row) => { root.chosen(row); }
+            }
+            if root.page == Page.messages: Messages {
+                ready: root.notice != "";
+                messages: root.messages;
+            }
+            if root.page == Page.settings && !root.confirm: Settings {
+                ready: root.notice != "";
+                battery: root.battery;
+                phone: root.phone;
+                forget => { root.forget(); }
+            }
+        }
+    }
+
+    if root.notice != "": Pill {
+        y: 29px;
+        width: 466px;
+        height: 42px;
+        text: root.notice;
+    }
+
+    // The screen is round: the square window hides its corners.
+    Rectangle {
+        x: -120px;
+        y: -120px;
+        width: 706px;
+        height: 706px;
+        border-width: 120px;
+        border-radius: 353px;
+        border-color: root.background;
+    }
+}
