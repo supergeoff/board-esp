@@ -433,6 +433,21 @@ mod tests {
     }
 
     #[test]
+    fn a_forgotten_phone_leaves_no_replay_and_no_call() {
+        let mut badge = confirming();
+        let phone = FromPhone::Phone {
+            name: String::from("Mac"),
+            can_replay: true,
+        };
+        badge.phone(1_050, phone);
+        badge.answer_forget(1_100, true);
+        badge.phone(1_200, FromPhone::PairingCode(None));
+        assert!(!badge.view(1_200).can_replay);
+        badge.tick(1_200 + SLEEP_MS);
+        assert_eq!(badge.screen(), Screen::Asleep);
+    }
+
+    #[test]
     fn forgetting_needs_a_confirmation() {
         let mut badge = confirming();
         badge.button(1_100, Button::Boot);

@@ -540,6 +540,31 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_new_badge_shows_nothing_left_over() {
+        let badge = Badge::new(0);
+        let view = badge.view(0);
+        assert!(!view.cancelled && !view.muted && !view.cut && !view.confirm_forget);
+        assert_eq!(view.listening_ms, 0);
+    }
+
+    #[test]
+    fn a_take_opened_at_the_first_instant_is_not_shown_as_cancelled() {
+        let mut badge = linked();
+        badge.button(0, Button::Pwr);
+        assert!(!badge.view(0).cancelled);
+    }
+
+    #[test]
+    fn the_end_of_another_voice_does_not_end_this_one() {
+        let mut badge = answered();
+        badge.phone(400, FromPhone::Speaking(1, true));
+        badge.phone(500, FromPhone::Speaking(99, false));
+        assert!(badge.view(500).speaking);
+        badge.phone(600, FromPhone::Speaking(99, true));
+        assert!(badge.view(600).speaking);
+    }
+
+    #[test]
     fn pwr_opens_then_sends() {
         let mut badge = linked();
         badge.button(0, Button::Pwr);
