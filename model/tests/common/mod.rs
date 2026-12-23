@@ -58,15 +58,16 @@ impl Device {
         if !INSTALLED.replace(true) {
             slint::platform::set_platform(Box::new(Memory)).expect("platform");
         }
-        CLOCK_MS.set(0);
-        let app = BadgeApp::new(0).expect("scene");
+        // Slint's clock never goes back on a thread.
+        let now_ms = CLOCK_MS.get();
+        let app = BadgeApp::new(now_ms).expect("scene");
         let window = WINDOW
             .with(|last| last.borrow_mut().take())
             .expect("a window");
         Device {
             app,
             window,
-            now_ms: 0,
+            now_ms,
         }
     }
 
@@ -221,7 +222,7 @@ pub const SCREENS: [&str; 29] = [
 
 fn linked(texts: &Texts) -> Device {
     let mut device = Device::new();
-    device.app.power(0, 82, false);
+    device.app.power(device.now_ms, 82, false);
     device.phone(FromPhone::Link(true));
     device.phone(FromPhone::Phone {
         name: "Pixel de poche".into(),

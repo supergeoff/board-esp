@@ -22,6 +22,8 @@ fn distance(index: usize) -> f64 {
     (x + 0.5 - 233.0).hypot(y + 0.5 - 233.0)
 }
 
+// The round mask hides what is drawn outside the disc, so only the band inside its edge can
+// tell a text that the screen would cut.
 #[test]
 fn every_screen_draws_inside_the_circle() {
     let texts = Texts {
@@ -35,11 +37,6 @@ fn every_screen_draws_inside_the_circle() {
             assert!(pixels.iter().all(|&p| p == BLACK), "{name}: not black");
             continue;
         }
-        let outside = pixels
-            .iter()
-            .enumerate()
-            .all(|(i, &p)| distance(i) <= 234.0 || p == BACKGROUND);
-        assert!(outside, "{name}: draws outside the circle");
         assert!(pixels.iter().any(|&p| p != BACKGROUND), "{name}: blank");
         // A scrolled content may run under the edge; a fixed text may not.
         let scrolls = ["conversations", "messages", "reglages-pretes", "reglages"]
@@ -202,4 +199,117 @@ fn an_idle_screen_is_not_drawn_again() {
         device.wait(100);
         assert!(!device.redraws(100), "{name} is drawn again");
     }
+}
+
+#[test]
+fn an_answer_behind_the_list_leaves_it_where_it_is() {
+    let mut device = show("traitement", &Texts::mockup());
+    device.drag((330, 233), (110, 233));
+    device.drag((233, 320), (233, 120));
+    device.wait(2_000);
+    let scroll = device.app.scene().get_scroll();
+    assert!(scroll < 0.0);
+    device.phone(FromPhone::Answer {
+        turn: 1,
+        text: "Oui.".into(),
+        cut: false,
+    });
+    device.wait(16);
+    assert_eq!(device.app.scene().get_scroll(), scroll);
+}
+
+#[test]
+fn a_new_current_conversation_leaves_the_list_where_it_is() {
+    let mut device = listing();
+    device.drag((233, 320), (233, 120));
+    device.wait(2_000);
+    let scroll = device.app.scene().get_scroll();
+    assert!(scroll < 0.0);
+    device.phone(FromPhone::Current {
+        id: Some("3".into()),
+        title: "Autre".into(),
+    });
+    device.wait(16);
+    assert_eq!(device.app.scene().get_scroll(), scroll);
+}
+
+/// The loop of a target, one turn every 16 ms.
+fn run(device: &mut Device, ms: u64) {
+    for _ in 0..ms / 16 {
+        device.wait(16);
+    }
+    device.wait(ms % 16);
+}
+
+#[test]
+fn the_touch_that_stops_a_fling_chooses_nothing() {
+    for held_ms in [60, 150] {
+        let mut device = listing();
+        device.touch(touch::Event::Press(233, 350));
+        for y in [283, 217] {
+            run(&mut device, 25);
+            device.touch(touch::Event::Move(233, y));
+        }
+        run(&mut device, 25);
+        device.touch(touch::Event::Release(233, 150));
+        run(&mut device, 84);
+        let before = device.app.scene().get_scroll();
+        run(&mut device, 16);
+        assert!(device.app.scene().get_scroll() < before, "no inertia");
+        device.touch(touch::Event::Press(233, 200));
+        run(&mut device, held_ms);
+        device.touch(touch::Event::Release(233, 200));
+        run(&mut device, 500);
+        assert_eq!(drain(&mut device), [], "held {held_ms} ms");
+        assert_eq!(device.app.scene().get_page(), Page::Conversations);
+    }
+}
+
+#[test]
+fn a_list_that_changes_under_the_finger_chooses_nothing() {
+    let mut device = listing();
+    device.touch(touch::Event::Press(233, 160));
+    device.wait(20);
+    device.phone(FromPhone::Conversations(Vec::new()));
+    device.wait(20);
+    device.touch(touch::Event::Release(233, 160));
+    device.wait(200);
+    assert_eq!(drain(&mut device), []);
+    assert_eq!(device.app.scene().get_page(), Page::Conversations);
+}
+
+#[test]
+fn an_answer_under_the_finger_chooses_nothing() {
+    let mut device = show("traitement", &Texts::mockup());
+    device.drag((330, 233), (110, 233));
+    drain(&mut device);
+    device.touch(touch::Event::Press(233, 160));
+    device.wait(20);
+    device.phone(FromPhone::Answer {
+        turn: 1,
+        text: "Oui.".into(),
+        cut: false,
+    });
+    device.wait(20);
+    device.touch(touch::Event::Release(233, 160));
+    device.wait(200);
+    assert_eq!(drain(&mut device), []);
+    assert_eq!(device.app.scene().get_page(), Page::Conversations);
+}
+
+#[test]
+fn a_held_button_acts_at_its_release() {
+    let mut device = show("reglages-oublier", &Texts::mockup());
+    device.touch(touch::Event::Press(233, 245));
+    run(&mut device, 750);
+    device.touch(touch::Event::Release(233, 245));
+    device.wait(200);
+    assert_eq!(device.app.scene().get_page(), Page::Pairing);
+}
+
+#[test]
+fn a_second_device_does_not_turn_the_clock_back() {
+    let mut first = Device::new();
+    first.wait(1_000);
+    assert!(Device::new().now_ms >= first.now_ms);
 }

@@ -29,6 +29,12 @@ pub use ui::{BadgeScene, ConversationRow, Fault, MessageRow, Page};
 const SIZE: u32 = 466;
 /// A content this close to an end is at that end.
 const EDGE_PX: f32 = 3.0;
+/// From this vertical distance, the scrolled area takes the finger from its lines.
+const DRAG_PX: u16 = 8;
+/// Up to this distance, a held finger has not left its button.
+const STILL_PX: u16 = 13;
+/// A content that moved this recently, with no finger on it, is still flung.
+const FLING_MS: u64 = 40;
 
 /// A touch on a line or a button of the scene.
 enum Action {
@@ -41,6 +47,68 @@ enum Action {
 struct Press {
     edge: ScrollEdge,
     scroll: f32,
+    at: (u16, u16),
+    /// How far the finger went from `at`, and how far up or down it is now.
+    drift: u16,
+    rise: u16,
+    /// This press only stops a flung content.
+    stopping: bool,
+    /// What is under the finger changed since the press.
+    stale: bool,
+    held: bool,
+}
+
+impl Press {
+    fn follow(&mut self, x: u16, y: u16) {
+        self.rise = self.at.1.abs_diff(y);
+        self.drift = self.drift.max(self.at.0.abs_diff(x)).max(self.rise);
+    }
+
+    /// Whether this touch may no longer activate a line or a button.
+    fn inert(&self) -> bool {
+        self.stopping || self.stale
+    }
+
+    /// The gesture that counts: an inert touch neither taps nor holds.
+    fn counts(&self, gesture: Option<Gesture>) -> Option<Gesture> {
+        gesture.filter(|g| !(self.inert() && matches!(g, Gesture::Tap(..) | Gesture::Hold(..))))
+    }
+
+    /// Whether Slint sees the release, which clicks what is under the finger unless the
+    /// scrolled area has taken it.
+    fn releases(&self, gesture: Option<Gesture>, scrolled: bool, page: Page) -> bool {
+        if self.stale {
+            false
+        } else if self.stopping {
+            // A drag may fling again.
+            scrolled && self.rise > DRAG_PX
+        } else {
+            // A long press says the answer again; anywhere else it is a slow tap.
+            let slow_tap = self.held && self.drift <= STILL_PX && page != Page::Answer;
+            scrolled || slow_tap || matches!(gesture, Some(Gesture::Tap(..)))
+        }
+    }
+}
+
+/// The last move of the scrolled content that no finger made.
+#[derive(Default)]
+struct Motion {
+    scroll: f32,
+    moved_ms: Option<u64>,
+}
+
+impl Motion {
+    fn observe(&mut self, now_ms: u64, scroll: f32, touched: bool) {
+        if !touched && scroll != self.scroll {
+            self.moved_ms = Some(now_ms);
+        }
+        self.scroll = scroll;
+    }
+
+    fn flung(&self, now_ms: u64) -> bool {
+        self.moved_ms
+            .is_some_and(|moved| now_ms.saturating_sub(moved) < FLING_MS)
+    }
 }
 
 /// What the scene draws now, to redraw and to scroll back only when it changes.
@@ -53,12 +121,22 @@ struct Shown {
     messages: Vec<Message>,
 }
 
+/// What a turn changed in the lists.
+#[derive(Default)]
+struct Lists {
+    /// The visible one has another content.
+    renewed: bool,
+    /// Lines were built again.
+    rebuilt: bool,
+}
+
 pub struct BadgeApp {
     ui: BadgeScene,
     badge: Badge,
     recognizer: Recognizer,
     actions: Rc<RefCell<VecDeque<Action>>>,
     press: Option<Press>,
+    motion: Motion,
     /// The touch that woke the badge does nothing else, up to its release.
     swallowing: bool,
     battery: u8,
@@ -82,6 +160,7 @@ impl BadgeApp {
             recognizer: Recognizer::default(),
             actions,
             press: None,
+            motion: Motion::default(),
             swallowing: false,
             battery: 0,
             usb: false,
@@ -122,30 +201,48 @@ impl BadgeApp {
     }
 
     fn follow(&mut self, now_ms: u64, event: touch::Event) {
-        if matches!(event, touch::Event::Press(..)) {
-            self.press = Some(Press {
-                edge: self.scroll_edge(),
-                scroll: self.ui.get_scroll(),
-            });
+        match event {
+            touch::Event::Press(x, y) => self.press = Some(self.pressed(now_ms, (x, y))),
+            touch::Event::Move(x, y) | touch::Event::Release(x, y) => {
+                if let Some(press) = self.press.as_mut() {
+                    press.follow(x, y);
+                }
+            }
+            touch::Event::Cancel => {}
         }
-        let gesture = self.recognizer.touch(now_ms, &event);
+        let ends = matches!(event, touch::Event::Release(..) | touch::Event::Cancel);
+        let recognized = self.recognizer.touch(now_ms, &event);
+        let gesture = self.press.as_ref().and_then(|p| p.counts(recognized));
         self.point(event, gesture);
         self.apply(now_ms, gesture);
+        if ends {
+            self.press = None;
+            // What the finger moved is not a fling yet.
+            self.motion.scroll = self.ui.get_scroll();
+        }
     }
 
-    /// Gives the event to Slint. A finger that swiped or held releases nothing, unless it
-    /// scrolled, where the scrolled area has already taken it from the lines.
+    fn pressed(&self, now_ms: u64, at: (u16, u16)) -> Press {
+        Press {
+            edge: self.scroll_edge(),
+            scroll: self.ui.get_scroll(),
+            at,
+            drift: 0,
+            rise: 0,
+            stopping: self.motion.flung(now_ms),
+            stale: false,
+            held: false,
+        }
+    }
+
+    /// Gives the event to Slint, a release that must activate nothing as a cancel.
     fn point(&mut self, event: touch::Event, gesture: Option<Gesture>) {
-        let scrolled = self
-            .press
-            .as_ref()
-            .is_some_and(|press| press.scroll != self.ui.get_scroll());
+        let releases = self.press.as_ref().is_some_and(|press| {
+            let scrolled = press.scroll != self.ui.get_scroll();
+            press.releases(gesture, scrolled, self.ui.get_page())
+        });
         let event = match event {
-            touch::Event::Release(..)
-                if !scrolled && !matches!(gesture, Some(Gesture::Tap(..))) =>
-            {
-                touch::Event::Cancel
-            }
+            touch::Event::Release(..) if !releases => touch::Event::Cancel,
             event => event,
         };
         if let Err(err) = dispatch_touch(self.ui.window(), event) {
@@ -203,12 +300,24 @@ impl BadgeApp {
     /// One turn of the loop. Gives the effects one at a time, until `None`.
     pub fn step(&mut self, now_ms: u64) -> Option<Effect> {
         slint::platform::update_timers_and_animations();
+        let scroll = self.ui.get_scroll();
+        self.motion.observe(now_ms, scroll, self.press.is_some());
         self.badge.tick(now_ms);
-        if let Some(gesture) = self.recognizer.tick(now_ms) {
-            self.apply(now_ms, Some(gesture));
-        }
+        self.hold(now_ms);
         self.sync(now_ms);
         self.badge.take_effect()
+    }
+
+    fn hold(&mut self, now_ms: u64) {
+        let Some(gesture) = self.recognizer.tick(now_ms) else {
+            return;
+        };
+        let Some(press) = self.press.as_mut() else {
+            return;
+        };
+        press.held = true;
+        let gesture = press.counts(Some(gesture));
+        self.apply(now_ms, gesture);
     }
 
     pub fn asleep(&self) -> bool {
@@ -221,15 +330,21 @@ impl BadgeApp {
         let ready = self.badge.answer_ready();
         let view = self.badge.view(now_ms);
         let ui = &self.ui;
-        let mut renewed = self.shown.lists(ui, &view);
-        renewed |= self.shown.answer(ui, view.text);
-        renewed |= self.shown.opens((screen, view.confirm_forget));
+        let lists = self.shown.lists(ui, &view);
+        let answered = self.shown.answer(ui, view.text);
+        let opened = self.shown.opens((screen, view.confirm_forget));
+        let renewed = lists.renewed || answered || opened;
+        let notice = notice(screen, &view, ready);
+        if let Some(press) = self.press.as_mut() {
+            press.stale |= opened || lists.rebuilt || ui.get_notice() != notice;
+        }
         show_state(ui, screen, &view);
         show_texts(ui, &view);
         ui.set_battery(self.battery_text());
-        ui.set_notice(notice(screen, &view, ready).into());
+        ui.set_notice(notice.into());
         if renewed {
             ui.set_scroll(0.0);
+            self.motion.scroll = 0.0;
         }
     }
 
@@ -240,32 +355,37 @@ impl BadgeApp {
 }
 
 impl Shown {
-    /// Gives the scene new lists when they changed, and tells whether the visible one did.
-    fn lists(&mut self, ui: &BadgeScene, view: &View<'_>) -> bool {
+    /// Gives the scene new lists when they changed.
+    fn lists(&mut self, ui: &BadgeScene, view: &View<'_>) -> Lists {
         let first = self.screen.is_none();
-        let mut renewed = false;
+        let mut lists = Lists::default();
+        let listed = first || self.conversations != view.conversations;
         let current = view.current.map(String::from);
-        if first || self.conversations != view.conversations || self.current != current {
-            renewed |= ui.get_page() == Page::Conversations;
+        if listed || self.current != current {
+            // Another current conversation only marks another line.
+            lists.renewed |= listed && ui.get_page() == Page::Conversations;
+            lists.rebuilt = true;
             self.conversations = view.conversations.to_vec();
             self.current = current;
             ui.set_conversations(rows(&self.conversations, self.current.as_deref()));
         }
         if first || self.messages != view.messages {
-            renewed |= ui.get_page() == Page::Messages;
+            lists.renewed |= ui.get_page() == Page::Messages;
+            lists.rebuilt = true;
             self.messages = view.messages.to_vec();
             ui.set_messages(bubbles(&self.messages));
         }
-        renewed
+        lists
     }
 
+    /// Takes the answer, and tells whether it is new on the visible page.
     fn answer(&mut self, ui: &BadgeScene, text: &str) -> bool {
         if self.answer == text {
             return false;
         }
         self.answer = String::from(text);
         ui.set_answer(text.into());
-        true
+        ui.get_page() == Page::Answer
     }
 
     fn opens(&mut self, screen: (Screen, bool)) -> bool {
