@@ -1,5 +1,6 @@
-// Drives the badge page: the canvas, the two buttons, the simulated phone and the microphone.
-// The badge in Rust decides every state.
+// Drives the badge page: the canvas, the two buttons, the phone (fictitious, or the relay of the
+// Mac) and the microphone. The badge in Rust decides every state.
+import { createRelay, PAGE_ORIGIN, RATE } from "./badge-relay.js";
 import init, * as board from "./pkg/board_web.js";
 
 const SIZE = 466;
@@ -7,6 +8,18 @@ const THEME_KEY = "badge-sim-theme";
 const LISTENING = "Écoute";
 const SLEEP_TEXT = "Le badge dort. Touche l'écran ou appuie sur un bouton pour le réveiller.";
 const FAKE_NOTE = "Micro coupé : une voix fictive est simulée.";
+const RELAY_NOTE = "Micro coupé. Active-le pour parler au relais.";
+const RELAY_NEEDS_MIC = "Active le micro pour parler au relais.";
+const RATE_NOTE = "Ce navigateur ne capte pas le micro à 16 kHz. Rien n'est envoyé.";
+// What the notice of the relay says in each state: its colour, then its sentence.
+const NOTICES = {
+  connecting: ["info", "Connexion au relais…"],
+  open: ["success", "Le relais est connecté."],
+  down: ["warning", "Relais non lancé. Tape cette commande dans un terminal :"],
+  version: ["destructive", "La page et le relais n'ont pas la même version. Mets-les à jour, puis reprends ici."],
+  replaced: ["warning", "Une autre page utilise maintenant le relais."],
+  origin: ["warning", `Le relais n'accepte que l'adresse ${PAGE_ORIGIN}/badge.html. Ouvre la page à cette adresse.`],
+};
 // Turns the RMS of a block into a level: a normal voice passes 0.05, a quiet room stays under.
 const LEVEL_GAIN = 5;
 const FAKE_PERIOD_MS = 120;
@@ -66,8 +79,13 @@ function beep() {
 }
 
 let mic = null;
-let workletLoaded = false;
 let stopped = false;
+// The relay of the Mac is chosen. `relay` stays null when this page cannot reach it.
+let relayMode = false;
+let relay = null;
+const loadedContexts = new WeakSet();
+
+const offNote = () => (relayMode ? RELAY_NOTE : FAKE_NOTE);
 
 function level(samples) {
   if (board.badge_status() !== LISTENING) return;
@@ -76,19 +94,22 @@ function level(samples) {
   board.badge_level(Math.min(1, Math.sqrt(sum / samples.length) * LEVEL_GAIN));
 }
 
-async function openMic() {
-  const context = ensureAudio();
+// With the relay, the capture runs at the rate that the voice leaves at.
+async function openMic(toRelay) {
+  const context = toRelay ? new AudioContext({ sampleRate: RATE }) : ensureAudio();
   if (!context?.audioWorklet || !navigator.mediaDevices?.getUserMedia) {
     throw new Error("unsupported");
   }
-  // Automatic gain would raise the noise of a quiet room to the level of speech.
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: { channelCount: 1, autoGainControl: false },
-  });
+  let stream = null;
   try {
-    if (!workletLoaded) {
+    if (toRelay && context.sampleRate !== RATE) throw new DOMException("", "NotSupportedError");
+    // Automatic gain would raise the noise of a quiet room to the level of speech.
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, autoGainControl: false },
+    });
+    if (!loadedContexts.has(context)) {
       await context.audioWorklet.addModule("capture-worklet.js");
-      workletLoaded = true;
+      loadedContexts.add(context);
     }
     const source = context.createMediaStreamSource(stream);
     const node = new AudioWorkletNode(context, "capture", {
@@ -97,25 +118,143 @@ async function openMic() {
       channelCount: 1,
       channelCountMode: "explicit",
     });
-    node.port.onmessage = (event) => level(event.data);
+    node.port.onmessage = toRelay
+      ? ({ data }) => {
+          if (data.done) return relay?.end(data.turn);
+          level(data.samples);
+          relay?.voice(data.turn, data.samples);
+        }
+      : (event) => level(event.data);
     source.connect(node);
-    return { stream, source, node, gate: false };
+    return { stream, source, node, gate: false, turn: null, own: toRelay ? context : null };
   } catch (error) {
-    stream.getTracks().forEach((track) => track.stop());
+    stream?.getTracks().forEach((track) => track.stop());
+    if (toRelay) context.close();
     throw error;
   }
 }
 
-function closeMic(note = FAKE_NOTE) {
+function release(opened) {
+  opened.node.port.postMessage({ stop: true });
+  opened.node.port.onmessage = null;
+  opened.source.disconnect();
+  opened.stream.getTracks().forEach((track) => track.stop());
+  opened.own?.close();
+}
+
+function closeMic(note = offNote()) {
   if (mic) {
-    mic.node.port.postMessage({ stop: true });
-    mic.node.port.onmessage = null;
-    mic.source.disconnect();
-    mic.stream.getTracks().forEach((track) => track.stop());
+    release(mic);
     mic = null;
+    if (relayMode) {
+      // Without a microphone the take cannot go on, and no last block will come.
+      if (!stopped && board.badge_status() === LISTENING) board.badge_press(true);
+      relay?.endAll();
+    }
   }
   byId("mic").textContent = "Activer le micro";
   byId("mic-note").textContent = note;
+}
+
+// Not `disabled` while it opens: it takes the focus away, and the next Space would then press PWR.
+let opening = false;
+
+async function startMic() {
+  if (opening || mic) return;
+  const button = byId("mic");
+  const toRelay = relayMode;
+  opening = true;
+  button.setAttribute("aria-busy", "true");
+  try {
+    const opened = await openMic(toRelay);
+    if (toRelay !== relayMode) {
+      release(opened);
+    } else {
+      mic = opened;
+      const [track] = mic.stream.getTracks();
+      // A device that goes away ends its track, possibly before the handler was set.
+      track.onended = () => closeMic();
+      button.textContent = "Couper le micro";
+      byId("mic-note").textContent = "Micro activé.";
+      if (stopped || track.readyState === "ended") closeMic();
+    }
+  } catch (error) {
+    let why = "Le micro n'a pas pu démarrer.";
+    if (error?.name === "NotAllowedError") why = "Le navigateur a refusé le micro.";
+    if (toRelay && error?.name === "NotSupportedError") why = RATE_NOTE;
+    if (toRelay === relayMode) closeMic(`${why} ${offNote()}`);
+  }
+  opening = false;
+  button.removeAttribute("aria-busy");
+  // The other phone was chosen meanwhile.
+  if (toRelay !== relayMode && relayMode) startMic();
+}
+
+// With the relay, PWR without a microphone would send an empty take.
+function press(boot) {
+  if (!boot && relayMode && !mic) {
+    byId("mic-note").textContent = RELAY_NEEDS_MIC;
+    byId("live").textContent = RELAY_NEEDS_MIC;
+    return;
+  }
+  board.badge_press(boot);
+}
+
+function showRelay(state) {
+  const [tone, sentence] = NOTICES[state];
+  const notice = byId("relay-notice");
+  notice.hidden = false;
+  notice.className = `notice notice-${tone}`;
+  // Each try sets the state again: the same sentence must not be announced every two seconds.
+  if (byId("relay-state").textContent !== sentence) byId("relay-state").textContent = sentence;
+  byId("relay-command").hidden = state !== "down";
+  byId("relay-resume").hidden = state !== "version" && state !== "replaced";
+}
+
+function connectRelay() {
+  if (location.origin !== PAGE_ORIGIN) return showRelay("origin");
+  relay = createRelay({
+    board,
+    // Drawn with each badge: the relay knows a restarted one, whose turns start again at 1.
+    session: crypto.randomUUID(),
+    WebSocket,
+    setTimeout: (run, ms) => setTimeout(run, ms),
+    clearTimeout: (timer) => clearTimeout(timer),
+    onState: showRelay,
+  });
+  relay.start();
+}
+
+function choosePhone(toRelay) {
+  if (toRelay === relayMode) return;
+  const hadMic = mic !== null;
+  if (hadMic) closeMic();
+  relay?.stop();
+  relay = null;
+  relayMode = toRelay;
+  board.badge_phone(toRelay);
+  document.querySelectorAll("[data-phone]").forEach((button) => {
+    button.setAttribute("aria-pressed", String((button.dataset.phone === "relay") === toRelay));
+  });
+  byId("failure-field").hidden = toRelay;
+  byId("relay-notice").hidden = true;
+  byId("mic-note").textContent = offNote();
+  byId("privacy").textContent = toRelay
+    ? "Avec le relais, ta voix part vers Open WebUI. La page ne la garde pas."
+    : "Le son du micro n'est ni gardé ni envoyé.";
+  if (toRelay) {
+    connectRelay();
+    startMic();
+  } else {
+    board.badge_fault(Number(byId("failure").value));
+  }
+}
+
+function wirePhone() {
+  document.querySelectorAll("[data-phone]").forEach((button) =>
+    button.addEventListener("click", () => choosePhone(button.dataset.phone === "relay")),
+  );
+  byId("relay-resume").addEventListener("click", () => relay?.start());
 }
 
 // A held Enter would click again and again: the real button gives one press.
@@ -127,28 +266,11 @@ function ignoreRepeats(button) {
 
 function wireMic() {
   const button = byId("mic");
-  // Not `disabled`: it takes the focus away, and the next Space would then press PWR.
-  let opening = false;
   ignoreRepeats(button);
-  button.addEventListener("click", async () => {
+  button.addEventListener("click", () => {
     if (opening) return;
     if (mic) return closeMic();
-    opening = true;
-    button.setAttribute("aria-busy", "true");
-    try {
-      mic = await openMic();
-      const [track] = mic.stream.getTracks();
-      // A device that goes away ends its track, possibly before the handler was set.
-      track.onended = () => closeMic();
-      button.textContent = "Couper le micro";
-      byId("mic-note").textContent = "Micro activé.";
-      if (stopped || track.readyState === "ended") closeMic();
-    } catch (error) {
-      const why = error?.name === "NotAllowedError" ? "Le navigateur a refusé le micro." : "Le micro n'a pas pu démarrer.";
-      closeMic(`${why} ${FAKE_NOTE}`);
-    }
-    opening = false;
-    button.removeAttribute("aria-busy");
+    startMic();
   });
 }
 
@@ -175,7 +297,7 @@ function wirePointer() {
 
 function wireButtons() {
   for (const [id, boot] of [["pwr", false], ["boot", true]]) {
-    byId(id).addEventListener("click", () => board.badge_press(boot));
+    byId(id).addEventListener("click", () => press(boot));
     ignoreRepeats(byId(id));
   }
   window.addEventListener("keydown", (event) => {
@@ -183,7 +305,7 @@ function wireButtons() {
     if (event.target.closest("button, input, select, textarea, a")) return;
     // The repeats of a held bar must not scroll the page either.
     event.preventDefault();
-    if (!event.repeat) board.badge_press(false);
+    if (!event.repeat) press(false);
   });
 }
 
@@ -244,7 +366,18 @@ function run() {
     if (byId("says").textContent !== says) byId("says").textContent = says;
 
     const listening = status === LISTENING;
-    if (mic && mic.gate !== listening) {
+    if (relayMode) {
+      const turn = listening && mic ? board.badge_relay_turn() : null;
+      if (mic && mic.turn !== turn) {
+        if (mic.turn !== null) mic.node.port.postMessage({ gate: false, flush: true });
+        if (turn !== null) {
+          relay?.begin(turn);
+          mic.node.port.postMessage({ gate: true, turn });
+        }
+        mic.turn = turn;
+      }
+      relay?.pump();
+    } else if (mic && mic.gate !== listening) {
       // Nothing captured outside a take leaves the audio thread.
       mic.gate = listening;
       mic.node.port.postMessage({ gate: listening });
@@ -262,6 +395,7 @@ function run() {
       // Nothing reads the capture any more.
       stopped = true;
       closeMic();
+      relay?.stop();
       return;
     }
     requestAnimationFrame(tick);
@@ -279,6 +413,7 @@ try {
   wirePointer();
   wireButtons();
   wireMic();
+  wirePhone();
   wireControls();
   run();
 } catch (error) {

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <!-- The policy of index.html, plus font-src for the Stack UI font. -->
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' ws://127.0.0.1:8766; img-src 'self' data:; font-src 'self'">
   <title>Simulateur du badge</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="stack-ui/tokens.css">
@@ -16,7 +16,7 @@
   <header class="page-header">
     <div>
       <h1 class="page-title">Simulateur du badge</h1>
-      <p class="page-description">Essaie les écrans et les gestes du badge vocal avec un téléphone fictif.</p>
+      <p class="page-description">Essaie les écrans et les gestes du badge vocal avec un téléphone fictif ou avec le relais du Mac.</p>
     </div>
     <div class="theme-toggle" role="group" aria-label="Thème">
       <button type="button" class="theme-option" data-theme-choice="light">Clair</button>
@@ -43,11 +43,18 @@
         <div class="card-header"><h2 class="card-title">Téléphone</h2></div>
         <div class="stack stack-sm">
           <div class="segmented" role="group" aria-label="Type de téléphone">
-            <button type="button" class="segmented-option" aria-pressed="true">Fictif</button>
-            <button type="button" class="segmented-option" aria-pressed="false" aria-describedby="relay-hint" disabled>Relais du Mac</button>
+            <button type="button" class="segmented-option" data-phone="fake" aria-pressed="true">Fictif</button>
+            <button type="button" class="segmented-option" data-phone="relay" aria-pressed="false" aria-describedby="relay-hint">Relais du Mac</button>
           </div>
-          <p class="field-hint" id="relay-hint">Le relais arrive à l'étape suivante.</p>
-          <div class="field">
+          <p class="field-hint" id="relay-hint">Le relais mène les appels avec Open WebUI et joue la réponse sur le Mac.</p>
+          <div class="notice" id="relay-notice" role="status" hidden>
+            <div class="notice-text">
+              <p id="relay-state"></p>
+              <p id="relay-command"><code>badge-relais relais</code></p>
+            </div>
+            <button type="button" class="button notice-action" id="relay-resume">Reprendre ici</button>
+          </div>
+          <div class="field" id="failure-field">
             <label for="failure">Panne à simuler</label>
             <select id="failure" class="input">
               <option value="0" selected>Aucune</option>
@@ -80,7 +87,7 @@
           <div class="switch-row"><span id="lbl-usb">Branché en USB</span><button type="button" class="switch" role="switch" id="usb" aria-checked="false" aria-labelledby="lbl-usb"></button></div>
           <div class="actions"><button type="button" class="button" id="mic">Activer le micro</button></div>
           <p class="field-hint" id="mic-note" role="status">Micro coupé : une voix fictive est simulée.</p>
-          <p class="field-hint">Le son du micro n'est ni gardé ni envoyé.</p>
+          <p class="field-hint" id="privacy">Le son du micro n'est ni gardé ni envoyé.</p>
         </div>
       </section>
     </div>

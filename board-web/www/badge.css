@@ -14,7 +14,7 @@
 #battery { width: 100%; min-height: var(--control-height); accent-color: var(--primary); }
 #battery:focus-visible, #failure:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .sim .segmented-option { min-height: 40px; }
-.sim .segmented-option:disabled { opacity: var(--opacity-disabled); cursor: not-allowed; }
+#relay-notice { flex-wrap: wrap; }
 
 @media (max-width: 1040px) { .cols { --disc: 378px; } }
 @media (max-width: 860px) {

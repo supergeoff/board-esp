@@ -1,7 +1,8 @@
-//! The voice badge in a web page, with a fictitious phone. It shares the wasm binary and the
+//! The voice badge in a web page, with a fictitious phone or the relay of the Mac. It shares the wasm binary and the
 //! Slint platform of the demonstration page; a page starts only one of the two.
 
 pub mod phone;
+pub mod relay;
 pub mod runtime;
 
 /// What the badge page calls. Each function reaches the one `Runtime` of the page.
@@ -91,5 +92,34 @@ mod browser {
     #[wasm_bindgen]
     pub fn badge_voice() -> String {
         with(|runtime| String::from(runtime.voice())).unwrap_or_default()
+    }
+
+    /// Takes the relay of the Mac, or else the fictitious phone. A change makes a new badge.
+    #[wasm_bindgen]
+    pub fn badge_phone(relay: bool) -> Result<(), String> {
+        with(|runtime| runtime.use_phone(relay).map_err(|err| err.to_string())).unwrap_or(Ok(()))
+    }
+
+    #[wasm_bindgen]
+    pub fn badge_relay_link(open: bool) {
+        with(|runtime| runtime.relay_link(open));
+    }
+
+    /// Whether the text of the relay was a message for the badge.
+    #[wasm_bindgen]
+    pub fn badge_relay_receive(text: &str) -> bool {
+        with(|runtime| runtime.relay_receive(text)).unwrap_or(false)
+    }
+
+    /// The next text for the relay.
+    #[wasm_bindgen]
+    pub fn badge_relay_take() -> Option<String> {
+        with(Runtime::relay_take).flatten()
+    }
+
+    /// The turn of the take under way, which numbers its voice.
+    #[wasm_bindgen]
+    pub fn badge_relay_turn() -> u32 {
+        with(|runtime| runtime.relay_turn()).unwrap_or(0)
     }
 }

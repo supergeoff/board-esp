@@ -489,3 +489,53 @@ fn a_phrase_held_past_ten_minutes_starts_a_new_conversation() {
     assert_eq!(sim.heading(), FIRST);
     assert_eq!(sim.messages(), before);
 }
+
+#[test]
+fn a_question_goes_through_the_relay() {
+    let mut sim = Sim::new();
+    sim.runtime.use_phone(true).unwrap();
+    sim.runtime.relay_link(true);
+    assert!(sim.runtime.relay_receive(r#"{"type":"link","on":true}"#));
+    sim.run(100);
+    assert_eq!(
+        sim.runtime.relay_take().as_deref(),
+        Some(r#"{"ear":true,"speaker":false,"type":"output"}"#)
+    );
+    sim.ask();
+    assert_eq!(sim.runtime.relay_turn(), 1);
+    let start = sim.runtime.relay_take().unwrap();
+    assert!(start.contains("start"), "{start}");
+    assert!(sim.runtime.relay_take().unwrap().contains("send"));
+    sim.runtime
+        .relay_receive(r#"{"type":"answer","turn":1,"text":"Oui.","cut":false}"#);
+    sim.run(100);
+    assert_eq!(sim.status(), "Réponse");
+    // A simulated fault does not act on the relay.
+    sim.runtime.fault(1);
+    sim.run(100);
+    assert_eq!(sim.status(), "Réponse");
+    assert_eq!(sim.runtime.voice(), "");
+}
+
+#[test]
+fn another_phone_makes_a_new_badge_with_the_same_settings() {
+    let mut sim = Sim::new();
+    sim.runtime.power(12, true);
+    sim.runtime.output(false, false);
+    sim.ask();
+    sim.runtime.use_phone(true).unwrap();
+    sim.run(100);
+    assert_eq!(sim.status(), "Accueil");
+    assert_eq!(sim.runtime.relay_turn(), 0);
+    assert!(sim.runtime.scene().get_battery().starts_with("12 %"));
+    sim.runtime.relay_link(true);
+    let output = sim.runtime.relay_take().unwrap();
+    assert!(output.contains(r#""ear":false"#), "{output}");
+    sim.runtime.use_phone(false).unwrap();
+    assert_eq!(sim.runtime.relay_take(), None);
+    // The discreet output holds on the fictitious phone too.
+    sim.run(500);
+    sim.ask();
+    sim.run(3_500);
+    assert!(sim.runtime.scene().get_discreet());
+}

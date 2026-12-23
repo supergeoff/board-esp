@@ -6,6 +6,7 @@ use std::rc::Rc;
 use board_model::{
     badge::{
         app::{BadgeApp, Fault, Page},
+        messages::{FromPhone, ToPhone, Turn},
         state::{Button, Effect},
     },
     touch,
@@ -15,15 +16,45 @@ use slint::{
     platform::software_renderer::{MinimalSoftwareWindow, Rgb565Pixel},
 };
 
-use super::phone::{FakePhone, Phone};
+use super::{
+    phone::{FakePhone, Phone},
+    relay::RelayPhone,
+};
 use crate::screen::{CLOCK_MS, SIZE, new_window, render};
 
 /// The battery until the page sets it.
 const BATTERY_PERCENT: u8 = 82;
 
+/// The phone on the other side of the link.
+// One value lives in the page, and the size of the fictitious one costs nothing.
+#[allow(clippy::large_enum_variant)]
+enum Handset {
+    Fake(FakePhone),
+    Relay(RelayPhone),
+}
+
+impl Phone for Handset {
+    fn send(&mut self, now_ms: u64, message: ToPhone) {
+        match self {
+            Handset::Fake(phone) => phone.send(now_ms, message),
+            Handset::Relay(phone) => phone.send(now_ms, message),
+        }
+    }
+
+    fn poll(&mut self, now_ms: u64) -> Option<FromPhone> {
+        match self {
+            Handset::Fake(phone) => phone.poll(now_ms),
+            Handset::Relay(phone) => phone.poll(now_ms),
+        }
+    }
+}
+
 pub struct Runtime {
     app: BadgeApp,
-    phone: FakePhone,
+    phone: Handset,
+    /// Battery and USB, then earphones and loudspeaker, as the page last set them.
+    power: (u8, bool),
+    output: (bool, bool),
     window: Rc<MinimalSoftwareWindow>,
     pixels: Vec<Rgb565Pixel>,
     rgba: Vec<u8>,
@@ -41,7 +72,9 @@ impl Runtime {
         app.power(now_ms, BATTERY_PERCENT, false);
         Ok(Runtime {
             app,
-            phone: FakePhone::new(now_ms),
+            phone: Handset::Fake(FakePhone::new(now_ms)),
+            power: (BATTERY_PERCENT, false),
+            output: (true, false),
             window,
             pixels: vec![Rgb565Pixel(0); SIZE * SIZE],
             rgba: vec![255; SIZE * SIZE * 4],
@@ -115,19 +148,71 @@ impl Runtime {
     }
 
     pub fn power(&mut self, percent: u8, usb: bool) {
+        self.power = (percent, usb);
         self.app.power(self.now_ms, percent, usb);
     }
 
+    /// A simulated fault, which the relay ignores.
     pub fn fault(&mut self, code: u8) {
-        self.phone.fault(self.now_ms, code);
+        if let Handset::Fake(phone) = &mut self.phone {
+            phone.fault(self.now_ms, code);
+        }
     }
 
     pub fn output(&mut self, ear: bool, speaker: bool) {
-        self.phone.output(self.now_ms, ear, speaker);
+        self.output = (ear, speaker);
+        match &mut self.phone {
+            Handset::Fake(phone) => phone.output(self.now_ms, ear, speaker),
+            Handset::Relay(phone) => phone.output(ear, speaker),
+        }
     }
 
     pub fn voice(&self) -> &'static str {
-        self.phone.voice()
+        match &self.phone {
+            Handset::Fake(phone) => phone.voice(),
+            Handset::Relay(_) => "",
+        }
+    }
+
+    /// Changes the phone. The badge starts over, so that neither conversations nor turn numbers
+    /// mix, then gets back its power and its sound output.
+    pub fn use_phone(&mut self, relay: bool) -> Result<(), PlatformError> {
+        if relay == matches!(self.phone, Handset::Relay(_)) {
+            return Ok(());
+        }
+        let mut next = Runtime::new(self.now_ms)?;
+        if relay {
+            next.phone = Handset::Relay(RelayPhone::default());
+        }
+        next.power(self.power.0, self.power.1);
+        next.output(self.output.0, self.output.1);
+        *self = next;
+        Ok(())
+    }
+
+    fn relay(&mut self) -> Option<&mut RelayPhone> {
+        match &mut self.phone {
+            Handset::Relay(phone) => Some(phone),
+            Handset::Fake(_) => None,
+        }
+    }
+
+    pub fn relay_link(&mut self, open: bool) {
+        if let Some(phone) = self.relay() {
+            phone.link(open);
+        }
+    }
+
+    pub fn relay_receive(&mut self, text: &str) -> bool {
+        self.relay().is_some_and(|phone| phone.receive(text))
+    }
+
+    pub fn relay_take(&mut self) -> Option<String> {
+        self.relay()?.take()
+    }
+
+    pub fn relay_turn(&mut self) -> Turn {
+        self.relay().map_or(0, |phone| phone.turn())
     }
 
     /// Whether the microphone opened since the last call.
