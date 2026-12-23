@@ -10,6 +10,8 @@ extern crate alloc;
 extern crate std;
 
 pub mod app;
+#[cfg(feature = "badge")]
+pub mod badge;
 pub mod ble_logic;
 pub mod board;
 pub mod button;
