@@ -10,7 +10,7 @@ publish      = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-board-model = { path = "../model", features = ["std"] }
+board-model = { path = "../model", features = ["std", "badge"] }
 slint = { version = "=1.19.1", default-features = false, features = ["compat-1-2", "std", "renderer-software"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

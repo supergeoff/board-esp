@@ -1,5 +1,6 @@
 //! The board in a web page: the screens of `board-model` over a simulated board.
 
+pub mod badge;
 pub mod recorder;
 pub mod screen;
 pub mod sim;

@@ -37,7 +37,7 @@ const QUEUE_LIMIT: usize = 16;
 
 thread_local! {
     /// Time of the page, for Slint's animations.
-    static CLOCK_MS: Cell<u64> = const { Cell::new(0) };
+    pub(crate) static CLOCK_MS: Cell<u64> = const { Cell::new(0) };
     /// The window that the next scene takes.
     static NEXT_WINDOW: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
     static INSTALLED: Cell<bool> = const { Cell::new(false) };
@@ -59,7 +59,7 @@ impl Platform for Page {
 }
 
 /// Installs the platform once, and prepares a fresh window for the next scene.
-fn new_window() -> Rc<MinimalSoftwareWindow> {
+pub(crate) fn new_window() -> Rc<MinimalSoftwareWindow> {
     if !INSTALLED.replace(true) {
         // Fails only when a platform exists already, which the flag above rules out.
         let _ = slint::platform::set_platform(Box::new(Page));
@@ -211,18 +211,7 @@ impl Runtime {
     }
 
     fn draw(&mut self) -> Option<&[u8]> {
-        let mut drawn = false;
-        self.window.draw_if_needed(|renderer| {
-            renderer.render(&mut self.pixels, SIZE);
-            drawn = true;
-        });
-        if !drawn {
-            return None;
-        }
-        for (out, pixel) in self.rgba.chunks_exact_mut(4).zip(&self.pixels) {
-            out.copy_from_slice(&expand(pixel.0));
-        }
-        Some(&self.rgba)
+        render(&self.window, &mut self.pixels, &mut self.rgba).then_some(&self.rgba[..])
     }
 
     /// The sleeping screen, sent once.
@@ -364,6 +353,23 @@ impl Runtime {
         self.settings.scenario = scenario;
         self.board.set_scenario(scenario);
     }
+}
+
+/// Draws the scene into `rgba` when it changed, and tells whether it did.
+pub(crate) fn render(
+    window: &MinimalSoftwareWindow,
+    pixels: &mut [Rgb565Pixel],
+    rgba: &mut [u8],
+) -> bool {
+    let drawn = window.draw_if_needed(|renderer| {
+        renderer.render(pixels, SIZE);
+    });
+    if drawn {
+        for (out, pixel) in rgba.chunks_exact_mut(4).zip(pixels.iter()) {
+            out.copy_from_slice(&expand(pixel.0));
+        }
+    }
+    drawn
 }
 
 /// RGB565 to RGBA, each component widened by repeating its high bits.
