@@ -162,6 +162,7 @@ mod tests {
         assert_eq!(printable("3*4 = 12"), "3*4 = 12");
         assert_eq!(printable("2*3*4"), "2*3*4");
         assert_eq!(printable("*3* et a*b"), "3 et ab");
+        assert_eq!(printable("a*4"), "a4");
         // Once the underscores are gone, the asterisk stands alone near the start.
         assert_eq!(printable("__ * b"), "* b");
     }

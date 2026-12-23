@@ -124,6 +124,12 @@ mod tests {
     }
 
     #[test]
+    fn an_exact_diagonal_is_horizontal() {
+        assert_eq!(swipe((300, 300)), Some(Right));
+        assert_eq!(swipe((100, 100)), Some(Left));
+    }
+
+    #[test]
     fn a_drag_back_to_the_start_is_not_a_tap() {
         let mut r = Recognizer::default();
         r.touch(0, &Press(200, 200));

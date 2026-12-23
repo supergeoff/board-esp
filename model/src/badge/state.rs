@@ -745,6 +745,45 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn only_the_start_of_the_sent_turn_makes_a_voice() {
+        for message in [FromPhone::Speaking(0, true), FromPhone::Speaking(1, false)] {
+            let mut badge = answered();
+            badge.phone(400, message);
+            assert!(!badge.view(400).speaking);
+            badge.button(500, Button::Boot);
+            let new = Effect::Phone(ToPhone::NewConversation);
+            assert_eq!(drain(&mut badge), [new]);
+        }
+    }
+
+    #[test]
+    fn a_button_applies_the_deadlines_that_passed_first() {
+        // The phone is missing: PWR on that very frame does not send the phrase.
+        let mut listening = Badge::new(0);
+        listening.button(0, Button::Pwr);
+        listening.level(100, 0.5);
+        drain(&mut listening);
+        listening.button(PHONE_TIMEOUT_MS, Button::Pwr);
+        assert_eq!(drain(&mut listening), [Effect::Phone(ToPhone::Discard(1))]);
+        assert_eq!(listening.screen(), Screen::Failure(Failure::PhoneMissing));
+
+        // BOOT then starts over from the failure instead of muting the request.
+        let mut waiting = Badge::new(0);
+        waiting.button(0, Button::Pwr);
+        waiting.level(100, 0.5);
+        waiting.button(200, Button::Pwr);
+        drain(&mut waiting);
+        waiting.button(PHONE_TIMEOUT_MS, Button::Boot);
+        assert_eq!(
+            drain(&mut waiting),
+            [
+                Effect::Phone(ToPhone::Discard(1)),
+                Effect::Phone(ToPhone::NewConversation)
+            ]
+        );
+    }
+
+    #[test]
     fn missing_phone_drops_the_phrase() {
         let mut badge = Badge::new(0);
         badge.button(1_000, Button::Pwr);
