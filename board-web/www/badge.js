@@ -67,6 +67,7 @@ function beep() {
 
 let mic = null;
 let workletLoaded = false;
+let stopped = false;
 
 function level(samples) {
   if (board.badge_status() !== LISTENING) return;
@@ -119,20 +120,27 @@ function closeMic(note = FAKE_NOTE) {
 
 function wireMic() {
   const button = byId("mic");
+  // Not `disabled`: it takes the focus away, and the next Space would then press PWR.
+  let opening = false;
   button.addEventListener("click", async () => {
+    if (opening) return;
     if (mic) return closeMic();
-    button.disabled = true;
+    opening = true;
+    button.setAttribute("aria-busy", "true");
     try {
       mic = await openMic();
-      // A device that goes away ends its track.
-      mic.stream.getTracks()[0].onended = () => closeMic();
+      const [track] = mic.stream.getTracks();
+      // A device that goes away ends its track, possibly before the handler was set.
+      track.onended = () => closeMic();
       button.textContent = "Couper le micro";
       byId("mic-note").textContent = "Micro activé.";
+      if (stopped || track.readyState === "ended") closeMic();
     } catch (error) {
       const why = error?.name === "NotAllowedError" ? "Le navigateur a refusé le micro." : "Le micro n'a pas pu démarrer.";
       closeMic(`${why} ${FAKE_NOTE}`);
     }
-    button.disabled = false;
+    opening = false;
+    button.removeAttribute("aria-busy");
   });
 }
 
@@ -158,13 +166,19 @@ function wirePointer() {
 }
 
 function wireButtons() {
-  byId("pwr").addEventListener("click", () => board.badge_press(false));
-  byId("boot").addEventListener("click", () => board.badge_press(true));
+  for (const [id, boot] of [["pwr", false], ["boot", true]]) {
+    byId(id).addEventListener("click", () => board.badge_press(boot));
+    // A held Enter would click again and again: the real button gives one press.
+    byId(id).addEventListener("keydown", (event) => {
+      if (event.repeat) event.preventDefault();
+    });
+  }
   window.addEventListener("keydown", (event) => {
-    if (event.code !== "Space" || event.repeat) return;
+    if (event.code !== "Space") return;
     if (event.target.closest("button, input, select, textarea, a")) return;
+    // The repeats of a held bar must not scroll the page either.
     event.preventDefault();
-    board.badge_press(false);
+    if (!event.repeat) board.badge_press(false);
   });
 }
 
@@ -240,6 +254,9 @@ function run() {
     } catch (error) {
       showError(`Le badge simulé s'est arrêté : ${error}`);
       console.error(error);
+      // Nothing reads the capture any more.
+      stopped = true;
+      closeMic();
       return;
     }
     requestAnimationFrame(tick);
