@@ -59,7 +59,7 @@ Le téléphone fictif (`board-web/src/badge/phone.rs`) et ses tests décrivent c
    - Un morceau appartient à la prise ouverte au moment de son `speech_started`.
    - Il n'envoie jamais `input_audio_buffer.commit`, car un tampon vide peut fermer l'appel.
 
-   Durées confirmées par l'essai réel de la tâche 3 : la voix commence 2,1 à 2,5 secondes après `send`.
+   Durées mesurées pendant l'essai réel de bout en bout : quand la voix répond seule, elle commence 2,5 à 5,6 secondes après `send`.
    - La voix d'une nouvelle prise attend que la précédente ait son résultat, 30 secondes au plus.
 3. **Rien avant `send`.** Aucun texte n'est écrit et aucune réponse n'est demandée tant que le micro du badge est ouvert.
 4. **Phrase jetée.** `discard` ferme l'appel sans rien écrire. L'appel suivant est neuf.
