@@ -13,9 +13,9 @@ use slint::{
 };
 
 use super::browse::ScrollEdge;
-use super::gesture::{Gesture, Recognizer};
+use super::gesture::{Gesture, Recognizer, STILL_PX};
 use super::messages::{Conversation, Failure, FromPhone, Message};
-use super::state::{Badge, Button, Effect, Screen, View};
+use super::state::{Badge, Button, Effect, NEW_CONVERSATION, Screen, View};
 use super::text::{printable, title};
 use crate::app::dispatch_touch;
 use crate::touch;
@@ -31,8 +31,6 @@ const SIZE: u32 = 466;
 const EDGE_PX: f32 = 3.0;
 /// From this vertical distance, the scrolled area takes the finger from its lines.
 const DRAG_PX: u16 = 8;
-/// Up to this distance, a held finger has not left its button.
-const STILL_PX: u16 = 13;
 
 /// A touch on a line or a button of the scene.
 enum Action {
@@ -450,7 +448,7 @@ fn notice(screen: Screen, view: &View<'_>, ready: bool) -> &'static str {
 
 fn rows(conversations: &[Conversation], current: Option<&str>) -> ModelRc<ConversationRow> {
     let new = ConversationRow {
-        title: "Nouvelle conversation".into(),
+        title: NEW_CONVERSATION.into(),
         sub: SharedString::new(),
         selected: current.is_none(),
     };

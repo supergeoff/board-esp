@@ -5,7 +5,7 @@ use crate::touch;
 /// From this distance, a movement is a swipe.
 const SWIPE_PX: u16 = 80;
 /// Up to this distance, the finger has not moved.
-const STILL_PX: u16 = 13;
+pub(super) const STILL_PX: u16 = 13;
 /// How long a still finger takes to make a long press.
 pub const HOLD_MS: u64 = 700;
 

@@ -443,9 +443,20 @@ impl FakePhone {
 
     /// Plays what became due since the last turn.
     fn advance(&mut self, now_ms: u64) {
+        self.link_when_due(now_ms);
+        self.end_pairing_when_due(now_ms);
+        self.end_voice(now_ms);
+        self.work_when_due(now_ms);
+        self.rest_when_idle(now_ms);
+    }
+
+    fn link_when_due(&mut self, now_ms: u64) {
         if self.link_at.is_some_and(|at| now_ms >= at) && self.fault != code::UNREACHABLE {
             self.link_up(now_ms);
         }
+    }
+
+    fn end_pairing_when_due(&mut self, now_ms: u64) {
         if self.pairing_until.is_some_and(|at| now_ms >= at) {
             self.pairing_until = None;
             self.outbox.push_back(FromPhone::PairingCode(None));
@@ -455,15 +466,23 @@ impl FakePhone {
                 self.send_data();
             }
         }
-        self.end_voice(now_ms);
+    }
+
+    fn work_when_due(&mut self, now_ms: u64) {
         if self.job.as_ref().is_some_and(|job| now_ms >= job.due_ms) {
             self.work(now_ms);
         }
-        let busy = self.listening || self.job.is_some() || self.voice.is_some();
-        if !busy && now_ms >= self.active_ms + CALL_IDLE_MS {
+    }
+
+    /// Without anything under way, the call closes, then the conversation is left.
+    fn rest_when_idle(&mut self, now_ms: u64) {
+        if self.listening || self.job.is_some() || self.voice.is_some() {
+            return;
+        }
+        if now_ms >= self.active_ms + CALL_IDLE_MS {
             self.close_call();
         }
-        if !busy && !self.call && self.leave_if_old(now_ms) {
+        if !self.call && self.leave_if_old(now_ms) {
             self.outbox.push_back(self.current_message());
         }
     }

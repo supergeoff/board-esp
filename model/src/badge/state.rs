@@ -178,6 +178,20 @@ impl Badge {
         self.tick(now_ms);
         match message {
             FromPhone::Link(linked) => self.link(now_ms, linked),
+            FromPhone::PairingCode(code) => self.pairing(now_ms, code),
+            FromPhone::Speaking(turn, on) => self.speaking(now_ms, turn, on),
+            FromPhone::CallClosed(turn) if turn == self.last_turn => self.call_closed(now_ms),
+            of_turn @ (FromPhone::Understood(..)
+            | FromPhone::Answer { .. }
+            | FromPhone::Approval(_)
+            | FromPhone::Failed(..)) => self.progress(now_ms, of_turn),
+            data => self.learn(data),
+        }
+    }
+
+    /// What the phone knows: itself and the conversations.
+    fn learn(&mut self, message: FromPhone) {
+        match message {
             FromPhone::Phone { name, can_replay } => {
                 self.phone_name = name;
                 self.can_replay = can_replay;
@@ -185,18 +199,17 @@ impl Badge {
             FromPhone::Conversations(list) => self.conversations = list,
             FromPhone::Messages(list) => self.messages = list,
             FromPhone::Current { id, title } => self.follow_conversation(id, title),
+            _ => {}
+        }
+    }
+
+    /// How the request of a turn goes. A message of an old turn is ignored.
+    fn progress(&mut self, now_ms: u64, message: FromPhone) {
+        match message {
             FromPhone::Understood(turn, heard) if self.awaits(turn) => self.heard = heard,
             FromPhone::Answer { turn, text, cut } if self.awaits(turn) => {
                 self.active_ms = now_ms;
                 self.answer(text, cut);
-            }
-            FromPhone::Speaking(turn, true) if self.sent == Some(turn) => {
-                self.voice = Some(turn);
-                self.saying = true;
-            }
-            FromPhone::Speaking(turn, false) if self.voice == Some(turn) => {
-                self.drop_voice();
-                self.active_ms = now_ms;
             }
             FromPhone::Approval(turn) if self.awaits(turn) => {
                 self.active_ms = now_ms;
@@ -205,13 +218,24 @@ impl Badge {
             FromPhone::Failed(turn, failure) if self.turn == Some(turn) => {
                 self.failed(now_ms, failure)
             }
-            FromPhone::CallClosed(turn) if turn == self.last_turn => {
-                self.drop_voice();
-                self.end_call(now_ms);
-            }
-            FromPhone::PairingCode(code) => self.pairing(now_ms, code),
             _ => {}
         }
+    }
+
+    /// The voice of a turn starts or ends.
+    fn speaking(&mut self, now_ms: u64, turn: Turn, on: bool) {
+        if on && self.sent == Some(turn) {
+            self.voice = Some(turn);
+            self.saying = true;
+        } else if !on && self.voice == Some(turn) {
+            self.drop_voice();
+            self.active_ms = now_ms;
+        }
+    }
+
+    fn call_closed(&mut self, now_ms: u64) {
+        self.drop_voice();
+        self.end_call(now_ms);
     }
 
     /// The phone tells which conversation is in use. When it leaves the one whose answer is
