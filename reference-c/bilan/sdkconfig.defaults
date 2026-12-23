@@ -1,0 +1,39 @@
+# Common to every build. The display configuration (sdkconfig.full or sdkconfig.partial) and,
+# for the radios variant, sdkconfig.radios are added after this file.
+CONFIG_IDF_TARGET="esp32s3"
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_PARTITION_TABLE_OFFSET=0x8000
+CONFIG_FREERTOS_HZ=1000
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+
+# Octal PSRAM at 80 MHz. No start-up memory test, as the Rust program has none.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+# CONFIG_SPIRAM_MEMTEST is not set
+
+# The Rust program disables the watchdogs, and the measuring loop never idles for long.
+# CONFIG_ESP_TASK_WDT_INIT is not set
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+
+# LVGL takes its memory from the heap, and nothing but the scenes is built.
+CONFIG_LV_USE_CLIB_MALLOC=y
+CONFIG_LV_USE_CLIB_STRING=y
+CONFIG_LV_USE_CLIB_SPRINTF=y
+CONFIG_LV_OS_FREERTOS=y
+# CONFIG_LV_USE_SYSMON is not set
+# CONFIG_LV_USE_PERF_MONITOR is not set
+# CONFIG_LV_BUILD_EXAMPLES is not set
+# CONFIG_LV_BUILD_DEMOS is not set
+
+# The saved network lives in the nvs partition, in a format ESP-IDF does not read. Nothing may
+# open, initialise or erase that partition: the Wi-Fi driver, the PHY and NimBLE keep their data
+# in RAM only.
+# CONFIG_ESP_WIFI_NVS_ENABLED is not set
+# CONFIG_ESP_PHY_CALIBRATION_AND_DATA_STORAGE is not set
+# CONFIG_ESP_PHY_INIT_DATA_IN_PARTITION is not set
+# CONFIG_BT_NIMBLE_NVS_PERSIST is not set

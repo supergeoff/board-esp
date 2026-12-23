@@ -1,0 +1,19 @@
+menu "Bilan measurement"
+
+    choice BILAN_CONFIG
+        prompt "Display configuration"
+        default BILAN_CONFIG_FULL
+        help
+            full: identical conditions for C and Rust. partial: the board package's own setup.
+
+        config BILAN_CONFIG_FULL
+            bool "full"
+        config BILAN_CONFIG_PARTIAL
+            bool "partial"
+    endchoice
+
+    config BILAN_RADIOS
+        bool "Run a second pass with the BLE and the Wi-Fi started"
+        default n
+
+endmenu
