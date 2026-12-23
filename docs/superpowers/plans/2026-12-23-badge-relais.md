@@ -53,13 +53,14 @@ Le téléphone fictif (`board-web/src/badge/phone.rs`) et ses tests décrivent c
 
 1. **Une prise, une demande.** Les morceaux transcrits entre `start` et `send` sont réunis par des espaces, dans leur ordre d'arrivée au micro. Un seul `bridge.respond` part, avec le dernier morceau non vide. Un seul message est écrit dans la conversation, et c'est ce texte réuni qui est soumis au modèle.
 2. **Fin de prise.** Les délais courent à partir de l'envoi du dernier bloc de voix sur un appel prêt, jamais depuis `send`.
-   - Le relais ajoute toujours au moins 800 ms de silence, puis continue tant qu'un morceau est ouvert, 3 secondes au plus. Il conclut quand 700 ms passent sans nouveau début de parole et que tous les morceaux sont transcrits.
+   - Le relais envoie d'un bloc 2 secondes de silence, puis continue au rythme réel tant qu'un morceau est ouvert, 3 secondes au plus. Il attend au moins 800 ms. Il conclut quand 700 ms passent sans nouveau début de parole et que tous les morceaux sont transcrits.
    - Sans aucune parole détectée au bout de 1,5 seconde, ou si tout est vide, il répond `failed` avec `not_understood`.
    - Une transcription peut prendre 15 secondes. Au-delà, il répond `failed` avec `voice_unavailable` et ferme l'appel, sans soumettre un texte partiel.
    - Un morceau appartient à la prise ouverte au moment de son `speech_started`.
    - Il n'envoie jamais `input_audio_buffer.commit`, car un tampon vide peut fermer l'appel.
 
-   Ces durées sont des valeurs de départ, réglées pendant l'essai de la tâche 3.
+   Durées confirmées par l'essai réel de la tâche 3 : la voix commence 2,1 à 2,5 secondes après `send`.
+   - La voix d'une nouvelle prise attend que la précédente ait son résultat, 30 secondes au plus.
 3. **Rien avant `send`.** Aucun texte n'est écrit et aucune réponse n'est demandée tant que le micro du badge est ouvert.
 4. **Phrase jetée.** `discard` ferme l'appel sans rien écrire. L'appel suivant est neuf.
 5. **Chaque `send` a une fin :** `answer`, `failed` ou `approval`. L'approbation est examinée en premier, annoncée par la voix comme dans la page, et le suivi continue ensuite. Hors approbation, un travail absent de `run_ids` et non terminé deux lectures de suite est un échec.
@@ -209,7 +210,7 @@ Texte JSON sur `ws://127.0.0.1:8766/badge`. Les noms suivent `model/src/badge/me
 - [ ] **Step 1:** écrire les tests du serveur : écoute sur `127.0.0.1` seulement ; `Origin` autre que `http://127.0.0.1:8765` refusé, absence d'`Origin` et `Host` inattendu compris ; une seule page à la fois, la nouvelle remplace l'ancienne avec le code 4002 ; message trop long ou binaire trop court refusé ; reprise par la règle 9.
 - [ ] **Step 2:** écrire le code, voir passer les tests.
 - [ ] **Step 3:** écrire `Speaker` avec `javax.sound.sampled` sur la sortie par défaut du Mac, avec un tampon de 100 ms au plus. La position vient de la ligne audio, pour que la part entendue soit juste. Un périphérique absent donne `can_replay` à `false`, sans arrêter le relais.
-- [ ] **Step 4:** réglages dans `reglages.json` : modèle des nouvelles conversations et durée d'inactivité. Sans modèle, prendre le premier modèle par défaut du compte, puis celui du serveur ; sinon, dire comment le régler.
+- [ ] **Step 4:** réglages dans `reglages.json` : modèle des nouvelles conversations et durée d'inactivité. Sans réglage, prendre le modèle par défaut du compte, puis celui du serveur, puis le premier de la liste, en écartant un modèle absent de `/api/models`.
 - [ ] **Step 5:** écrire le README : installation, `connexion`, `relais`, où sont les fichiers, comment tout effacer. Commit `Run the relay on the Mac`.
 
 ### Task 8: La page reliée au relais
