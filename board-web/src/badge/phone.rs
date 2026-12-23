@@ -18,6 +18,8 @@ const VOICE_MS: u64 = 15_000;
 const CALL_IDLE_MS: u64 = 20_000;
 const BLUETOOTH_BACK_MS: u64 = 5_000;
 const PAIRING_MS: u64 = 5_000;
+/// The current conversation is left this long after its last exchange, or its choice.
+const CONVERSATION_MS: u64 = 600_000;
 /// Longest text, in characters, that the badge shows before "Suite dans Open WebUI".
 const LIMIT: usize = 1_200;
 const TITLE_LIMIT: usize = 40;
@@ -103,6 +105,8 @@ pub struct FakePhone {
     speaker: bool,
     threads: Vec<Thread>,
     current: Option<String>,
+    /// When the current conversation was last used; unset until the first link.
+    used_ms: Option<u64>,
     /// Counts the choices of a conversation by the badge.
     choice: u32,
     created: u32,
@@ -158,6 +162,7 @@ impl FakePhone {
             speaker: false,
             current: Some(threads[0].listed.id.clone()),
             threads,
+            used_ms: None,
             choice: 0,
             created: 0,
             exchanges: 0,
@@ -200,12 +205,14 @@ impl FakePhone {
 
     /// Earphones, or else whether the loudspeaker may say the answer.
     pub fn output(&mut self, now_ms: u64, ear: bool, speaker: bool) {
+        let was_discreet = self.discreet();
         (self.ear, self.speaker) = (ear, speaker);
         if !self.discreet() {
             if self.note == DISCREET {
                 self.note = "";
             }
-        } else if let Some((turn, _)) = self.voice.take() {
+        } else if let (false, Some((turn, _))) = (was_discreet, self.voice) {
+            self.voice = None;
             self.outbox.push_back(FromPhone::Speaking(turn, false));
             self.note = DISCREET;
             self.active_ms = now_ms;
@@ -243,7 +250,8 @@ impl FakePhone {
     }
 
     fn conversations(&self) -> FromPhone {
-        let list = self.threads.iter().map(|thread| thread.listed.clone());
+        let listed = self.threads.iter().take(LISTED);
+        let list = listed.map(|thread| thread.listed.clone());
         FromPhone::Conversations(list.collect())
     }
 
@@ -258,6 +266,7 @@ impl FakePhone {
     fn link_up(&mut self, now_ms: u64) {
         self.linked = true;
         self.link_at = None;
+        self.used_ms.get_or_insert(now_ms);
         self.outbox.push_back(FromPhone::Link(true));
         self.send_data();
         while let Some(message) = self.held.pop_front() {
@@ -284,7 +293,6 @@ impl FakePhone {
 
     fn stop_work(&mut self) {
         self.job = None;
-        self.answered = None;
         self.voice = None;
         self.note = "";
         self.call = false;
@@ -293,9 +301,17 @@ impl FakePhone {
 
     /// Keeps a message for later. A discarded phrase never leaves.
     fn hold(&mut self, message: ToPhone) {
-        if let ToPhone::Discard(turn) = message {
-            self.held
-                .retain(|held| !matches!(held, ToPhone::Start(t) | ToPhone::Send(t) if *t == turn));
+        match message {
+            // A new phrase replaces the one that waits.
+            ToPhone::Start(_) => self
+                .held
+                .retain(|held| !matches!(held, ToPhone::Start(_) | ToPhone::Send(_))),
+            ToPhone::Discard(turn) => self
+                .held
+                .retain(|held| !matches!(held, ToPhone::Start(t) | ToPhone::Send(t) if *t == turn)),
+            // The call that heard this phrase is lost, and the phrase with it.
+            ToPhone::Send(turn) if !self.held.contains(&ToPhone::Start(turn)) => return,
+            _ => {}
         }
         self.held.push_back(message);
     }
@@ -307,11 +323,12 @@ impl FakePhone {
             ToPhone::Discard(turn) => self.discard(turn),
             ToPhone::Mute(turn) => self.mute(now_ms, turn),
             ToPhone::Replay => self.replay(now_ms),
-            ToPhone::Select(id) => self.select(id),
+            ToPhone::Select(id) => self.select(now_ms, id),
             ToPhone::NewConversation => {
                 self.leave();
                 self.current = None;
                 self.outbox.push_back(self.current_message());
+                self.close_call();
             }
             ToPhone::AskMessages => self.outbox.push_back(self.messages()),
             ToPhone::ForgetPhone => self.forget(now_ms),
@@ -395,9 +412,10 @@ impl FakePhone {
         self.outbox.push_back(FromPhone::Speaking(turn, true));
     }
 
-    fn select(&mut self, id: String) {
+    fn select(&mut self, now_ms: u64, id: String) {
         self.leave();
         self.current = Some(id);
+        self.used_ms = Some(now_ms);
         let data = [self.current_message(), self.messages()];
         self.outbox.extend(data);
         self.close_call();
@@ -405,6 +423,7 @@ impl FakePhone {
 
     fn forget(&mut self, now_ms: u64) {
         self.stop_work();
+        self.answered = None;
         // Any six digits do: nothing is really paired.
         let code = 100_000 + (now_ms.wrapping_mul(7_919) % 900_000) as u32;
         self.outbox.push_back(FromPhone::PairingCode(Some(code)));
@@ -432,6 +451,20 @@ impl FakePhone {
         let busy = self.listening || self.job.is_some() || self.voice.is_some();
         if !busy && now_ms >= self.active_ms + CALL_IDLE_MS {
             self.close_call();
+        }
+        if !busy && !self.call {
+            self.expire(now_ms);
+        }
+    }
+
+    fn expire(&mut self, now_ms: u64) {
+        let old = self
+            .used_ms
+            .is_some_and(|used| now_ms >= used + CONVERSATION_MS);
+        if old && self.linked && self.current.is_some() {
+            self.leave();
+            self.current = None;
+            self.outbox.push_back(self.current_message());
         }
     }
 
@@ -474,7 +507,7 @@ impl FakePhone {
         self.exchanges += 1;
         let question = EXCHANGES[exchange].0;
         if job.target.is_none() {
-            job.target = Some(self.create(question, job.choice));
+            job.target = Some(self.create(now_ms, question, job.choice));
         }
         self.outbox
             .push_back(FromPhone::Understood(job.turn, question.into()));
@@ -484,7 +517,7 @@ impl FakePhone {
     }
 
     /// A new conversation enters the list, and is the current one if the badge did not leave.
-    fn create(&mut self, question: &str, choice: u32) -> String {
+    fn create(&mut self, now_ms: u64, question: &str, choice: u32) -> String {
         self.created += 1;
         let id = format!("n{}", self.created);
         let listed = Conversation {
@@ -494,10 +527,10 @@ impl FakePhone {
         };
         let messages = Vec::new();
         self.threads.insert(0, Thread { listed, messages });
-        self.threads.truncate(LISTED);
         self.outbox.push_back(self.conversations());
         if choice == self.choice {
             self.current = Some(id.clone());
+            self.used_ms = Some(now_ms);
             self.outbox.push_back(self.current_message());
         }
         id
@@ -521,6 +554,11 @@ impl FakePhone {
         let (question, answer) = EXCHANGES[exchange];
         let (text, cut) = shorten(answer, LIMIT);
         self.record(job.target.as_deref(), question, &text);
+        // The badge has left this conversation: the exchange is only written.
+        if job.choice != self.choice {
+            return;
+        }
+        self.used_ms = Some(now_ms);
         let turn = job.turn;
         self.outbox.push_back(FromPhone::Answer { turn, text, cut });
         self.answered = Some(turn);
