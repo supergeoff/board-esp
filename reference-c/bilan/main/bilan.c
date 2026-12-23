@@ -153,7 +153,8 @@ static void measure(enum scene scene, bool radios, size_t *min_free)
     }
 }
 
-// Heap use only (allocated bytes), not static data or stacks. The PSRAM figure holds the frame buffers.
+// Heap use only (allocated bytes), task stacks included, not static data. The PSRAM figure holds
+// the frame buffers.
 static void print_memory(bool radios, size_t min_free)
 {
     multi_heap_info_t internal;

@@ -100,7 +100,7 @@ slint::slint! {
     }
 }
 
-/// Length of a window, in frames not counted, after a scene or a configuration change.
+/// Time not counted after a scene or a configuration change.
 const SETTLE: embassy_time::Duration = embassy_time::Duration::from_secs(1);
 /// Windows of five seconds per case.
 const WINDOWS: usize = 3;

@@ -79,7 +79,7 @@ Les deux langages utilisent un processeur à 240 MHz, une PSRAM à 80 MHz et un 
 | Mémoire interne occupée | Données statiques et code en RAM lus dans le fichier compilé, plus tas interne utilisé et piles, avant et après les radios |
 | Mémoire interne libre | Minimum observé. Le firmware Rust réserve deux régions fixes, alors qu'ESP-IDF donne au tas toute la mémoire restante |
 | PSRAM occupée | Tampons d'image et tas |
-| Taille | Image d'application, en deux compilations : écran seul, puis écran et radios. Les deux langages sont compilés pour la taille |
+| Taille | Image d'application, en deux compilations : écran seul, puis écran et radios. Les deux langages sont compilés pour la taille, sauf `esp-radio`, compilé pour la vitesse comme dans le firmware |
 
 **Protection de la carte.** Le firmware Rust range le réseau enregistré dans la partition `nvs`, dans un format que l'ESP-IDF ne connaît pas. Le programme C n'ouvre donc jamais cette partition : ni initialisation, ni effacement, ni calibration radio enregistrée. Il ne touche pas non plus à la partition `storage`. Il s'écrit seul dans `ota_0`, comme la référence C de la veille.
 

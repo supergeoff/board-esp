@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 2024, esp-hal 1.3.0, esp-radio 1.0.0-rc.0, trouble-host 0.8.0, Slint 1.19.1 ; ESP-IDF 6.1 en conteneur, bibliothèque Waveshare 3.0.0, LVGL 9.5.0, NimBLE.
 
-**Spec:** [Phase 18 : démo et bilan](../../phases/2026-12-22-demo-bilan-phase-18.md)
+**Spec:** [Phase 18 : démo et bilan](../phases/2026-12-22-demo-bilan-phase-18.md)
 
 ## Global Constraints
 
@@ -136,5 +136,5 @@ Cette tâche revient à la session principale.
 
 - [x] **Step 1: Écrire la section « Phase 18 » des Findings** : le tableau comparatif avec la médiane des trois fenêtres, les conditions, les écarts connus, la ligne « non mesurée » pour la consommation, ce que la comparaison ne couvre pas et une conclusion en quelques phrases.
 - [x] **Step 2: Déplacer ce plan** dans `docs/archive/`, cases cochées, puis lancer `scripts/check-private.sh`.
-- [ ] **Step 3: Faire relire la branche entière** par un agent Opus, puis demander séparément l'accord pour la fusion et pour le push.
+- [x] **Step 3: Faire relire la branche entière** par un agent Opus, puis demander séparément l'accord pour la fusion et pour le push.
 - [ ] **Step 4: Commenter puis fermer la carte Kaneo**, après la fusion.
