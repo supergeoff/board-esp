@@ -68,6 +68,10 @@ pub struct Badge {
     last_turn: Turn,
     /// The turn whose messages still count.
     turn: Option<Turn>,
+    /// The last turn sent, whose voice may still start, even after a failure.
+    sent: Option<Turn>,
+    /// The turn whose voice is being said, so that a button can cut it.
+    voice: Option<Turn>,
     linked: bool,
     opened_ms: u64,
     speech_ms: u64,
@@ -75,7 +79,6 @@ pub struct Badge {
     level: f32,
     cancelled_until_ms: u64,
     muted: bool,
-    speaking: bool,
     title: String,
     heard: String,
     text: String,
@@ -90,6 +93,8 @@ impl Badge {
             effects: VecDeque::new(),
             last_turn: 0,
             turn: None,
+            sent: None,
+            voice: None,
             linked: false,
             opened_ms: now_ms,
             speech_ms: now_ms,
@@ -97,7 +102,6 @@ impl Badge {
             level: 0.0,
             cancelled_until_ms: 0,
             muted: false,
-            speaking: false,
             title: String::from(NEW_CONVERSATION),
             heard: String::new(),
             text: String::new(),
@@ -107,9 +111,13 @@ impl Badge {
     }
 
     pub fn button(&mut self, now_ms: u64, button: Button) {
+        let was_listening = self.screen == Screen::Listening;
         self.tick(now_ms);
         match button {
             Button::Pwr if self.screen == Screen::Listening => self.close_mic(),
+            // This press was meant to close the microphone, which `tick` has just done.
+            Button::Pwr if was_listening => {}
+            Button::Pwr if self.screen == Screen::Pairing => self.cut_voice(),
             Button::Pwr => self.open_mic(now_ms),
             Button::Boot => self.boot(now_ms),
         }
@@ -122,10 +130,11 @@ impl Badge {
             FromPhone::Current { title, .. } => self.title = title,
             FromPhone::Understood(turn, heard) if self.awaits(turn) => self.heard = heard,
             FromPhone::Answer { turn, text, cut } if self.awaits(turn) => self.answer(text, cut),
-            FromPhone::Speaking(turn, on) if self.awaits(turn) => self.speaking = on && !self.muted,
+            FromPhone::Speaking(turn, true) if self.sent == Some(turn) => self.voice = Some(turn),
+            FromPhone::Speaking(turn, false) if self.voice == Some(turn) => self.voice = None,
             FromPhone::Approval(turn) if self.awaits(turn) => self.screen = Screen::Approval,
-            FromPhone::Failed(turn, failure) if self.turn == Some(turn) => self.fail(failure),
-            FromPhone::CallClosed => self.speaking = false,
+            FromPhone::Failed(turn, failure) if self.turn == Some(turn) => self.failed(failure),
+            FromPhone::CallClosed => self.voice = None,
             FromPhone::PairingCode(code) => self.pairing(code),
             _ => {}
         }
@@ -180,7 +189,7 @@ impl Badge {
             },
             cancelled: now_ms < self.cancelled_until_ms,
             muted: self.muted,
-            speaking: self.speaking,
+            speaking: self.voice.is_some(),
             pairing_code: self.pairing_code,
         }
     }
@@ -198,14 +207,12 @@ impl Badge {
     fn end_turn(&mut self) {
         self.turn = None;
         self.muted = false;
-        self.speaking = false;
         self.cancelled_until_ms = 0;
     }
 
     fn open_mic(&mut self, now_ms: u64) {
-        if let (true, Some(turn)) = (self.speaking, self.turn) {
-            self.send(ToPhone::Mute(turn));
-        }
+        self.cut_voice();
+        self.sent = None;
         self.end_turn();
         self.last_turn += 1;
         self.turn = Some(self.last_turn);
@@ -213,9 +220,7 @@ impl Badge {
         self.speech_ms = now_ms;
         self.spoken = false;
         self.level = 0.0;
-        self.heard.clear();
-        self.text.clear();
-        self.cut = false;
+        self.clear_exchange();
         self.screen = Screen::Listening;
         self.effects.push_back(Effect::Beep);
         self.send(ToPhone::Start(self.last_turn));
@@ -225,6 +230,7 @@ impl Badge {
         match self.turn {
             Some(turn) if self.spoken => {
                 self.send(ToPhone::Send(turn));
+                self.sent = Some(turn);
                 self.screen = Screen::Working;
             }
             _ => {
@@ -238,37 +244,53 @@ impl Badge {
         if let Some(turn) = self.turn {
             self.send(ToPhone::Discard(turn));
         }
+        self.sent = None;
         self.end_turn();
     }
 
     fn boot(&mut self, now_ms: u64) {
         match self.screen {
-            Screen::Pairing => {}
+            Screen::Pairing => self.cut_voice(),
             Screen::Listening => {
                 self.discard();
                 self.cancelled_until_ms = now_ms.saturating_add(CANCELLED_NOTE_MS);
                 self.screen = Screen::Home;
             }
+            _ if self.voice.is_some() => self.mute(),
             Screen::Working if self.muted => {}
             Screen::Working => self.mute(),
-            _ if self.speaking => self.mute(),
             _ => self.new_conversation(),
         }
     }
 
-    fn mute(&mut self) {
-        if let Some(turn) = self.turn {
+    fn cut_voice(&mut self) {
+        if let Some(turn) = self.voice.take() {
             self.send(ToPhone::Mute(turn));
         }
-        self.muted = true;
-        self.speaking = false;
+    }
+
+    /// Cuts the voice being said, or else mutes the awaited one ahead of time.
+    fn mute(&mut self) {
+        if let Some(turn) = self.voice.take().or(self.turn) {
+            self.send(ToPhone::Mute(turn));
+        }
+        self.sent = None;
+        self.muted = self.turn.is_some();
     }
 
     fn new_conversation(&mut self) {
+        self.sent = None;
         self.end_turn();
         self.title = String::from(NEW_CONVERSATION);
+        self.clear_exchange();
         self.screen = Screen::Home;
         self.send(ToPhone::NewConversation);
+    }
+
+    fn clear_exchange(&mut self) {
+        self.heard.clear();
+        self.text.clear();
+        self.cut = false;
     }
 
     fn answer(&mut self, text: String, cut: bool) {
@@ -282,6 +304,14 @@ impl Badge {
         self.screen = Screen::Failure(failure);
     }
 
+    /// The phone gave up. An open microphone closes first.
+    fn failed(&mut self, failure: Failure) {
+        if self.screen == Screen::Listening {
+            self.discard();
+        }
+        self.fail(failure);
+    }
+
     /// Losing the link ends the call. A link that was never there waits for the timeout in `tick`.
     fn link(&mut self, linked: bool) {
         let lost = self.linked && !linked;
@@ -289,13 +319,10 @@ impl Badge {
         if !lost {
             return;
         }
-        self.speaking = false;
         match self.screen {
-            Screen::Listening => {
-                self.discard();
-                self.fail(Failure::LinkLost);
+            Screen::Listening | Screen::Working | Screen::Approval => {
+                self.failed(Failure::LinkLost)
             }
-            Screen::Working | Screen::Approval => self.fail(Failure::LinkLost),
             _ => {}
         }
     }
@@ -478,6 +505,7 @@ mod tests {
         assert_eq!(silent.screen(), Screen::Listening);
         silent.tick(SILENCE_MS);
         assert_eq!(drain(&mut silent), [Effect::Phone(ToPhone::Discard(1))]);
+        assert_eq!(silent.screen(), Screen::Home);
 
         let mut spoken = linked();
         spoken.button(0, Button::Pwr);
@@ -506,6 +534,13 @@ mod tests {
         badge.tick(30_000);
         assert_eq!(drain(&mut badge), []);
         assert_eq!(badge.screen(), Screen::Failure(Failure::PhoneMissing));
+
+        let mut listening = Badge::new(0);
+        listening.button(0, Button::Pwr);
+        drain(&mut listening);
+        listening.tick(PHONE_TIMEOUT_MS);
+        assert_eq!(listening.screen(), Screen::Failure(Failure::PhoneMissing));
+        assert_eq!(drain(&mut listening), [Effect::Phone(ToPhone::Discard(1))]);
     }
 
     #[test]
@@ -547,21 +582,175 @@ mod tests {
         assert_eq!(badge.view(700).heard, "neuf");
     }
 
+    fn speak(badge: &mut Badge) {
+        badge.phone(300, FromPhone::Speaking(1, true));
+    }
+
+    fn model_failed(badge: &mut Badge) {
+        badge.phone(400, FromPhone::Failed(1, Failure::ModelFailed));
+    }
+
+    /// Take 1 whose voice goes on after its failure.
+    fn speaking_after_failure(speaking_first: bool) -> Badge {
+        let mut badge = working();
+        if speaking_first {
+            speak(&mut badge);
+            model_failed(&mut badge);
+        } else {
+            model_failed(&mut badge);
+            speak(&mut badge);
+        }
+        drain(&mut badge);
+        badge
+    }
+
+    #[test]
+    fn pwr_cuts_a_voice_that_outlives_the_failure() {
+        for speaking_first in [true, false] {
+            let mut badge = speaking_after_failure(speaking_first);
+            badge.button(500, Button::Pwr);
+            let start = Effect::Phone(ToPhone::Start(2));
+            assert_eq!(drain(&mut badge), [mute(), Effect::Beep, start]);
+        }
+    }
+
+    #[test]
+    fn boot_cuts_a_voice_that_outlives_the_failure() {
+        for speaking_first in [true, false] {
+            let mut badge = speaking_after_failure(speaking_first);
+            let screen = badge.screen();
+            badge.button(500, Button::Boot);
+            assert_eq!(drain(&mut badge), [mute()]);
+            assert_eq!(badge.screen(), screen);
+            badge.button(600, Button::Boot);
+            let new = Effect::Phone(ToPhone::NewConversation);
+            assert_eq!(drain(&mut badge), [new]);
+        }
+    }
+
+    #[test]
+    fn a_lost_link_does_not_forget_the_voice() {
+        let mut badge = answered();
+        speak(&mut badge);
+        badge.phone(400, FromPhone::Link(false));
+        badge.phone(500, FromPhone::Link(true));
+        badge.button(600, Button::Boot);
+        assert_eq!(drain(&mut badge), [mute()]);
+    }
+
+    #[test]
+    fn a_voice_that_ended_is_not_cut() {
+        for end in [FromPhone::Speaking(1, false), FromPhone::CallClosed] {
+            let mut badge = answered();
+            speak(&mut badge);
+            badge.phone(400, end);
+            badge.button(500, Button::Boot);
+            let new = Effect::Phone(ToPhone::NewConversation);
+            assert_eq!(drain(&mut badge), [new]);
+        }
+    }
+
+    #[test]
+    fn pwr_does_nothing_while_pairing_but_cuts_the_voice() {
+        for button in [Button::Pwr, Button::Boot] {
+            let mut badge = answered();
+            speak(&mut badge);
+            badge.phone(400, FromPhone::PairingCode(Some(482_915)));
+            badge.button(500, button);
+            assert_eq!(drain(&mut badge), [mute()]);
+            badge.button(600, button);
+            assert_eq!(drain(&mut badge), []);
+            assert_eq!(badge.screen(), Screen::Pairing);
+        }
+    }
+
+    #[test]
+    fn a_failure_while_listening_drops_the_take() {
+        let mut badge = linked();
+        badge.button(0, Button::Pwr);
+        drain(&mut badge);
+        badge.phone(100, FromPhone::Failed(1, Failure::VoiceUnavailable));
+        assert_eq!(drain(&mut badge), [Effect::Phone(ToPhone::Discard(1))]);
+        assert_eq!(badge.screen(), Screen::Failure(Failure::VoiceUnavailable));
+    }
+
+    #[test]
+    fn a_new_conversation_shows_nothing_of_the_old_one() {
+        let mut badge = working();
+        badge.phone(300, FromPhone::Understood(1, String::from("Une question")));
+        let text = String::from("Oui.");
+        let (turn, cut) = (1, true);
+        badge.phone(400, FromPhone::Answer { turn, text, cut });
+        badge.button(500, Button::Boot);
+        let view = badge.view(500);
+        assert_eq!((view.heard, view.text, view.cut), ("", "", false));
+    }
+
+    #[test]
+    fn pwr_on_a_mic_that_just_closed_does_not_reopen_it() {
+        let mut badge = linked();
+        badge.button(0, Button::Pwr);
+        badge.level(5_000, 0.5);
+        drain(&mut badge);
+        badge.button(5_000 + SILENCE_MS, Button::Pwr);
+        assert_eq!(drain(&mut badge), [Effect::Phone(ToPhone::Send(1))]);
+        assert_eq!(badge.screen(), Screen::Working);
+    }
+
+    #[test]
+    fn a_link_lost_while_listening_or_waiting_for_approval() {
+        let mut listening = linked();
+        listening.button(0, Button::Pwr);
+        drain(&mut listening);
+        listening.phone(100, FromPhone::Link(false));
+        assert_eq!(listening.screen(), Screen::Failure(Failure::LinkLost));
+        assert_eq!(drain(&mut listening), [Effect::Phone(ToPhone::Discard(1))]);
+
+        let mut approval = working();
+        approval.phone(300, FromPhone::Approval(1));
+        approval.phone(400, FromPhone::Link(false));
+        assert_eq!(approval.screen(), Screen::Failure(Failure::LinkLost));
+    }
+
     #[test]
     fn buttons_in_the_same_millisecond() {
-        for sequence in 0..16 {
+        for (speech, sequence) in (0..16).flat_map(|s| [(false, s), (true, s)]) {
+            let case = std::format!("{sequence:04b}, speech {speech}");
             let mut badge = linked();
-            for press in 0..4 {
-                let boot = sequence & (1 << press) != 0;
-                badge.button(0, if boot { Button::Boot } else { Button::Pwr });
+            let press = |badge: &mut Badge, button| {
+                badge.button(0, button);
+                if speech {
+                    badge.level(0, 0.5);
+                }
+            };
+            for n in 0..4 {
+                let boot = sequence & (1 << n) != 0;
+                press(&mut badge, if boot { Button::Boot } else { Button::Pwr });
             }
-            let sent = |effect: &Effect| matches!(effect, Effect::Phone(ToPhone::Send(_)));
-            assert!(!drain(&mut badge).iter().any(sent), "{sequence:04b}");
-            badge.button(0, Button::Pwr);
+            press(&mut badge, Button::Pwr);
             if badge.screen() != Screen::Listening {
-                badge.button(0, Button::Pwr);
+                press(&mut badge, Button::Pwr);
             }
-            assert_eq!(badge.screen(), Screen::Listening, "{sequence:04b}");
+            assert_eq!(badge.screen(), Screen::Listening, "{case}");
+            press(&mut badge, Button::Pwr);
+
+            let mut open = None;
+            for effect in drain(&mut badge) {
+                match effect {
+                    Effect::Phone(ToPhone::Start(turn)) => {
+                        assert_eq!(open.replace(turn), None, "{case}");
+                    }
+                    Effect::Phone(ToPhone::Send(turn)) => {
+                        assert!(speech, "{case}");
+                        assert_eq!(open.take(), Some(turn), "{case}");
+                    }
+                    Effect::Phone(ToPhone::Discard(turn)) => {
+                        assert_eq!(open.take(), Some(turn), "{case}");
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(open, None, "{case}");
         }
     }
 }
