@@ -133,11 +133,11 @@ Texte JSON sur `ws://127.0.0.1:8766/badge`. Les noms suivent `model/src/badge/me
 
 **Interfaces, Produces:** `sealed interface ToPhone` et `sealed interface FromPhone`, mêmes variantes que `messages.rs`, plus `Hello` et `Output` ; `fun decode(text: String): ToPhone?` (null si invalide) ; `fun encode(message: FromPhone): String`.
 
-- [ ] **Step 1:** `git init`, installer le JDK 17 par `mise.toml` du projet et créer le wrapper Gradle. Rien n'est installé hors de mise et du projet. Choisir la dernière version stable d'OkHttp 5 et de kotlinx-serialization qui compile avec Kotlin 2.2.21.
-- [ ] **Step 2:** écrire les tests des messages : chaque variante, champ manquant, type inconnu, numéro négatif, texte de plus de 64 Ko refusé.
-- [ ] **Step 3:** les voir échouer, écrire `Messages.kt`, les voir passer.
-- [ ] **Step 4:** écrire le test des imports interdits dans `relay`, et le voir échouer sur un import ajouté puis retiré.
-- [ ] **Step 5:** `./gradlew check`. Commit `Start the relay with the badge messages`.
+- [x] **Step 1:** `git init`, installer le JDK 17 par `mise.toml` du projet et créer le wrapper Gradle. Rien n'est installé hors de mise et du projet. Choisir la dernière version stable d'OkHttp 5 et de kotlinx-serialization qui compile avec Kotlin 2.2.21.
+- [x] **Step 2:** écrire les tests des messages : chaque variante, champ manquant, type inconnu, numéro négatif, texte de plus de 64 Ko refusé.
+- [x] **Step 3:** les voir échouer, écrire `Messages.kt`, les voir passer.
+- [x] **Step 4:** écrire le test des imports interdits dans `relay`, et le voir échouer sur un import ajouté puis retiré.
+- [x] **Step 5:** `./gradlew check`. Commit `Start the relay with the badge messages`.
 
 ### Task 2: Session du compte
 
@@ -145,11 +145,11 @@ Texte JSON sur `ws://127.0.0.1:8766/badge`. Les noms suivent `model/src/badge/me
 
 **Interfaces, Produces:** `class Session(store: SessionStore, http, clock)` avec `suspend fun token(minValid: Duration): String` et `class SessionExpired : Exception` ; `interface SessionStore { fun load(): Stored?; fun save(value: Stored); fun clear() }` ; `class SignIn` qui rend l'adresse à ouvrir, puis attend le retour local.
 
-- [ ] **Step 1:** écrire les tests contre MockWebServer : PKCE correct, `state` différent refusé, retour attendu 10 minutes au plus, aucun en-tête de navigateur envoyé.
-- [ ] **Step 2:** écrire les tests du renouvellement : `request_id` enregistré avant l'envoi ; après un arrêt, le même couple jeton et `request_id` repart ; deux demandes simultanées ne font qu'un renouvellement ; un 401 efface la session et lève `SessionExpired` ; une panne réseau la garde.
-- [ ] **Step 3:** écrire le code, voir passer les tests.
-- [ ] **Step 4:** écrire `Files.kt` : écriture dans un fichier temporaire en 0600 puis renommage, et verrou qui refuse un second relais, car deux relais révoqueraient la session. Tester les droits et le verrou.
-- [ ] **Step 5:** `connexion <adresse>` exige HTTPS (sauf `127.0.0.1`), ouvre le navigateur et affiche le nom du compte. `etat` affiche le nom, l'expiration et la version du serveur, jamais un jeton, et signale sans bloquer un serveur plus récent que 0.14.2. `deconnexion` révoque aussi la session sur le serveur par `DELETE /api/v1/auths/sessions/{id}`. Commit `Sign in to Open WebUI and keep the session`.
+- [x] **Step 1:** écrire les tests contre MockWebServer : PKCE correct, `state` différent refusé, retour attendu 10 minutes au plus, aucun en-tête de navigateur envoyé.
+- [x] **Step 2:** écrire les tests du renouvellement : `request_id` enregistré avant l'envoi ; après un arrêt, le même couple jeton et `request_id` repart ; deux demandes simultanées ne font qu'un renouvellement ; un 401 efface la session et lève `SessionExpired` ; une panne réseau la garde.
+- [x] **Step 3:** écrire le code, voir passer les tests.
+- [x] **Step 4:** écrire `Files.kt` : écriture dans un fichier temporaire en 0600 puis renommage, et verrou qui refuse un second relais, car deux relais révoqueraient la session. Tester les droits et le verrou.
+- [x] **Step 5:** `connexion <adresse>` exige HTTPS (sauf `127.0.0.1`), ouvre le navigateur et affiche le nom du compte. `etat` affiche le nom, l'expiration et la version du serveur, jamais un jeton, et signale sans bloquer un serveur plus récent que 0.14.2. `deconnexion` révoque aussi la session sur le serveur par `DELETE /api/v1/auths/sessions/{id}`. Commit `Sign in to Open WebUI and keep the session`.
 
 ### Task 3: Appel Realtime et premier essai réel
 
@@ -157,13 +157,13 @@ Texte JSON sur `ws://127.0.0.1:8766/badge`. Les noms suivent `model/src/badge/me
 
 **Interfaces, Consumes:** `Session.token`. **Produces:** `class Bridge` (`suspend fun open(auth: Auth): Ready`, `events: Flow<JsonObject>`, `fun send(command: Command)`, `suspend fun close()`) ; `Command` scellé, un cas par commande autorisée ; `class Call` avec `fun startTake()`, `fun audio(pcm16k: ByteArray)`, `suspend fun endTake(): Take`, `fun respond(take)`, `suspend fun discard()`, `suspend fun close()` et `events: Flow<CallEvent>` (réponse commencée, texte dit, son, fin, fonction demandée, appel fermé). `Take` est `Understood(text, lastItemId, itemIds)`, `NotUnderstood` ou `Unavailable`.
 
-- [ ] **Step 1:** écrire les tests de `Pcm` : durée conservée, sinus de 1 kHz intact, continuité entre deux blocs.
-- [ ] **Step 2:** écrire un faux serveur Realtime de test, qui refuse toute commande que `CallProtocol.command` refuserait. Il sert aux tâches 3 à 9, donc il est dans les `testFixtures` de `relay`, que `mac` peut lire. Il ferme aussi l'appel si une réponse est demandée pendant qu'une autre est active.
-- [ ] **Step 3:** écrire les tests de l'appel : voix gardée avant `bridge.ready` ; règles 1, 2, 3, 11 et 14 ; dernier morceau détecté après `send` ; phrase courte pendant une ouverture lente ; transcriptions dans le désordre ; `bridge.ping` toutes les 10 secondes et fermeture après 45 secondes sans réponse ; trois essais en 6 secondes si l'appel est refusé.
-- [ ] **Step 4:** écrire le code, voir passer les tests.
-- [ ] **Step 5:** écrire `essai <fichier.wav>…` : il ouvre un appel sans conversation, envoie chaque fichier comme une prise, et affiche les types d'événements, les délais et la transcription à l'écran, sans rien écrire dans le compte. À une demande de fonction, il répond `bridge.result` avec `cancelled`. Il signale toute réponse arrivée sans demande.
-- [ ] **Step 6:** commit `Run a Realtime call`.
-- [ ] **Step 7 (agent principal, avec supergeoff) :** supergeoff lance `connexion` et approuve dans son navigateur. L'agent produit deux phrases avec la commande `say` de macOS, dont une coupée par une pause de 3 secondes, puis lance `essai`. **Attendu :** l'appel s'ouvre, chaque phrase donne une seule réponse, et la phrase coupée est réunie. Si la connexion ou la réunion échoue, le plan s'arrête ici et le design prévoit le repli.
+- [x] **Step 1:** écrire les tests de `Pcm` : durée conservée, sinus de 1 kHz intact, continuité entre deux blocs.
+- [x] **Step 2:** écrire un faux serveur Realtime de test, qui refuse toute commande que `CallProtocol.command` refuserait. Il sert aux tâches 3 à 9, donc il est dans les `testFixtures` de `relay`, que `mac` peut lire. Il ferme aussi l'appel si une réponse est demandée pendant qu'une autre est active.
+- [x] **Step 3:** écrire les tests de l'appel : voix gardée avant `bridge.ready` ; règles 1, 2, 3, 11 et 14 ; dernier morceau détecté après `send` ; phrase courte pendant une ouverture lente ; transcriptions dans le désordre ; `bridge.ping` toutes les 10 secondes et fermeture après 45 secondes sans réponse ; trois essais en 6 secondes si l'appel est refusé.
+- [x] **Step 4:** écrire le code, voir passer les tests.
+- [x] **Step 5:** écrire `essai <fichier.wav>…` : il ouvre un appel sans conversation, envoie chaque fichier comme une prise, et affiche les types d'événements, les délais et la transcription à l'écran, sans rien écrire dans le compte. À une demande de fonction, il répond `bridge.result` avec `cancelled`. Il signale toute réponse arrivée sans demande.
+- [x] **Step 6:** commit `Run a Realtime call`.
+- [x] **Step 7 (agent principal, avec supergeoff) :** supergeoff lance `connexion` et approuve dans son navigateur. L'agent produit deux phrases avec la commande `say` de macOS, dont une coupée par une pause de 3 secondes, puis lance `essai`. **Attendu :** l'appel s'ouvre, chaque phrase donne une seule réponse, et la phrase coupée est réunie. Si la connexion ou la réunion échoue, le plan s'arrête ici et le design prévoit le repli.
 
 ### Task 4: Conversations et demandes au modèle
 
@@ -171,12 +171,12 @@ Texte JSON sur `ws://127.0.0.1:8766/badge`. Les noms suivent `model/src/badge/me
 
 **Interfaces, Consumes:** `Session.token`. **Produces:** `class WebUi` avec `config()`, `models()`, `settings()`, `recent(limit = 10)`, `chat(id)`, `create(…)`, `addMessage(…)`, `saveVoice(…)`, `ask(…): Asked`, `cancel(chatId)`, `title(…)` ; `enum AnswerState { Working, Approval, Completed, Failed, Cancelled }` ; `fun branch(chat)`, `fun answerState(message)`, `fun visibleText(message)`, `fun voiceContext(branch)`.
 
-- [ ] **Step 1:** écrire les tests de `History` à partir de messages construits pour l'essai : chaque branche de `getBridgeTurnState`, plus `Cancelled` pour un message terminé avec un élément `incomplete`, texte visible sans les blocs `<details>`, extrait borné à 100 messages, 32 000 caractères par message et 64 000 en tout, mêmes étiquettes que `Chat.svelte`.
-- [ ] **Step 2:** écrire les tests de `ask` : le corps envoyé contient les champs de `sendMessageSocket` pour un seul modèle. Outils, filtres, skills et fonctions viennent des réglages par défaut du modèle et du compte, comme dans `setDefaults`. `features.voice` vaut `true`. Une conversation existante garde son modèle et sa machine. `recent` demande aussi les conversations épinglées et rangées dans un dossier.
-- [ ] **Step 3:** écrire les tests d'écriture : seul le nouveau message est envoyé, avec `meta.voice` aux mêmes champs que la page. Une question suit le message courant. Une réponse de la voix seule suit sa question, après les réponses déjà présentes, et porte le modèle vocal dans `model` et `modelName` ; `currentId` relu avant chaque ajout, pour suivre un message écrit entre-temps dans la PWA.
-- [ ] **Step 4:** écrire le code. Suivi par lecture de la conversation toutes les 700 ms, puis toutes les 2 secondes après 30 secondes. Une panne réseau passagère ne fait pas échouer le travail avant 30 secondes.
-- [ ] **Step 5:** titre et étiquettes d'une conversation créée par la voix, comme `generateVoiceChatMetadata`, seulement si le titre n'a pas changé. La conversation naît avec « New Chat », et le badge reçoit d'abord le début de la question. Un échec du titre ne touche pas l'échange.
-- [ ] **Step 6:** `./gradlew check`. Commit `Read and write Open WebUI chats`.
+- [x] **Step 1:** écrire les tests de `History` à partir de messages construits pour l'essai : chaque branche de `getBridgeTurnState`, plus `Cancelled` pour un message terminé avec un élément `incomplete`, texte visible sans les blocs `<details>`, extrait borné à 100 messages, 32 000 caractères par message et 64 000 en tout, mêmes étiquettes que `Chat.svelte`.
+- [x] **Step 2:** écrire les tests de `ask` : le corps envoyé contient les champs de `sendMessageSocket` pour un seul modèle. Outils, filtres, skills et fonctions viennent des réglages par défaut du modèle et du compte, comme dans `setDefaults`. `features.voice` vaut `true`. Une conversation existante garde son modèle et sa machine. `recent` demande aussi les conversations épinglées et rangées dans un dossier.
+- [x] **Step 3:** écrire les tests d'écriture : seul le nouveau message est envoyé, avec `meta.voice` aux mêmes champs que la page. Une question suit le message courant. Une réponse de la voix seule suit sa question, après les réponses déjà présentes, et porte le modèle vocal dans `model` et `modelName` ; `currentId` relu avant chaque ajout, pour suivre un message écrit entre-temps dans la PWA.
+- [x] **Step 4:** écrire le code. Suivi par lecture de la conversation toutes les 700 ms, puis toutes les 2 secondes après 30 secondes. Une panne réseau passagère ne fait pas échouer le travail avant 30 secondes.
+- [x] **Step 5:** titre et étiquettes d'une conversation créée par la voix, comme `generateVoiceChatMetadata`, seulement si le titre n'a pas changé. La conversation naît avec « New Chat », et le badge reçoit d'abord le début de la question. Un échec du titre ne touche pas l'échange.
+- [x] **Step 6:** `./gradlew check`. Commit `Read and write Open WebUI chats`.
 
 ### Task 5: L'appel complet
 
@@ -184,10 +184,10 @@ Texte JSON sur `ws://127.0.0.1:8766/badge`. Les noms suivent `model/src/badge/me
 
 **Interfaces, Consumes:** `Bridge`, `WebUi`. **Produces:** `class Conversation(…)`, qui relie un `Call` à une conversation : `suspend fun take(take: Take.Understood): Flow<TurnEvent>` (`Current`, `Spoken`, `Working`, `Approval`, `Answer`, `Failed`), `fun mute()`, `fun interrupt()`, `suspend fun close()` ; `interface Speaker { fun play(pcm24k: ByteArray); fun stop(); fun playedSamples(): Long; val idle: Flow<Unit> }`.
 
-- [ ] **Step 1:** écrire les tests de la délégation, d'après `realtime.ts` : `generate_chat_completion` soumet le texte réuni de la prise, et non les arguments de la voix ; un second appel de fonction pour la même prise reçoit `cancelled` ; `bridge.result` puis `bridge.respond` ; `play_animation` reçoit `unavailable`.
-- [ ] **Step 2:** écrire un test par règle : 5, 11, 12, 14, 15 et 16. Pour la 12, jouer la suite exacte `mute`, `start`. Pour la 15, couvrir un travail arrêté pendant un outil.
-- [ ] **Step 3:** écrire le code. La réponse de la voix seule devient un message de l'assistant. Les paroles d'une réponse déléguée sont fusionnées dans `meta.voice` du message du modèle.
-- [ ] **Step 4:** `./gradlew check`. Commit `Hand spoken requests to the chat model`.
+- [x] **Step 1:** écrire les tests de la délégation, d'après `realtime.ts` : `generate_chat_completion` soumet le texte réuni de la prise, et non les arguments de la voix ; un second appel de fonction pour la même prise reçoit `cancelled` ; `bridge.result` puis `bridge.respond` ; `play_animation` reçoit `unavailable`.
+- [x] **Step 2:** écrire un test par règle : 5, 11, 12, 14, 15 et 16. Pour la 12, jouer la suite exacte `mute`, `start`. Pour la 15, couvrir un travail arrêté pendant un outil.
+- [x] **Step 3:** écrire le code. La réponse de la voix seule devient un message de l'assistant. Les paroles d'une réponse déléguée sont fusionnées dans `meta.voice` du message du modèle.
+- [x] **Step 4:** `./gradlew check`. Commit `Hand spoken requests to the chat model`.
 
 ### Task 6: Le téléphone
 
@@ -195,11 +195,11 @@ Texte JSON sur `ws://127.0.0.1:8766/badge`. Les noms suivent `model/src/badge/me
 
 **Interfaces, Consumes:** `Conversation`, `WebUi`, `ToPhone`, `FromPhone`. **Produces:** `class Phone(…)` avec `fun connected(session: String)`, `fun receive(message: ToPhone)`, `fun audio(turn: Int, pcm16k: ByteArray)`, `val messages: Flow<FromPhone>`, `fun lost()`.
 
-- [ ] **Step 1:** écrire un test par règle : 4, 6 à 10, 13, 17 et 18, avec le faux serveur et une horloge simulée. Reprendre les cas des tests de `phone.rs` et de `runtime/tests.rs`.
-- [ ] **Step 2:** écrire les tests des pannes : réseau absent, appel refusé, session expirée, échec du modèle, approbation, travail venu d'une autre page.
-- [ ] **Step 3:** écrire le code. Un seul fil d'exécution (acteur à coroutine) possède l'état.
-- [ ] **Step 4:** textes envoyés au badge : mêmes limites que le téléphone fictif, coupe entre deux mots, dates « Aujourd'hui », « Hier », « Il y a 2 jours », « La semaine dernière », « Il y a 2 semaines », comme dans la maquette, à l'heure locale.
-- [ ] **Step 5:** `./gradlew check`. Commit `Lead the conversation for the badge`.
+- [x] **Step 1:** écrire un test par règle : 4, 6 à 10, 13, 17 et 18, avec le faux serveur et une horloge simulée. Reprendre les cas des tests de `phone.rs` et de `runtime/tests.rs`.
+- [x] **Step 2:** écrire les tests des pannes : réseau absent, appel refusé, session expirée, échec du modèle, approbation, travail venu d'une autre page.
+- [x] **Step 3:** écrire le code. Un seul fil d'exécution (acteur à coroutine) possède l'état.
+- [x] **Step 4:** textes envoyés au badge : mêmes limites que le téléphone fictif, coupe entre deux mots, dates « Aujourd'hui », « Hier », « Il y a 2 jours », « La semaine dernière », « Il y a 2 semaines », comme dans la maquette, à l'heure locale.
+- [x] **Step 5:** `./gradlew check`. Commit `Lead the conversation for the badge`.
 
 ### Task 7: Programme du Mac
 
@@ -207,11 +207,11 @@ Texte JSON sur `ws://127.0.0.1:8766/badge`. Les noms suivent `model/src/badge/me
 
 **Interfaces, Consumes:** `Phone`, `Speaker`.
 
-- [ ] **Step 1:** écrire les tests du serveur : écoute sur `127.0.0.1` seulement ; `Origin` autre que `http://127.0.0.1:8765` refusé, absence d'`Origin` et `Host` inattendu compris ; une seule page à la fois, la nouvelle remplace l'ancienne avec le code 4002 ; message trop long ou binaire trop court refusé ; reprise par la règle 9.
-- [ ] **Step 2:** écrire le code, voir passer les tests.
-- [ ] **Step 3:** écrire `Speaker` avec `javax.sound.sampled` sur la sortie par défaut du Mac, avec un tampon de 100 ms au plus. La position vient de la ligne audio, pour que la part entendue soit juste. Un périphérique absent donne `can_replay` à `false`, sans arrêter le relais.
-- [ ] **Step 4:** réglages dans `reglages.json` : modèle des nouvelles conversations et durée d'inactivité. Sans réglage, prendre le modèle par défaut du compte, puis celui du serveur, puis le premier de la liste, en écartant un modèle absent de `/api/models`.
-- [ ] **Step 5:** écrire le README : installation, `connexion`, `relais`, où sont les fichiers, comment tout effacer. Commit `Run the relay on the Mac`.
+- [x] **Step 1:** écrire les tests du serveur : écoute sur `127.0.0.1` seulement ; `Origin` autre que `http://127.0.0.1:8765` refusé, absence d'`Origin` et `Host` inattendu compris ; une seule page à la fois, la nouvelle remplace l'ancienne avec le code 4002 ; message trop long ou binaire trop court refusé ; reprise par la règle 9.
+- [x] **Step 2:** écrire le code, voir passer les tests.
+- [x] **Step 3:** écrire `Speaker` avec `javax.sound.sampled` sur la sortie par défaut du Mac, avec un tampon de 100 ms au plus. La position vient de la ligne audio, pour que la part entendue soit juste. Un périphérique absent donne `can_replay` à `false`, sans arrêter le relais.
+- [x] **Step 4:** réglages dans `reglages.json` : modèle des nouvelles conversations et durée d'inactivité. Sans réglage, prendre le modèle par défaut du compte, puis celui du serveur, puis le premier de la liste, en écartant un modèle absent de `/api/models`.
+- [x] **Step 5:** écrire le README : installation, `connexion`, `relais`, où sont les fichiers, comment tout effacer. Commit `Run the relay on the Mac`.
 
 ### Task 8: La page reliée au relais
 
@@ -219,26 +219,26 @@ Texte JSON sur `ws://127.0.0.1:8766/badge`. Les noms suivent `model/src/badge/me
 
 **Interfaces, Produces:** `struct RelayPhone` qui implémente `Phone` ; fonctions `badge_phone(relay: bool)`, `badge_relay_link(open: bool)`, `badge_relay_receive(text: &str) -> bool`, `badge_relay_take() -> Option<String>`.
 
-- [ ] **Step 1:** écrire les tests de `RelayPhone` : chaque message dans les deux sens, texte invalide ignoré, et hors liaison : un `start` remplace tout `start` ou `send` en attente, un `send` n'est gardé qu'avec son `start`, un `discard` retire les deux.
-- [ ] **Step 2:** écrire le code. Changer de téléphone recrée le badge, pour ne mélanger ni conversations ni numéros de tour, puis lui rend la batterie, l'USB et la sortie du son.
-- [ ] **Step 3:** voix : contexte audio à 16 kHz pour le micro, blocs binaires, 30 secondes gardées au plus tant que la liaison n'est pas prête. À la fermeture du micro, le worklet rend le bloc entamé et confirme, et `send` ne part qu'ensuite, pour ne pas perdre la fin de la phrase. Au retour de la liaison, l'ordre est `start`, voix gardée, puis `send`. Un `discard` vide la voix gardée.
-- [ ] **Step 4:** page : le choix « Relais du Mac » devient actif. Il masque la liste des pannes, demande le micro, et indique « Relais non lancé » avec la commande à taper si la liaison échoue. Nouvel essai toutes les 2 secondes, sauf après 4001 et 4002 : la page dit alors pourquoi et propose « Reprendre ici ». Ouverte par une autre adresse que `127.0.0.1:8765`, elle le signale au lieu d'annoncer un relais absent. La phrase sur le micro dit que la voix part vers Open WebUI avec le relais. La CSP autorise seulement `ws://127.0.0.1:8766` en plus. Ne pas toucher à `index.html`.
-- [ ] **Step 5:** la démonstration utilise `capture-worklet.js` : son comportement ne change pas. Lancer les trois suites, `fmt`, clippy et `web.sh --build`. Commit `Connect the badge page to the relay`.
+- [x] **Step 1:** écrire les tests de `RelayPhone` : chaque message dans les deux sens, texte invalide ignoré, et hors liaison : un `start` remplace tout `start` ou `send` en attente, un `send` n'est gardé qu'avec son `start`, un `discard` retire les deux.
+- [x] **Step 2:** écrire le code. Changer de téléphone recrée le badge, pour ne mélanger ni conversations ni numéros de tour, puis lui rend la batterie, l'USB et la sortie du son.
+- [x] **Step 3:** voix : contexte audio à 16 kHz pour le micro, blocs binaires, 30 secondes gardées au plus tant que la liaison n'est pas prête. À la fermeture du micro, le worklet rend le bloc entamé et confirme, et `send` ne part qu'ensuite, pour ne pas perdre la fin de la phrase. Au retour de la liaison, l'ordre est `start`, voix gardée, puis `send`. Un `discard` vide la voix gardée.
+- [x] **Step 4:** page : le choix « Relais du Mac » devient actif. Il masque la liste des pannes, demande le micro, et indique « Relais non lancé » avec la commande à taper si la liaison échoue. Nouvel essai toutes les 2 secondes, sauf après 4001 et 4002 : la page dit alors pourquoi et propose « Reprendre ici ». Ouverte par une autre adresse que `127.0.0.1:8765`, elle le signale au lieu d'annoncer un relais absent. La phrase sur le micro dit que la voix part vers Open WebUI avec le relais. La CSP autorise seulement `ws://127.0.0.1:8766` en plus. Ne pas toucher à `index.html`.
+- [x] **Step 5:** la démonstration utilise `capture-worklet.js` : son comportement ne change pas. Lancer les trois suites, `fmt`, clippy et `web.sh --build`. Commit `Connect the badge page to the relay`.
 
 ### Task 9: Essai de bout en bout sans compte
 
 **Files:** Create: `mac/src/test/…/EndToEndTest.kt`. Le script Chrome reste hors des dépôts.
 
-- [ ] **Step 1:** lancer le vrai programme du Mac contre le faux Open WebUI et un `Speaker` muet, puis jouer par la liaison locale : deux questions enchaînées, une pause, BOOT pendant l'écoute, PWR pendant la voix, changement de conversation, liaison coupée 5 puis 15 secondes, appel de 14 minutes en temps simulé.
-- [ ] **Step 2:** ouvrir la page dans Chrome sans interface, muet, avec un micro factice qui lit un fichier de voix, reliée à ce faux serveur. La page vient du serveur déjà ouvert sur le port 8765, et le port 8766 doit être libre. **Attendu :** écran Réponse, console vide, aucun message perdu.
-- [ ] **Step 3:** passer `quality-gates` sur les deux dossiers, `scripts/check-private.sh` sur la page et une recherche équivalente sur le relais, puis la relecture finale des deux branches. Commit des corrections.
+- [x] **Step 1:** lancer le vrai programme du Mac contre le faux Open WebUI et un `Speaker` muet, puis jouer par la liaison locale : deux questions enchaînées, une pause, BOOT pendant l'écoute, PWR pendant la voix, changement de conversation, liaison coupée 5 puis 15 secondes, appel de 14 minutes en temps simulé.
+- [x] **Step 2:** ouvrir la page dans Chrome sans interface, muet, avec un micro factice qui lit un fichier de voix, reliée à ce faux serveur. La page vient du serveur déjà ouvert sur le port 8765, et le port 8766 doit être libre. **Attendu :** écran Réponse, console vide, aucun message perdu.
+- [x] **Step 3:** passer `quality-gates` sur les deux dossiers, `scripts/check-private.sh` sur la page et une recherche équivalente sur le relais, puis la relecture finale des deux branches. Commit des corrections.
 
 ### Task 10: Essai réel et validation
 
 Réservée à l'agent principal et à supergeoff.
 
-- [ ] **Step 1:** l'agent pose une question par la page, avec une voix produite par `say`, dans une conversation neuve. Il relit la conversation par l'API et vérifie l'ordre des messages, le modèle, `meta.voice` et le titre.
-- [ ] **Step 2:** il recommence dans cette même conversation, avec une question qui demande un outil, puis avec une interruption.
-- [ ] **Step 3:** supergeoff pose deux questions avec sa voix, change de conversation et retrouve les échanges dans la PWA. C'est la validation prévue par le design.
-- [ ] **Step 4:** noter les délais mesurés dans le document Findings et l'avancement sur la carte Kaneo. Les conversations d'essai sont supprimées seulement si supergeoff le demande.
-- [ ] **Step 5:** déplacer les deux plans terminés dans `docs/archive/`. La fusion, le nom de l'application et la publication sont décidés par supergeoff.
+- [x] **Step 1:** l'agent pose une question par la page, avec une voix produite par `say`, dans une conversation neuve. Il relit la conversation par l'API et vérifie l'ordre des messages, le modèle, `meta.voice` et le titre.
+- [x] **Step 2:** il recommence dans cette même conversation, avec une question qui demande un outil, puis avec une interruption.
+- [x] **Step 3:** supergeoff pose deux questions avec sa voix, change de conversation et retrouve les échanges dans la PWA. C'est la validation prévue par le design.
+- [x] **Step 4:** noter les délais mesurés dans le document Findings et l'avancement sur la carte Kaneo. Les conversations d'essai sont supprimées seulement si supergeoff le demande.
+- [x] **Step 5:** déplacer les deux plans terminés dans `docs/archive/`. La fusion, le nom de l'application et la publication sont décidés par supergeoff.

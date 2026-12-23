@@ -62,11 +62,11 @@
 **Interfaces:**
 - Produces: `export global Stack` dans `ui/stack_tokens.slint`. Couleurs du thème sombre nommées comme les jetons (`background`, `foreground`, `card`, `muted`, `muted-foreground`, `border`, `accent`, `accent-foreground`, `success`, `warning`, `warning-surface`, `destructive`, `destructive-surface`, `button-secondary-bg`, `button-danger-bg`, `button-danger-text`), rayons `radius-*`, tailles et graisses `<style>-size` et `<style>-weight` pour les styles de texte utilisés par la maquette (`title-page`, `title-section`, `title-modal`, `title-item`, `body`, `body-sm`, `caption`, `caption-strong`).
 
-- [ ] **Step 1:** écrire `sync-stack-ui.sh <clone>`. Il refuse un clone modifié, copie les six fichiers et écrit le commit court dans `VERSION`. Le lancer sur un clone au commit `44cf377`.
-- [ ] **Step 2:** écrire le test `slint_tokens_match_stack_ui`. Il lit `tokens.json`, suit les références `{gray-950}`, et compare chaque valeur du fichier Slint : couleur sombre égale, longueur égale à la valeur × 1,6 arrondie au pixel. Il échoue aussi si un jeton du fichier Slint n'existe pas dans la copie. Lecture par recherche de texte ou par `serde_json` en `dev-dependencies`.
-- [ ] **Step 3:** lancer le test. Attendu : échec, `ui/stack_tokens.slint` absent.
-- [ ] **Step 4:** écrire `ui/stack_tokens.slint`. Lancer le test. Attendu : réussite. Changer une couleur, constater l'échec, puis la remettre.
-- [ ] **Step 5:** commit `Copy Stack UI and derive the badge tokens`.
+- [x] **Step 1:** écrire `sync-stack-ui.sh <clone>`. Il refuse un clone modifié, copie les six fichiers et écrit le commit court dans `VERSION`. Le lancer sur un clone au commit `44cf377`.
+- [x] **Step 2:** écrire le test `slint_tokens_match_stack_ui`. Il lit `tokens.json`, suit les références `{gray-950}`, et compare chaque valeur du fichier Slint : couleur sombre égale, longueur égale à la valeur × 1,6 arrondie au pixel. Il échoue aussi si un jeton du fichier Slint n'existe pas dans la copie. Lecture par recherche de texte ou par `serde_json` en `dev-dependencies`.
+- [x] **Step 3:** lancer le test. Attendu : échec, `ui/stack_tokens.slint` absent.
+- [x] **Step 4:** écrire `ui/stack_tokens.slint`. Lancer le test. Attendu : réussite. Changer une couleur, constater l'échec, puis la remettre.
+- [x] **Step 5:** commit `Copy Stack UI and derive the badge tokens`.
 
 ### Task 2: Parler, annuler, répondre
 
@@ -129,7 +129,7 @@ impl Badge {
 
 Valeurs : `SILENCE_MS = 20_000`, `PHONE_TIMEOUT_MS = 10_000`, `CANCELLED_NOTE_MS = 3_000`, `SPEECH_LEVEL = 0.05`.
 
-- [ ] **Step 1:** écrire les tests, un par règle :
+- [x] **Step 1:** écrire les tests, un par règle :
 
 | Test | Assertions |
 | --- | --- |
@@ -147,10 +147,10 @@ Valeurs : `SILENCE_MS = 20_000`, `PHONE_TIMEOUT_MS = 10_000`, `CANCELLED_NOTE_MS
 | `stale_turns_are_ignored` | `Understood`, `Answer`, `Failed` et `Speaking` d'un ancien tour ne changent rien. |
 | `buttons_in_the_same_millisecond` | Toute suite de quatre appuis PWR ou BOOT au même instant laisse un état où PWR rouvre le micro en deux appuis au plus. |
 
-- [ ] **Step 2:** lancer les tests. Attendu : échec de compilation, `Badge` absent.
-- [ ] **Step 3:** écrire les messages et la machine à états. Le numéro de tour augmente à chaque ouverture du micro.
-- [ ] **Step 4:** lancer les tests avec `std,badge`, puis avec `std` seul. Attendu : réussite.
-- [ ] **Step 5:** commit `Add the badge conversation state`.
+- [x] **Step 2:** lancer les tests. Attendu : échec de compilation, `Badge` absent.
+- [x] **Step 3:** écrire les messages et la machine à états. Le numéro de tour augmente à chaque ouverture du micro.
+- [x] **Step 4:** lancer les tests avec `std,badge`, puis avec `std` seul. Attendu : réussite.
+- [x] **Step 5:** commit `Add the badge conversation state`.
 
 ### Task 3: Consulter, changer de conversation, dormir
 
@@ -181,7 +181,7 @@ pub struct ScrollEdge { pub top: bool, pub bottom: bool }
 
 Valeurs : glissement à partir de 80 px, `HOLD_MS = 700`, `SLEEP_MS = 15_000`.
 
-- [ ] **Step 1:** écrire les tests :
+- [x] **Step 1:** écrire les tests :
 
 | Test | Assertions |
 | --- | --- |
@@ -197,9 +197,9 @@ Valeurs : glissement à partir de 80 px, `HOLD_MS = 700`, `SLEEP_MS = 15_000`.
 | `wakes` | BOOT ou toucher → `Home` sans autre effet. PWR → `Listening`. Les messages sont effacés, les titres restent. |
 | `offline_list` | `Link(false)` : la dernière liste reste lisible, la vue indique « Hors ligne ». |
 
-- [ ] **Step 2:** lancer les tests. Attendu : échec.
-- [ ] **Step 3:** écrire le code. **Step 4:** relancer. Attendu : réussite.
-- [ ] **Step 5:** commit `Add the badge gestures and sleep`.
+- [x] **Step 2:** lancer les tests. Attendu : échec.
+- [x] **Step 3:** écrire le code. **Step 4:** relancer. Attendu : réussite.
+- [x] **Step 5:** commit `Add the badge gestures and sleep`.
 
 ### Task 4: Écrans
 
@@ -228,14 +228,14 @@ impl BadgeApp {
 pub fn printable(text: &str) -> String;
 ```
 
-- [ ] **Step 1:** dans `build.rs`, garder la compilation de `phase3.slint` telle quelle. Avec `CARGO_FEATURE_BADGE`, compiler aussi `badge.slint` par `slint_build::compile_with_output_path` vers `OUT_DIR/badge.rs`, inclus par `include!` dans un module séparé.
-- [ ] **Step 2:** écrire les tests de `printable` : `"**Oui**, l'œuf coûte 3 €"` → `"Oui, l'œuf coûte 3 €"` ; `"a → b 🙂"` → `"a - b"` ; espace insécable → espace ; `"- un\n- deux"` garde ses lignes. Un titre vide devient `"Sans titre"`.
-- [ ] **Step 3:** écrire dans `model/tests/badge.rs` le test `every_screen_draws_inside_the_circle`. Il amène `BadgeApp` sur chaque écran et chaque panne, avec un titre de 200 caractères et une réponse de 1 200, puis vérifie que les pixels hors du disque de rayon 233 restent de la couleur du fond. Écrire aussi `french_letters_have_glyphs` : chaque lettre de `àâäçéèêëîïôöùûüÿœæÀÂÇÉÈÊËÎÏÔÙÛŒ«»’€…°` dessine un glyphe différent du glyphe manquant.
-- [ ] **Step 4:** lancer. Attendu : échec.
-- [ ] **Step 5:** écrire `badge.slint` et `app.rs`. Figtree est importée par `import "stack-ui/Figtree-Variable.ttf"`, et Slint en extrait les graisses utilisées. Les caractères reçus à l'exécution doivent apparaître dans une chaîne du fichier pour être embarqués. Reprendre les textes, l'ordre et les positions de la maquette : une unité de la maquette vaut 1,6 px. Les gestes viennent de `Recognizer` ; Slint gère seulement le défilement et le toucher des lignes et des boutons.
-- [ ] **Step 6:** lancer les tests. Attendu : réussite. Ajouter un exemple `model/examples/badge_shots.rs` (feature `badge`) qui écrit une image PPM par écran dans un dossier donné en argument.
-- [ ] **Step 7:** produire les images et les comparer une à une à la maquette (`#screen=<id>`). Corriger les écarts de texte, d'alignement et de coupe.
-- [ ] **Step 8:** commit `Draw the badge screens`.
+- [x] **Step 1:** dans `build.rs`, garder la compilation de `phase3.slint` telle quelle. Avec `CARGO_FEATURE_BADGE`, compiler aussi `badge.slint` par `slint_build::compile_with_output_path` vers `OUT_DIR/badge.rs`, inclus par `include!` dans un module séparé.
+- [x] **Step 2:** écrire les tests de `printable` : `"**Oui**, l'œuf coûte 3 €"` → `"Oui, l'œuf coûte 3 €"` ; `"a → b 🙂"` → `"a - b"` ; espace insécable → espace ; `"- un\n- deux"` garde ses lignes. Un titre vide devient `"Sans titre"`.
+- [x] **Step 3:** écrire dans `model/tests/badge.rs` le test `every_screen_draws_inside_the_circle`. Il amène `BadgeApp` sur chaque écran et chaque panne, avec un titre de 200 caractères et une réponse de 1 200, puis vérifie que les pixels hors du disque de rayon 233 restent de la couleur du fond. Écrire aussi `french_letters_have_glyphs` : chaque lettre de `àâäçéèêëîïôöùûüÿœæÀÂÇÉÈÊËÎÏÔÙÛŒ«»’€…°` dessine un glyphe différent du glyphe manquant.
+- [x] **Step 4:** lancer. Attendu : échec.
+- [x] **Step 5:** écrire `badge.slint` et `app.rs`. Figtree est importée par `import "stack-ui/Figtree-Variable.ttf"`, et Slint en extrait les graisses utilisées. Les caractères reçus à l'exécution doivent apparaître dans une chaîne du fichier pour être embarqués. Reprendre les textes, l'ordre et les positions de la maquette : une unité de la maquette vaut 1,6 px. Les gestes viennent de `Recognizer` ; Slint gère seulement le défilement et le toucher des lignes et des boutons.
+- [x] **Step 6:** lancer les tests. Attendu : réussite. Ajouter un exemple `model/examples/badge_shots.rs` (feature `badge`) qui écrit une image PPM par écran dans un dossier donné en argument.
+- [x] **Step 7:** produire les images et les comparer une à une à la maquette (`#screen=<id>`). Corriger les écarts de texte, d'alignement et de coupe.
+- [x] **Step 8:** commit `Draw the badge screens`.
 
 ### Task 5: Téléphone fictif
 
@@ -249,9 +249,9 @@ pub fn printable(text: &str) -> String;
 
 Durées du téléphone fictif : phrase comprise après 1 s, réponse 2 s plus tard, voix pendant 15 s, appel fermé 20 s après la dernière activité.
 
-- [ ] **Step 1:** écrire les tests sur `Runtime` avec une horloge avancée à la main : question et réponse complètes ; chaque panne du tableau du design affiche son message ; `Discard` empêche toute réponse ; sans écouteurs et en mode discret, `Speaking` n'est jamais émis et `can_replay` est vrai ; une conversation neuve n'entre dans la liste qu'après `Understood` ; une réponse de plus de 1 200 caractères est coupée sur un mot, avec `cut: true`.
-- [ ] **Step 2:** lancer. Attendu : échec. **Step 3:** écrire le code. **Step 4:** relancer, y compris les tests existants de `board-web`. Attendu : réussite.
-- [ ] **Step 5:** commit `Simulate the phone of the badge`.
+- [x] **Step 1:** écrire les tests sur `Runtime` avec une horloge avancée à la main : question et réponse complètes ; chaque panne du tableau du design affiche son message ; `Discard` empêche toute réponse ; sans écouteurs et en mode discret, `Speaking` n'est jamais émis et `can_replay` est vrai ; une conversation neuve n'entre dans la liste qu'après `Understood` ; une réponse de plus de 1 200 caractères est coupée sur un mot, avec `cut: true`.
+- [x] **Step 2:** lancer. Attendu : échec. **Step 3:** écrire le code. **Step 4:** relancer, y compris les tests existants de `board-web`. Attendu : réussite.
+- [x] **Step 5:** commit `Simulate the phone of the badge`.
 
 ### Task 6: Page du simulateur
 
@@ -262,16 +262,16 @@ Durées du téléphone fictif : phrase comprise après 1 s, réponse 2 s plus ta
 **Interfaces:**
 - Consumes: les fonctions `badge_*` de la tâche 5, `capture-worklet.js`.
 
-- [ ] **Step 1:** construire la page d'après la maquette, avec `tokens.css` et `bundle.css` chargés sans modification. Le disque de la maquette est remplacé par un `<canvas>` de 466 × 466. Garder les thèmes, PWR, BOOT, la barre d'espace, les pannes, les écouteurs, la batterie, l'USB et l'aide. Retirer la carte « Aller à un écran » et l'interrupteur « Veille automatique », car le vrai délai s'applique. Le choix « Relais du Mac » est désactivé, avec le texte « Le relais arrive à l'étape suivante. ».
-- [ ] **Step 2:** brancher le micro : un bouton « Activer le micro » alimente `badge_level`, calculé dans la page. Le son n'est ni gardé ni envoyé. Sans micro, un niveau fictif tient lieu de parole, et la page le dit.
-- [ ] **Step 3:** garder la même politique de sécurité que `index.html` (`connect-src 'self'`, aucun script en ligne).
-- [ ] **Step 4:** lancer `scripts/web.sh --build`. Attendu : code 0. Servir la page et dérouler dans le navigateur : question et réponse, trois usages de BOOT, changement de conversation, chaque panne, veille après l'appel, thème clair et sombre, largeur de 375 px. Attendu : console vide, aucun débordement.
-- [ ] **Step 5:** ouvrir `index.html`. Attendu : la démonstration fonctionne comme avant.
-- [ ] **Step 6:** commit `Add the badge simulator page`.
+- [x] **Step 1:** construire la page d'après la maquette, avec `tokens.css` et `bundle.css` chargés sans modification. Le disque de la maquette est remplacé par un `<canvas>` de 466 × 466. Garder les thèmes, PWR, BOOT, la barre d'espace, les pannes, les écouteurs, la batterie, l'USB et l'aide. Retirer la carte « Aller à un écran » et l'interrupteur « Veille automatique », car le vrai délai s'applique. Le choix « Relais du Mac » est désactivé, avec le texte « Le relais arrive à l'étape suivante. ».
+- [x] **Step 2:** brancher le micro : un bouton « Activer le micro » alimente `badge_level`, calculé dans la page. Le son n'est ni gardé ni envoyé. Sans micro, un niveau fictif tient lieu de parole, et la page le dit.
+- [x] **Step 3:** garder la même politique de sécurité que `index.html` (`connect-src 'self'`, aucun script en ligne).
+- [x] **Step 4:** lancer `scripts/web.sh --build`. Attendu : code 0. Servir la page et dérouler dans le navigateur : question et réponse, trois usages de BOOT, changement de conversation, chaque panne, veille après l'appel, thème clair et sombre, largeur de 375 px. Attendu : console vide, aucun débordement.
+- [x] **Step 5:** ouvrir `index.html`. Attendu : la démonstration fonctionne comme avant.
+- [x] **Step 6:** commit `Add the badge simulator page`.
 
 ### Task 7: Contrôle final
 
-- [ ] **Step 1:** lancer les trois commandes de test, `cargo clippy` sur `model` et `board-web` avec `-D warnings`, et le skill `quality-gates` sur le code ajouté.
-- [ ] **Step 2:** compiler le firmware de `main` et celui de la branche avec la même commande. Attendu : les deux réussissent et leur taille est identique.
-- [ ] **Step 3:** lancer `scripts/check-private.sh`. Attendu : code 0.
-- [ ] **Step 4:** faire relire toute la branche, corriger, puis montrer la page à supergeoff. Le plan passe dans `docs/archive/` après sa validation.
+- [x] **Step 1:** lancer les trois commandes de test, `cargo clippy` sur `model` et `board-web` avec `-D warnings`, et le skill `quality-gates` sur le code ajouté.
+- [x] **Step 2:** compiler le firmware de `main` et celui de la branche avec la même commande. Attendu : les deux réussissent et leur taille est identique.
+- [x] **Step 3:** lancer `scripts/check-private.sh`. Attendu : code 0.
+- [x] **Step 4:** faire relire toute la branche, corriger, puis montrer la page à supergeoff. Le plan passe dans `docs/archive/` après sa validation.
