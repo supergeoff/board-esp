@@ -389,6 +389,22 @@ fn the_answer_can_be_said_after_a_lost_link() {
 }
 
 #[test]
+fn boot_does_not_cut_a_voice_lost_with_the_link() {
+    let mut sim = Sim::new();
+    sim.ask();
+    sim.run(3_500);
+    assert!(sim.runtime.scene().get_speaking());
+    sim.runtime.fault(1);
+    sim.run(200);
+    sim.runtime.fault(0);
+    sim.run(200);
+    assert!(!sim.runtime.scene().get_speaking());
+    sim.runtime.press(true);
+    sim.run(100);
+    assert_eq!(sim.status(), "Accueil");
+}
+
+#[test]
 fn forgetting_the_phone_pairs_it_again() {
     let mut sim = Sim::new();
     sim.swipe((233.0, 120.0), (233.0, 340.0));

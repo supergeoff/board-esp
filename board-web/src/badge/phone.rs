@@ -15,6 +15,7 @@ const LINK_MS: u64 = 300;
 const UNDERSTOOD_MS: u64 = 1_000;
 const ANSWER_MS: u64 = 2_000;
 const VOICE_MS: u64 = 15_000;
+const FAILURE_VOICE_MS: u64 = 3_000;
 const CALL_IDLE_MS: u64 = 20_000;
 const BLUETOOTH_BACK_MS: u64 = 5_000;
 const PAIRING_MS: u64 = 5_000;
@@ -30,6 +31,7 @@ const NAME: &str = "Pixel de poche";
 const NEW_TITLE: &str = "Nouvelle conversation";
 
 const SAYS: &str = "Le téléphone dit la réponse.";
+const FAILED: &str = "Le téléphone dit que le modèle a échoué.";
 const CUT: &str = "Voix coupée.";
 const DISCREET: &str = "Réponse seulement écrite. Un appui long sur le texte la fait dire.";
 
@@ -115,6 +117,8 @@ pub struct FakePhone {
     /// The turn whose answer can be said again.
     answered: Option<Turn>,
     voice: Option<(Turn, u64)>,
+    /// The turn whose voice a lost link cut: the badge still believes it is being said.
+    unsaid: Option<Turn>,
     note: &'static str,
     /// Number of the last `Start` received.
     turn: Turn,
@@ -169,6 +173,7 @@ impl FakePhone {
             job: None,
             answered: None,
             voice: None,
+            unsaid: None,
             note: "",
             turn: 0,
             call: false,
@@ -268,6 +273,9 @@ impl FakePhone {
         self.link_at = None;
         self.used_ms.get_or_insert(now_ms);
         self.outbox.push_back(FromPhone::Link(true));
+        if let Some(turn) = self.unsaid.take() {
+            self.outbox.push_back(FromPhone::Speaking(turn, false));
+        }
         // Before the held phrase leaves, which must not reach an old conversation.
         self.leave_if_old(now_ms);
         self.send_data();
@@ -288,6 +296,7 @@ impl FakePhone {
     /// Nothing under way reaches the badge any more.
     fn link_down(&mut self) {
         self.linked = false;
+        self.unsaid = self.voice.map(|(turn, _)| turn);
         self.stop_work();
         self.outbox.clear();
         self.outbox.push_back(FromPhone::Link(false));
@@ -516,6 +525,8 @@ impl FakePhone {
         }
         self.outbox
             .push_back(FromPhone::Understood(job.turn, question.into()));
+        // Written at once: a failure or an approval must not leave an empty conversation.
+        self.record(job.target.as_deref(), message(true, question));
         job.exchange = Some(exchange);
         job.due_ms = now_ms + ANSWER_MS;
         self.job = Some(job);
@@ -547,18 +558,26 @@ impl FakePhone {
                 self.link_down();
                 self.link_at = Some(now_ms + BLUETOOTH_BACK_MS);
             }
-            code::MODEL => self
-                .outbox
-                .push_back(FromPhone::Failed(job.turn, Failure::ModelFailed)),
+            code::MODEL => self.model_failed(now_ms, &job),
             code::APPROVAL => self.outbox.push_back(FromPhone::Approval(job.turn)),
             _ => self.reply(now_ms, &job, exchange),
         }
     }
 
+    /// The badge shows the failure, and the voice says it too.
+    fn model_failed(&mut self, now_ms: u64, job: &Job) {
+        let failed = FromPhone::Failed(job.turn, Failure::ModelFailed);
+        self.outbox.push_back(failed);
+        if job.choice == self.choice && !job.muted && !self.discreet() {
+            self.voice = Some((job.turn, now_ms + FAILURE_VOICE_MS));
+            self.note = FAILED;
+            self.outbox.push_back(FromPhone::Speaking(job.turn, true));
+        }
+    }
+
     fn reply(&mut self, now_ms: u64, job: &Job, exchange: usize) {
-        let (question, answer) = EXCHANGES[exchange];
-        let (text, cut) = shorten(answer, LIMIT);
-        self.record(job.target.as_deref(), question, &text);
+        let (text, cut) = shorten(EXCHANGES[exchange].1, LIMIT);
+        self.record(job.target.as_deref(), message(false, &text));
         // The badge has left this conversation: the exchange is only written.
         if job.choice != self.choice {
             return;
@@ -576,8 +595,8 @@ impl FakePhone {
         }
     }
 
-    /// Adds the exchange to its conversation, which moves to the head of the list.
-    fn record(&mut self, id: Option<&str>, question: &str, answer: &str) {
+    /// Adds a message to its conversation, which moves to the head of the list.
+    fn record(&mut self, id: Option<&str>, said: Message) {
         let Some(index) = self
             .threads
             .iter()
@@ -587,8 +606,7 @@ impl FakePhone {
         };
         let mut thread = self.threads.remove(index);
         thread.listed.when = "Aujourd'hui".into();
-        thread.messages.push(message(true, question));
-        thread.messages.push(message(false, answer));
+        thread.messages.push(said);
         self.threads.insert(0, thread);
         self.outbox.push_back(self.conversations());
     }
@@ -913,5 +931,294 @@ mod tests {
             [FromPhone::PairingCode(None), FromPhone::Link(true)]
         );
         assert!(listed(&heard).is_some());
+    }
+
+    const LEFT: fn(&FromPhone) -> bool = |m| matches!(m, FromPhone::Current { id: None, .. });
+
+    fn messages(phone: &mut FakePhone, now: u64) -> Vec<Message> {
+        phone.send(now, ToPhone::AskMessages);
+        let heard = hear(phone, now, now);
+        let Some(FromPhone::Messages(list)) = heard.into_iter().next_back() else {
+            panic!("no messages");
+        };
+        list
+    }
+
+    #[test]
+    fn a_voice_cut_by_a_lost_link_ends_when_the_link_returns() {
+        let mut phone = linked();
+        ask(&mut phone, 1_000, 1);
+        hear(&mut phone, 1_000, 5_000);
+        phone.fault(5_000, 1);
+        assert_eq!(hear(&mut phone, 5_000, 5_000), [FromPhone::Link(false)]);
+        phone.fault(6_000, 0);
+        let heard = hear(&mut phone, 6_000, 6_000);
+        assert_eq!(
+            heard[..2],
+            [FromPhone::Link(true), FromPhone::Speaking(1, false)]
+        );
+        // Told once only.
+        phone.fault(7_000, 1);
+        phone.fault(7_100, 0);
+        let heard = hear(&mut phone, 7_100, 40_000);
+        assert!(!heard.iter().any(|m| matches!(m, FromPhone::Speaking(..))));
+        // Nothing of the lost call remains.
+        assert!(!heard.contains(&FromPhone::CallClosed(1)));
+        assert!(hear(&mut phone, 40_100, 700_000).iter().any(LEFT));
+    }
+
+    #[test]
+    fn a_failed_exchange_keeps_its_question() {
+        for code in [code::BLUETOOTH, code::MODEL, code::APPROVAL] {
+            let mut phone = linked();
+            phone.send(400, ToPhone::NewConversation);
+            phone.fault(400, code);
+            ask(&mut phone, 500, 1);
+            hear(&mut phone, 500, 12_000);
+            let list = messages(&mut phone, 12_000);
+            assert!(matches!(&list[..], [Message { mine: true, .. }]), "{code}");
+        }
+    }
+
+    #[test]
+    fn a_question_is_written_then_its_answer() {
+        let mut phone = linked();
+        phone.send(400, ToPhone::Select(String::from("c2")));
+        let before = messages(&mut phone, 400).len();
+        ask(&mut phone, 500, 1);
+        let heard = hear(&mut phone, 500, 1_500);
+        let understood = heard.iter().find_map(|message| match message {
+            FromPhone::Understood(1, question) => Some(question),
+            _ => None,
+        });
+        let question = understood.expect("the phrase");
+        assert!(question.ends_with('?'));
+        let list = messages(&mut phone, 1_500);
+        assert_eq!(list.len(), before + 1);
+        assert_eq!(list.last(), Some(&message(true, question)));
+        hear(&mut phone, 1_600, 3_500);
+        let list = messages(&mut phone, 3_500);
+        assert_eq!(list.len(), before + 2);
+        assert_eq!(list[before], message(true, question));
+        assert!(!list[before + 1].mine);
+    }
+
+    #[test]
+    fn the_model_failure_is_said() {
+        let mut phone = linked();
+        phone.fault(400, code::MODEL);
+        ask(&mut phone, 1_000, 1);
+        let heard = hear(&mut phone, 1_000, 4_000);
+        assert_eq!(
+            heard[heard.len() - 2..],
+            [
+                FromPhone::Failed(1, Failure::ModelFailed),
+                FromPhone::Speaking(1, true)
+            ]
+        );
+        assert_eq!(phone.voice(), FAILED);
+        assert!(hear(&mut phone, 4_100, 6_900).is_empty());
+        assert_eq!(
+            hear(&mut phone, 7_000, 7_000),
+            [FromPhone::Speaking(1, false)]
+        );
+    }
+
+    #[test]
+    fn a_discreet_or_muted_failure_is_not_said() {
+        for discreet in [true, false] {
+            let mut phone = linked();
+            phone.output(400, !discreet, false);
+            phone.fault(400, code::MODEL);
+            ask(&mut phone, 1_000, 1);
+            if !discreet {
+                phone.send(1_100, ToPhone::Mute(1));
+            }
+            let heard = hear(&mut phone, 1_100, 9_000);
+            assert!(heard.contains(&FromPhone::Failed(1, Failure::ModelFailed)));
+            assert!(!heard.iter().any(|m| matches!(m, FromPhone::Speaking(..))));
+        }
+    }
+
+    #[test]
+    fn nothing_leaves_before_the_link() {
+        let mut phone = FakePhone::new(0);
+        phone.send(0, ToPhone::NewConversation);
+        phone.fault(0, code::NO_NETWORK);
+        assert!(hear(&mut phone, 0, 200).is_empty());
+        assert!(hear(&mut phone, 300, 300).iter().any(LEFT));
+    }
+
+    #[test]
+    fn choosing_the_cut_again_does_not_restore_the_link() {
+        let mut phone = linked();
+        phone.fault(400, code::BLUETOOTH);
+        ask(&mut phone, 1_000, 1);
+        hear(&mut phone, 1_000, 4_000);
+        phone.fault(4_100, code::BLUETOOTH);
+        assert!(hear(&mut phone, 4_100, 8_900).is_empty());
+    }
+
+    #[test]
+    fn the_last_fault_of_the_list_asks_for_approval_and_beyond_is_none() {
+        let mut phone = linked();
+        phone.fault(400, code::APPROVAL);
+        ask(&mut phone, 500, 1);
+        assert!(hear(&mut phone, 500, 4_000).contains(&FromPhone::Approval(1)));
+        phone.fault(4_000, code::APPROVAL + 1);
+        ask(&mut phone, 5_000, 2);
+        let heard = hear(&mut phone, 5_000, 9_000);
+        assert!(
+            heard
+                .iter()
+                .any(|m| matches!(m, FromPhone::Answer { turn: 2, .. }))
+        );
+    }
+
+    #[test]
+    fn the_note_of_a_discreet_answer_goes_with_the_earphones() {
+        let mut phone = linked();
+        phone.output(400, false, false);
+        ask(&mut phone, 500, 1);
+        hear(&mut phone, 500, 4_000);
+        assert_eq!(phone.voice(), DISCREET);
+        phone.output(4_000, true, false);
+        assert_eq!(phone.voice(), "");
+        phone.send(4_000, ToPhone::Replay);
+        phone.output(4_100, false, true);
+        assert_eq!(phone.voice(), SAYS);
+    }
+
+    #[test]
+    fn a_new_phrase_or_a_discarded_one_keeps_the_other_held_messages() {
+        for discard in [false, true] {
+            let mut phone = linked();
+            phone.fault(400, code::UNREACHABLE);
+            phone.send(500, ToPhone::NewConversation);
+            ask(&mut phone, 600, 1);
+            if discard {
+                phone.send(700, ToPhone::Discard(1));
+            }
+            phone.fault(800, code::NONE);
+            let heard = hear(&mut phone, 800, 4_000);
+            assert!(heard.iter().any(LEFT), "{discard}");
+            let understood = |m: &FromPhone| matches!(m, FromPhone::Understood(1, _));
+            assert_eq!(heard.iter().any(understood), !discard);
+        }
+    }
+
+    #[test]
+    fn a_new_take_keeps_the_awaited_answer_quiet() {
+        let mut phone = linked();
+        ask(&mut phone, 1_000, 1);
+        phone.send(1_100, ToPhone::Start(2));
+        // Dropping the new take leaves the previous request under way.
+        phone.send(1_200, ToPhone::Discard(2));
+        let heard = hear(&mut phone, 1_200, 6_000);
+        assert!(
+            heard
+                .iter()
+                .any(|m| matches!(m, FromPhone::Answer { turn: 1, .. }))
+        );
+        assert!(!heard.iter().any(|m| matches!(m, FromPhone::Speaking(..))));
+    }
+
+    #[test]
+    fn a_choice_during_the_work_keeps_the_answer_in_its_conversation() {
+        let mut phone = linked();
+        ask(&mut phone, 1_000, 1);
+        hear(&mut phone, 1_000, 2_000);
+        phone.send(2_000, ToPhone::Select(String::from("c2")));
+        let heard = hear(&mut phone, 2_000, 6_000);
+        assert!(!heard.iter().any(|m| matches!(m, FromPhone::Answer { .. })));
+    }
+
+    #[test]
+    fn muting_another_turn_leaves_the_voice() {
+        let mut phone = linked();
+        ask(&mut phone, 1_000, 1);
+        hear(&mut phone, 1_000, 5_000);
+        phone.send(5_000, ToPhone::Mute(9));
+        assert_eq!(phone.voice(), SAYS);
+        phone.send(5_000, ToPhone::Mute(1));
+        assert_eq!(phone.voice(), CUT);
+    }
+
+    #[test]
+    fn an_unused_conversation_is_left_after_ten_minutes_exactly() {
+        // The count starts with the first link, at 300 ms.
+        let mut phone = linked();
+        assert!(hear(&mut phone, 400, 600_200).is_empty());
+        assert!(hear(&mut phone, 600_300, 600_300).iter().any(LEFT));
+    }
+
+    #[test]
+    fn the_ten_minutes_count_from_the_answer() {
+        let mut phone = linked();
+        ask(&mut phone, 100_000, 1);
+        hear(&mut phone, 100_000, 140_000);
+        assert!(!hear(&mut phone, 140_100, 702_900).iter().any(LEFT));
+        assert!(hear(&mut phone, 703_000, 703_000).iter().any(LEFT));
+    }
+
+    #[test]
+    fn a_dropped_take_does_not_hold_the_conversation() {
+        let mut phone = linked();
+        phone.send(400, ToPhone::Start(1));
+        phone.send(500, ToPhone::Discard(1));
+        assert!(hear(&mut phone, 500, 600_300).iter().any(LEFT));
+    }
+
+    #[test]
+    fn the_conversation_is_not_left_under_a_voice_or_a_request() {
+        let mut phone = linked();
+        phone.output(400, false, false);
+        ask(&mut phone, 500, 1);
+        // Answered at 3.5 s; the call closes 20 s later.
+        hear(&mut phone, 500, 30_000);
+        phone.send(599_000, ToPhone::Replay);
+        assert!(!hear(&mut phone, 599_000, 613_900).iter().any(LEFT));
+
+        // A request without a call, just before the ten minutes are over.
+        let mut phone = linked();
+        phone.send(600_000, ToPhone::Send(1));
+        assert!(!hear(&mut phone, 600_000, 600_900).iter().any(LEFT));
+    }
+
+    #[test]
+    fn every_new_conversation_has_its_own_identifier() {
+        let mut phone = linked();
+        let mut ids = Vec::new();
+        for turn in 1..=2 {
+            let now = u64::from(turn) * 10_000;
+            phone.send(now, ToPhone::NewConversation);
+            ask(&mut phone, now, turn);
+            let heard = hear(&mut phone, now, now + 4_000);
+            ids.push(listed(&heard).unwrap()[0].id.clone());
+        }
+        assert_ne!(ids[0], ids[1]);
+    }
+
+    #[test]
+    fn the_listed_conversations_keep_their_titles() {
+        let mut phone = linked();
+        phone.send(400, ToPhone::Select(String::from("c2")));
+        let heard = hear(&mut phone, 400, 400);
+        assert!(matches!(
+            &heard[0],
+            FromPhone::Current { title, .. } if title == LISTING[1].0
+        ));
+    }
+
+    #[test]
+    fn a_text_is_shortened_between_words() {
+        let cut = |max| shorten("un été très chaud", max);
+        assert_eq!(cut(17), ("un été très chaud".into(), false));
+        assert_eq!(cut(16), ("un été très".into(), true));
+        // The word that ends exactly at the limit stays.
+        assert_eq!(cut(11), ("un été très".into(), true));
+        assert_eq!(cut(10), ("un été".into(), true));
+        // A single word longer than the limit is cut inside.
+        assert_eq!(cut(1), ("u".into(), true));
     }
 }

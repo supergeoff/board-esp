@@ -157,7 +157,10 @@ impl Badge {
 
     pub fn button(&mut self, now_ms: u64, button: Button) {
         let was_listening = self.screen == Screen::Listening;
-        self.tick(now_ms);
+        // BOOT drops an open take even on the frame where the silence would send it.
+        if !(was_listening && button == Button::Boot) {
+            self.tick(now_ms);
+        }
         self.active_ms = now_ms;
         match button {
             Button::Boot if self.asleep => self.wake(now_ms),
@@ -181,10 +184,7 @@ impl Badge {
             }
             FromPhone::Conversations(list) => self.conversations = list,
             FromPhone::Messages(list) => self.messages = list,
-            FromPhone::Current { id, title } => {
-                self.current = id;
-                self.title = title;
-            }
+            FromPhone::Current { id, title } => self.follow_conversation(id, title),
             FromPhone::Understood(turn, heard) if self.awaits(turn) => self.heard = heard,
             FromPhone::Answer { turn, text, cut } if self.awaits(turn) => {
                 self.active_ms = now_ms;
@@ -212,6 +212,19 @@ impl Badge {
             FromPhone::PairingCode(code) => self.pairing(now_ms, code),
             _ => {}
         }
+    }
+
+    /// The phone tells which conversation is in use. When it leaves the one whose answer is
+    /// shown, outside any exchange, the answer goes too: PWR would not go on with it.
+    fn follow_conversation(&mut self, id: Option<String>, title: String) {
+        // Naming a new conversation is not leaving it.
+        let left = self.current.is_some() && self.current != id;
+        let idle = self.voice.is_none() && self.browsing.is_none();
+        if left && idle && self.screen == Screen::Answer {
+            self.start_over(String::new());
+        }
+        self.current = id;
+        self.title = title;
     }
 
     /// Microphone level, from 0.0 to 1.0.
@@ -633,6 +646,78 @@ pub(super) mod tests {
         spoken.tick(5_000 + SILENCE_MS);
         assert_eq!(drain(&mut spoken), [Effect::Phone(ToPhone::Send(1))]);
         assert_eq!(spoken.screen(), Screen::Working);
+    }
+
+    #[test]
+    fn boot_on_the_frame_of_the_silence_drops_the_phrase() {
+        let mut badge = linked();
+        badge.button(0, Button::Pwr);
+        badge.level(5_000, 0.5);
+        drain(&mut badge);
+        badge.button(5_000 + SILENCE_MS, Button::Boot);
+        assert_eq!(drain(&mut badge), [Effect::Phone(ToPhone::Discard(1))]);
+        assert_eq!(badge.screen(), Screen::Home);
+        assert!(badge.view(5_000 + SILENCE_MS).cancelled);
+    }
+
+    fn current(id: Option<&str>) -> FromPhone {
+        FromPhone::Current {
+            id: id.map(String::from),
+            title: String::from("Titre"),
+        }
+    }
+
+    /// Take 1 answered in conversation `id`, the badge plugged in.
+    fn answered_in(id: Option<&str>) -> Badge {
+        let mut badge = linked();
+        badge.set_usb(0, true);
+        badge.phone(0, current(id));
+        badge.button(0, Button::Pwr);
+        badge.level(100, 0.5);
+        badge.button(200, Button::Pwr);
+        badge.phone(300, answer(1));
+        drain(&mut badge);
+        badge
+    }
+
+    #[test]
+    fn an_answer_goes_with_the_conversation_the_phone_leaves() {
+        for next in [None, Some("b")] {
+            let mut badge = answered_in(Some("a"));
+            badge.phone(600_000, current(next));
+            assert_eq!(badge.screen(), Screen::Home);
+            let view = badge.view(600_000);
+            assert_eq!((view.current, view.title, view.text), (next, "Titre", ""));
+            assert_eq!(drain(&mut badge), []);
+        }
+    }
+
+    #[test]
+    fn naming_the_conversation_of_the_exchange_keeps_the_answer() {
+        for (before, after) in [(None, Some("n1")), (Some("a"), Some("a")), (None, None)] {
+            let mut badge = answered_in(before);
+            badge.phone(400, current(after));
+            assert_eq!(badge.screen(), Screen::Answer);
+            let view = badge.view(400);
+            assert_eq!(
+                (view.current, view.title, view.text),
+                (after, "Titre", "Oui.")
+            );
+        }
+    }
+
+    #[test]
+    fn another_conversation_does_not_interrupt_an_exchange() {
+        let mut speaking = answered_in(Some("a"));
+        speak(&mut speaking);
+        speaking.phone(400, current(None));
+        assert_eq!(speaking.screen(), Screen::Answer);
+
+        let mut consulting = answered_in(Some("a"));
+        consulting.browsing = Some(Screen::Settings);
+        consulting.phone(400, current(None));
+        assert_eq!(consulting.screen(), Screen::Settings);
+        assert_eq!(consulting.view(400).text, "Oui.");
     }
 
     #[test]

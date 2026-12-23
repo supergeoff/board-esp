@@ -118,10 +118,18 @@ function closeMic(note = FAKE_NOTE) {
   byId("mic-note").textContent = note;
 }
 
+// A held Enter would click again and again: the real button gives one press.
+function ignoreRepeats(button) {
+  button.addEventListener("keydown", (event) => {
+    if (event.repeat) event.preventDefault();
+  });
+}
+
 function wireMic() {
   const button = byId("mic");
   // Not `disabled`: it takes the focus away, and the next Space would then press PWR.
   let opening = false;
+  ignoreRepeats(button);
   button.addEventListener("click", async () => {
     if (opening) return;
     if (mic) return closeMic();
@@ -168,10 +176,7 @@ function wirePointer() {
 function wireButtons() {
   for (const [id, boot] of [["pwr", false], ["boot", true]]) {
     byId(id).addEventListener("click", () => board.badge_press(boot));
-    // A held Enter would click again and again: the real button gives one press.
-    byId(id).addEventListener("keydown", (event) => {
-      if (event.repeat) event.preventDefault();
-    });
+    ignoreRepeats(byId(id));
   }
   window.addEventListener("keydown", (event) => {
     if (event.code !== "Space") return;

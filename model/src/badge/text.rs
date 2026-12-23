@@ -57,6 +57,7 @@ fn clean_line(line: &str) -> String {
         None => ("", line),
     };
     let line = unlink(line).replace("**", "").replace("__", "");
+    let line = spell(&line);
     let mut kept = String::from(bullet);
     for word in drop_emphasis(&line).split_whitespace() {
         let word: String = word.chars().filter_map(drawable).collect();
@@ -79,6 +80,27 @@ fn drawable(c: char) -> Option<char> {
     }
 }
 
+/// The signs the font lacks, written with those it has.
+fn spell(line: &str) -> String {
+    let mut out = String::new();
+    for c in line.chars() {
+        match c {
+            '≤' => out.push_str("<="),
+            '≥' => out.push_str(">="),
+            '≠' => out.push_str("!="),
+            '½' => {
+                // "2½" is not "21/2".
+                if out.ends_with(|c: char| c.is_ascii_digit()) {
+                    out.push(' ');
+                }
+                out.push_str("1/2");
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// `[label](address)` becomes `label`.
 fn unlink(line: &str) -> String {
     let mut out = String::new();
@@ -99,11 +121,14 @@ fn next_link(text: &str) -> Option<(&str, &str, &str)> {
     Some((&text[..open], &text[open + 1..middle], &text[close + 1..]))
 }
 
-/// An asterisk alone between two spaces is a multiplication; any other one is emphasis.
+/// An asterisk alone between two spaces, or between two digits, is a multiplication; any
+/// other one is emphasis.
 fn drop_emphasis(line: &str) -> String {
     let chars: Vec<char> = line.chars().collect();
     let spaced = |i: usize| chars.get(i).is_some_and(|c| c.is_whitespace());
-    let keeps = |i: usize| i > 0 && spaced(i - 1) && spaced(i + 1);
+    let digit = |i: usize| chars.get(i).is_some_and(char::is_ascii_digit);
+    let keeps =
+        |i: usize| i > 0 && (spaced(i - 1) && spaced(i + 1) || digit(i - 1) && digit(i + 1));
     chars
         .iter()
         .enumerate()
@@ -130,6 +155,22 @@ mod tests {
             printable("2 * 3, voir [le guide](http://x)"),
             "2 * 3, voir le guide"
         );
+    }
+
+    #[test]
+    fn a_multiplication_keeps_its_asterisk() {
+        assert_eq!(printable("3*4 = 12"), "3*4 = 12");
+        assert_eq!(printable("2*3*4"), "2*3*4");
+        assert_eq!(printable("*3* et a*b"), "3 et ab");
+        // Once the underscores are gone, the asterisk stands alone near the start.
+        assert_eq!(printable("__ * b"), "* b");
+    }
+
+    #[test]
+    fn missing_signs_are_spelled_out() {
+        assert_eq!(printable("a ≤ b ≥ c ≠ d"), "a <= b >= c != d");
+        assert_eq!(printable("½ litre, 2½ h"), "1/2 litre, 2 1/2 h");
+        assert!("<=>!/12".chars().all(|c| CHARSET.contains(c)));
     }
 
     #[test]

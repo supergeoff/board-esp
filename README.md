@@ -30,6 +30,7 @@ La configuration de la racine vise Xtensa. Les tests se lancent donc depuis un d
 
 ```
 CARGO_TARGET_DIR=$HOME/.cache/board-esp-host cargo +1.100.1 test --manifest-path <dépôt>/model/Cargo.toml --features std
+CARGO_TARGET_DIR=$HOME/.cache/board-esp-host-badge cargo +1.100.1 test --manifest-path <dépôt>/model/Cargo.toml --features std,badge
 CARGO_TARGET_DIR=$HOME/.cache/board-esp-host cargo +1.100.1 test --manifest-path <dépôt>/board-web/Cargo.toml
 ```
 
