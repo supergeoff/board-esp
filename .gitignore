@@ -42,3 +42,6 @@ reference-c/bilan/sdkconfig.old
 
 # Sortie de wasm-bindgen pour la page du simulateur
 board-web/www/pkg/
+
+# Copie de ui/stack-ui/ faite par scripts/web.sh
+board-web/www/stack-ui/

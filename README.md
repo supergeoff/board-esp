@@ -22,6 +22,8 @@ scripts/web.sh
 
 Le script compile la page puis la sert sur `http://127.0.0.1:8765/`. Les écrans, la navigation et la logique sont ceux du firmware. Le Wi-Fi, les mises à jour, les capteurs et l'audio sont simulés par la page, et le micro vient de celui du navigateur.
 
+La démonstration des écrans de la carte est à l'adresse `http://127.0.0.1:8765/index.html`. Le simulateur du badge vocal, avec son téléphone fictif, est à l'adresse `http://127.0.0.1:8765/badge.html`.
+
 ## Lancer les tests sur le Mac
 
 La configuration de la racine vise Xtensa. Les tests se lancent donc depuis un dossier extérieur au dépôt, en donnant le chemin des manifestes :

@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- The policy of index.html, plus font-src for the Stack UI font. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'">
+  <title>Simulateur du badge</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="stack-ui/tokens.css">
+  <link rel="stylesheet" href="stack-ui/bundle.css">
+  <link rel="stylesheet" href="badge.css">
+</head>
+<body>
+<main class="content sim">
+  <header class="page-header">
+    <div>
+      <h1 class="page-title">Simulateur du badge</h1>
+      <p class="page-description">Essaie les écrans et les gestes du badge vocal avec un téléphone fictif.</p>
+    </div>
+    <div class="theme-toggle" role="group" aria-label="Thème">
+      <button type="button" class="theme-option" data-theme-choice="light">Clair</button>
+      <button type="button" class="theme-option" data-theme-choice="dark">Sombre</button>
+      <button type="button" class="theme-option" data-theme-choice="system">Système</button>
+    </div>
+  </header>
+
+  <div class="notice notice-destructive" id="error" role="alert" hidden><p></p></div>
+
+  <div class="cols">
+    <div class="device">
+      <div class="case" data-theme="dark">
+        <canvas id="disc" width="466" height="466" role="img" aria-label="Écran du badge"></canvas>
+        <button type="button" id="pwr" class="button side-pwr" aria-label="Bouton PWR">PWR</button>
+        <button type="button" id="boot" class="button side-boot" aria-label="Bouton BOOT">BOOT</button>
+      </div>
+      <p class="field-hint">PWR (ou la barre d'espace) ouvre et ferme le micro. BOOT annule la phrase, coupe la voix ou prépare une nouvelle conversation. Glisse sur l'écran pour consulter.</p>
+      <p id="live" class="field-hint" role="status" aria-live="polite"></p>
+    </div>
+
+    <div class="stack">
+      <section class="card">
+        <div class="card-header"><h2 class="card-title">Téléphone</h2></div>
+        <div class="stack stack-sm">
+          <div class="segmented" role="group" aria-label="Type de téléphone">
+            <button type="button" class="segmented-option" aria-pressed="true">Fictif</button>
+            <button type="button" class="segmented-option" aria-pressed="false" aria-describedby="relay-hint" disabled>Relais du Mac</button>
+          </div>
+          <p class="field-hint" id="relay-hint">Le relais arrive à l'étape suivante.</p>
+          <div class="field">
+            <label for="failure">Panne à simuler</label>
+            <select id="failure" class="input">
+              <option value="0" selected>Aucune</option>
+              <option value="1">Téléphone injoignable</option>
+              <option value="2">Pas de réseau mobile</option>
+              <option value="3">Bluetooth coupé pendant l'appel</option>
+              <option value="4">Appel refusé</option>
+              <option value="5">Phrase non comprise</option>
+              <option value="6">Réponse du modèle en échec</option>
+              <option value="7">Session expirée</option>
+              <option value="8">Approbation demandée</option>
+            </select>
+          </div>
+          <div class="switch-row"><span id="lbl-ear">Écouteurs connectés</span><button type="button" class="switch" role="switch" id="ear" aria-checked="true" aria-labelledby="lbl-ear"></button></div>
+          <div class="segmented" role="group" aria-label="Sortie sans écouteurs" id="output" hidden>
+            <button type="button" class="segmented-option" data-out="quiet" aria-pressed="true">Discret</button>
+            <button type="button" class="segmented-option" data-out="speaker" aria-pressed="false">Haut-parleur</button>
+          </div>
+          <p class="field-hint" id="says" role="status"></p>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header"><h2 class="card-title">Badge</h2></div>
+        <div class="stack stack-sm">
+          <div class="field">
+            <label for="battery">Batterie : <span id="batval">82 %</span></label>
+            <input type="range" id="battery" min="0" max="100" value="82">
+          </div>
+          <div class="switch-row"><span id="lbl-usb">Branché en USB</span><button type="button" class="switch" role="switch" id="usb" aria-checked="false" aria-labelledby="lbl-usb"></button></div>
+          <div class="actions"><button type="button" class="button" id="mic">Activer le micro</button></div>
+          <p class="field-hint" id="mic-note" role="status">Micro coupé : une voix fictive est simulée.</p>
+          <p class="field-hint">Le son du micro n'est ni gardé ni envoyé.</p>
+        </div>
+      </section>
+    </div>
+  </div>
+</main>
+<script type="module" src="badge.js"></script>
+</body>
+</html>

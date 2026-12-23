@@ -1,0 +1,29 @@
+/* Layout of the validated mock-up; the colours and components come from Stack UI. */
+.sim { margin: 0 auto; }
+.sim [hidden] { display: none; }
+.sim .theme-toggle { flex: 0 0 auto; min-width: 260px; }
+.cols { --disc: 466px; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--space-24); align-items: start; }
+.device { display: grid; gap: var(--space-12); justify-items: center; width: calc(var(--disc) + 80px); }
+.device > p { margin: 0; text-align: center; }
+.case { position: relative; margin-right: 24px; padding: var(--space-16); border-radius: 50%; border: 1px solid var(--border); background: var(--card); color: var(--foreground); }
+#disc { display: block; width: var(--disc); height: var(--disc); border-radius: 50%; background: #000; touch-action: none; user-select: none; cursor: grab; }
+.side-pwr, .side-boot { position: absolute; left: calc(100% - 6px); padding: 0; border-radius: 0 var(--radius-md) var(--radius-md) 0; }
+.side-pwr { top: calc(50% - 44px); width: 40px; min-height: 88px; writing-mode: vertical-rl; }
+.side-boot.side-boot { left: calc(93% - 8px); top: 76%; width: 52px; min-height: 30px; font-size: 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); color: var(--foreground); }
+.switch-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); min-height: var(--touch-target); }
+#battery { width: 100%; min-height: var(--control-height); accent-color: var(--primary); }
+#battery:focus-visible, #failure:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.sim .segmented-option { min-height: 40px; }
+.sim .segmented-option:disabled { opacity: var(--opacity-disabled); cursor: not-allowed; }
+
+@media (max-width: 1040px) { .cols { --disc: 378px; } }
+@media (max-width: 860px) {
+  .cols { grid-template-columns: minmax(0, 1fr); }
+  .device { width: auto; }
+  .sim .theme-toggle { align-self: stretch; }
+}
+@media (max-width: 520px) {
+  .cols { --disc: 291px; }
+  .sim.sim { padding-inline: var(--space-12); }
+  .case { padding: var(--space-10); margin-right: 26px; }
+}

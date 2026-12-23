@@ -29,6 +29,10 @@ fi
 wasm-bindgen --target web --out-dir "$crate/www/pkg" \
   "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/board_web.wasm"
 
+# La page du badge charge Stack UI depuis le dossier qu'elle sert.
+rm -rf "$crate/www/stack-ui"
+cp -R "$root/ui/stack-ui" "$crate/www/stack-ui"
+
 if [ "${1:-}" = "--build" ]; then
   exit 0
 fi
