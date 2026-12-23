@@ -452,3 +452,24 @@ fn ten_minutes_count_from_a_choice() {
     sim.jump(2_000);
     assert_eq!(sim.heading(), "Nouvelle conversation");
 }
+
+#[test]
+fn a_phrase_held_past_ten_minutes_starts_a_new_conversation() {
+    let (mut sim, before) = with_history();
+    sim.runtime.fault(1);
+    sim.run(100);
+    sim.jump(TEN_MINUTES);
+    sim.ask();
+    sim.runtime.fault(0);
+    sim.run(5_000);
+    assert!(sim.listed()[1].starts_with("Qu'est-ce que je peux"));
+    assert_eq!(sim.heading(), sim.listed()[1]);
+    assert_eq!(sim.listed()[2], FIRST);
+    // Back to the first conversation: it got nothing.
+    sim.open_list();
+    sim.runtime.scene().invoke_chosen(2);
+    sim.runtime.pointer(3, 0.0, 0.0);
+    sim.run(100);
+    assert_eq!(sim.heading(), FIRST);
+    assert_eq!(sim.messages(), before);
+}

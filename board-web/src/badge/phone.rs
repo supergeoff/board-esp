@@ -268,6 +268,8 @@ impl FakePhone {
         self.link_at = None;
         self.used_ms.get_or_insert(now_ms);
         self.outbox.push_back(FromPhone::Link(true));
+        // Before the held phrase leaves, which must not reach an old conversation.
+        self.leave_if_old(now_ms);
         self.send_data();
         while let Some(message) = self.held.pop_front() {
             self.handle(now_ms, message);
@@ -452,20 +454,23 @@ impl FakePhone {
         if !busy && now_ms >= self.active_ms + CALL_IDLE_MS {
             self.close_call();
         }
-        if !busy && !self.call {
-            self.expire(now_ms);
+        if !busy && !self.call && self.leave_if_old(now_ms) {
+            self.outbox.push_back(self.current_message());
         }
     }
 
-    fn expire(&mut self, now_ms: u64) {
+    /// Leaves a conversation unused for too long, and tells whether it did. The badge can
+    /// only be told while linked.
+    fn leave_if_old(&mut self, now_ms: u64) -> bool {
         let old = self
             .used_ms
             .is_some_and(|used| now_ms >= used + CONVERSATION_MS);
-        if old && self.linked && self.current.is_some() {
+        let leaves = old && self.linked && self.current.is_some();
+        if leaves {
             self.leave();
             self.current = None;
-            self.outbox.push_back(self.current_message());
         }
+        leaves
     }
 
     fn end_voice(&mut self, now_ms: u64) {
