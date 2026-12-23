@@ -118,7 +118,7 @@ Cette tâche revient à la session principale. Chaque flash attend un accord dis
 - [x] **Step 4: Flash 2**, `bilan-partial-radios.bin`, de la même façon.
 - [x] **Step 5: Flash 3**, le binaire Rust avec `bilan-radios`, écrit dans `ota_0` avec les mêmes options que le lanceur du dépôt.
 - [x] **Step 6: Relever de nouveau les deux empreintes**, avant le retour au firmware. Attendu : elles sont identiques à celles de l'étape 2. Si elles diffèrent, arrêter et le dire.
-- [ ] **Step 7: Flash 4**, le retour à la 0.6.1. Vérifier dans le journal la première image, le tactile, l'inertie, la batterie, le montage du stockage, la connexion au réseau enregistré, l'heure et l'annonce BLE. supergeoff fait une prise de voix et l'écoute.
+- [x] **Step 7: Flash 4**, le retour à la 0.6.1. Vérifier dans le journal la première image, le tactile, l'inertie, la batterie, le montage du stockage, la connexion au réseau enregistré, l'heure et l'annonce BLE. supergeoff fait une prise de voix et l'écoute.
 
 ### Task 5: Scénario de démo et page web
 
@@ -137,4 +137,4 @@ Cette tâche revient à la session principale.
 - [x] **Step 1: Écrire la section « Phase 18 » des Findings** : le tableau comparatif avec la médiane des trois fenêtres, les conditions, les écarts connus, la ligne « non mesurée » pour la consommation, ce que la comparaison ne couvre pas et une conclusion en quelques phrases.
 - [x] **Step 2: Déplacer ce plan** dans `docs/archive/`, cases cochées, puis lancer `scripts/check-private.sh`.
 - [x] **Step 3: Faire relire la branche entière** par un agent Opus, puis demander séparément l'accord pour la fusion et pour le push.
-- [ ] **Step 4: Commenter puis fermer la carte Kaneo**, après la fusion.
+- [x] **Step 4: Commenter puis fermer la carte Kaneo**, après la fusion.
