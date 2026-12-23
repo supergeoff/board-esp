@@ -12,7 +12,7 @@ use board_model::{
     badge::{
         app::BadgeApp,
         messages::{Conversation, Failure, FromPhone, Message},
-        state::Button,
+        state::{Button, Effect},
     },
     touch,
 };
@@ -77,6 +77,18 @@ impl Device {
         CLOCK_MS.set(self.now_ms);
         while self.app.step(self.now_ms).is_some() {}
         self.render();
+    }
+
+    /// One turn of a target whose frames last `ms`: the queued touch events, then the loop.
+    pub fn turn(&mut self, ms: u64, events: impl IntoIterator<Item = touch::Event>) -> Vec<Effect> {
+        self.now_ms += ms;
+        CLOCK_MS.set(self.now_ms);
+        for event in events {
+            self.app.touch(self.now_ms, event);
+        }
+        let effects = std::iter::from_fn(|| self.app.step(self.now_ms)).collect();
+        self.render();
+        effects
     }
 
     pub fn touch(&mut self, event: touch::Event) {

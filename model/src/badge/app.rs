@@ -33,8 +33,6 @@ const EDGE_PX: f32 = 3.0;
 const DRAG_PX: u16 = 8;
 /// Up to this distance, a held finger has not left its button.
 const STILL_PX: u16 = 13;
-/// A content that moved this recently, with no finger on it, is still flung.
-const FLING_MS: u64 = 40;
 
 /// A touch on a line or a button of the scene.
 enum Action {
@@ -90,24 +88,27 @@ impl Press {
     }
 }
 
-/// The last move of the scrolled content that no finger made.
+/// Whether the scrolled content moved by itself at the last turn of the loop. A turn, not a
+/// duration: a frame of the board lasts longer than any short window.
 #[derive(Default)]
 struct Motion {
     scroll: f32,
-    moved_ms: Option<u64>,
+    observed_ms: u64,
+    moving: bool,
 }
 
 impl Motion {
+    /// `step` comes several times per turn, at the same time: only the first one tells.
     fn observe(&mut self, now_ms: u64, scroll: f32, touched: bool) {
-        if !touched && scroll != self.scroll {
-            self.moved_ms = Some(now_ms);
+        if now_ms != self.observed_ms {
+            self.moving = !touched && scroll != self.scroll;
+            self.scroll = scroll;
+            self.observed_ms = now_ms;
         }
-        self.scroll = scroll;
     }
 
-    fn flung(&self, now_ms: u64) -> bool {
-        self.moved_ms
-            .is_some_and(|moved| now_ms.saturating_sub(moved) < FLING_MS)
+    fn flung(&self) -> bool {
+        self.moving
     }
 }
 
@@ -202,7 +203,7 @@ impl BadgeApp {
 
     fn follow(&mut self, now_ms: u64, event: touch::Event) {
         match event {
-            touch::Event::Press(x, y) => self.press = Some(self.pressed(now_ms, (x, y))),
+            touch::Event::Press(x, y) => self.press = Some(self.pressed((x, y))),
             touch::Event::Move(x, y) | touch::Event::Release(x, y) => {
                 if let Some(press) = self.press.as_mut() {
                     press.follow(x, y);
@@ -222,14 +223,14 @@ impl BadgeApp {
         }
     }
 
-    fn pressed(&self, now_ms: u64, at: (u16, u16)) -> Press {
+    fn pressed(&self, at: (u16, u16)) -> Press {
         Press {
             edge: self.scroll_edge(),
             scroll: self.ui.get_scroll(),
             at,
             drift: 0,
             rise: 0,
-            stopping: self.motion.flung(now_ms),
+            stopping: self.motion.flung(),
             stale: false,
             held: false,
         }

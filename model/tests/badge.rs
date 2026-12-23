@@ -241,27 +241,63 @@ fn run(device: &mut Device, ms: u64) {
     device.wait(ms % 16);
 }
 
+/// A list flung by a fast swipe, `frame_ms` per turn, still moving.
+fn flung(frame_ms: u64) -> Device {
+    let mut device = listing();
+    device.turn(frame_ms, [touch::Event::Press(233, 350)]);
+    device.turn(frame_ms, [touch::Event::Move(233, 283)]);
+    // The last move and the release come in the same turn: Slint flings nothing when they
+    // are more than 40 ms apart.
+    let last = [
+        touch::Event::Move(233, 217),
+        touch::Event::Release(233, 150),
+    ];
+    device.turn(frame_ms, last);
+    device.turn(frame_ms, []);
+    let before = device.app.scene().get_scroll();
+    device.turn(frame_ms, []);
+    assert!(device.app.scene().get_scroll() < before, "no inertia");
+    device
+}
+
+/// A finger put down for `held_ms` on a line, and what it did up to half a second later.
+fn touch_a_line(device: &mut Device, frame_ms: u64, held_ms: u64) -> Vec<Effect> {
+    let mut effects = device.turn(frame_ms, [touch::Event::Press(233, 200)]);
+    for _ in 1..held_ms / frame_ms {
+        effects.extend(device.turn(frame_ms, []));
+    }
+    effects.extend(device.turn(frame_ms, [touch::Event::Release(233, 200)]));
+    for _ in 0..500 / frame_ms {
+        effects.extend(device.turn(frame_ms, []));
+    }
+    effects
+}
+
 #[test]
 fn the_touch_that_stops_a_fling_chooses_nothing() {
-    for held_ms in [60, 150] {
-        let mut device = listing();
-        device.touch(touch::Event::Press(233, 350));
-        for y in [283, 217] {
-            run(&mut device, 25);
-            device.touch(touch::Event::Move(233, y));
-        }
-        run(&mut device, 25);
-        device.touch(touch::Event::Release(233, 150));
-        run(&mut device, 84);
-        let before = device.app.scene().get_scroll();
-        run(&mut device, 16);
-        assert!(device.app.scene().get_scroll() < before, "no inertia");
-        device.touch(touch::Event::Press(233, 200));
-        run(&mut device, held_ms);
-        device.touch(touch::Event::Release(233, 200));
-        run(&mut device, 500);
-        assert_eq!(drain(&mut device), [], "held {held_ms} ms");
+    for (frame_ms, held_ms) in [(16, 60), (16, 150), (60, 60), (60, 150)] {
+        let mut device = flung(frame_ms);
+        let effects = touch_a_line(&mut device, frame_ms, held_ms);
+        assert_eq!(effects, [], "frames of {frame_ms} ms, held {held_ms} ms");
         assert_eq!(device.app.scene().get_page(), Page::Conversations);
+    }
+}
+
+#[test]
+fn a_list_at_rest_after_a_fling_lets_a_line_be_chosen() {
+    for frame_ms in [16, 60] {
+        let mut device = flung(frame_ms);
+        let mut scroll = 0.0;
+        while scroll != device.app.scene().get_scroll() {
+            scroll = device.app.scene().get_scroll();
+            // Long enough for the end of the fling to move it, whatever the frame.
+            for _ in 0..300 / frame_ms {
+                device.turn(frame_ms, []);
+            }
+        }
+        let effects = touch_a_line(&mut device, frame_ms, 60);
+        assert_eq!(effects.len(), 1, "frames of {frame_ms} ms: {effects:?}");
+        assert_eq!(device.app.scene().get_page(), Page::Home);
     }
 }
 
