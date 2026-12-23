@@ -181,6 +181,9 @@ static void start_radios(void)
     esp_err_t wifi = radios_start_wifi(&networks);
     printf("BILAN radio ble=%s wifi=%s networks=%u\n", ble == ESP_OK ? "ok" : "error",
            wifi == ESP_OK ? "ok" : "error", (unsigned)networks);
+    // Internal memory may be too short for a DMA bounce buffer once the radios are up.
+    printf("BILAN info dma_largest=%u\n",
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
 }
 #endif
 

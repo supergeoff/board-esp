@@ -10,8 +10,8 @@ idf_component_register(
 )
 
 # display.c counts a frame in lv_display_flush_ready, which the Waveshare adapter calls when its
-# last transfer ends.
-target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=lv_display_flush_ready")
+# last transfer ends. It also catches a failed transfer in esp_lcd_panel_draw_bitmap.
+target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=lv_display_flush_ready" "-Wl,--wrap=esp_lcd_panel_draw_bitmap")
 
 # With LV_ATTRIBUTE_FAST_MEM_USE_IRAM, LVGL puts the same function in two IRAM sections, which
 # GCC reports as an error. The Waveshare example relaxes the same warning.

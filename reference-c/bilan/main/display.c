@@ -68,6 +68,21 @@ void IRAM_ATTR __wrap_lv_display_flush_ready(lv_display_t *disp)
     __real_lv_display_flush_ready(disp);
 }
 
+// Every call to esp_lcd_panel_draw_bitmap goes through here, in both configurations. The Waveshare
+// adapter only logs a failed transfer and then marks the flush ready, which would count a frame
+// that was never sent. A failure ends the run, as in the Rust program.
+esp_err_t __real_esp_lcd_panel_draw_bitmap(esp_lcd_panel_handle_t panel, int x_start, int y_start, int x_end, int y_end, const void *color_data);
+
+esp_err_t __wrap_esp_lcd_panel_draw_bitmap(esp_lcd_panel_handle_t panel, int x_start, int y_start, int x_end, int y_end, const void *color_data)
+{
+    esp_err_t err = __real_esp_lcd_panel_draw_bitmap(panel, x_start, y_start, x_end, y_end, color_data);
+    if (err != ESP_OK) {
+        printf("BILAN error transfer %s\n", esp_err_to_name(err));
+        vTaskSuspend(NULL);
+    }
+    return err;
+}
+
 void display_take(uint32_t *frames, uint64_t *render_us, uint64_t *transfer_us)
 {
     portENTER_CRITICAL(&s_mux);
@@ -91,8 +106,8 @@ static void tune_display(lv_display_t *disp)
 
 // The SPI bus cuts a transfer into pieces of this size. The PSRAM buffer is not given to the DMA
 // directly (the board package leaves psram_dma_direct off): the driver copies each piece into an
-// internal DMA buffer first, as the Rust driver does with its two 4 KiB buffers.
-#define TRANSFER_CHUNK_BYTES 8192
+// internal DMA buffer first, as the Rust driver does with its two 4 KiB buffers (the queue depth is 2, see sdkconfig.full).
+#define TRANSFER_CHUNK_BYTES 4096
 
 static esp_lcd_panel_handle_t s_panel;
 static SemaphoreHandle_t s_transfer_done;
@@ -110,11 +125,7 @@ static bool IRAM_ATTR on_transfer_done(esp_lcd_panel_io_handle_t io, esp_lcd_pan
 static void flush_whole_screen(lv_display_t *disp, const lv_area_t *area, uint8_t *pixels)
 {
     if (lv_display_flush_is_last(disp)) {
-        esp_err_t err = esp_lcd_panel_draw_bitmap(s_panel, 0, 0, PANEL_SIDE, PANEL_SIDE, pixels);
-        if (err != ESP_OK) {
-            printf("BILAN error transfer %s\n", esp_err_to_name(err));
-            vTaskSuspend(NULL); // the run ends here, as in the Rust program
-        }
+        esp_lcd_panel_draw_bitmap(s_panel, 0, 0, PANEL_SIDE, PANEL_SIDE, pixels);
         xSemaphoreTake(s_transfer_done, portMAX_DELAY);
     }
     lv_display_flush_ready(disp);

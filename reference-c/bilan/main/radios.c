@@ -17,8 +17,10 @@
 // 200 ms in units of 0.625 ms.
 #define ADV_INTERVAL_UNITS 320
 #define BLE_SYNC_TIMEOUT_MS 5000
+#define SCAN_TIMEOUT_MS 10000
 
 static SemaphoreHandle_t s_synced;
+static SemaphoreHandle_t s_scan_done;
 
 static esp_err_t fail(const char *radio, const char *step, int code)
 {
@@ -35,6 +37,11 @@ static esp_err_t fail_esp(const char *radio, const char *step, esp_err_t err)
 static void on_sync(void)
 {
     xSemaphoreGive(s_synced);
+}
+
+static void on_scan_done(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    xSemaphoreGive(s_scan_done);
 }
 
 static void host_task(void *param)
@@ -113,11 +120,26 @@ esp_err_t radios_start_wifi(uint16_t *networks)
     if ((err = esp_wifi_start()) != ESP_OK) {
         return fail_esp("wifi", "start", err);
     }
-    // The Rust program ignores a failure here too.
-    esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
-    // A blocking scan with the default configuration, as one scan_async in the Rust program.
-    if ((err = esp_wifi_scan_start(NULL, true)) != ESP_OK) {
+    // A failure is printed and the run goes on, as in the Rust program.
+    if ((err = esp_wifi_set_ps(WIFI_PS_MIN_MODEM)) != ESP_OK) {
+        fail_esp("wifi", "power save", err);
+    }
+    // One scan with the default configuration except the active scan times (10 ms minimum,
+    // 20 ms maximum, as esp-radio), ended by WIFI_EVENT_SCAN_DONE or after 10 s.
+    s_scan_done = xSemaphoreCreateBinary();
+    if (!s_scan_done) {
+        return fail("wifi", "semaphore", 0);
+    }
+    if ((err = esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_SCAN_DONE, on_scan_done, NULL)) != ESP_OK) {
+        return fail_esp("wifi", "scan handler", err);
+    }
+    const wifi_scan_config_t scan = {.scan_time.active = {.min = 10, .max = 20}};
+    if ((err = esp_wifi_scan_start(&scan, false)) != ESP_OK) {
         return fail_esp("wifi", "scan", err);
+    }
+    if (xSemaphoreTake(s_scan_done, pdMS_TO_TICKS(SCAN_TIMEOUT_MS)) != pdTRUE) {
+        esp_wifi_scan_stop();
+        return fail("wifi", "scan timeout", 0);
     }
     if ((err = esp_wifi_scan_get_ap_num(networks)) != ESP_OK) {
         return fail_esp("wifi", "scan result", err);
