@@ -295,3 +295,14 @@ fn every_untaken_message_waits_again_when_the_link_is_lost() {
         ]
     );
 }
+
+#[test]
+fn the_relay_saying_it_lost_the_phone_holds_what_was_not_taken() {
+    let mut phone = linked();
+    send(&mut phone, &[ToPhone::Replay]);
+    assert!(phone.receive(r#"{"type":"link","on":false}"#));
+    assert_eq!(phone.take(), None);
+    assert_eq!(phone.poll(0), Some(FromPhone::Link(false)));
+    assert!(phone.receive(r#"{"type":"link","on":true}"#));
+    assert_eq!(taken(&mut phone), [json!({"type": "replay"})]);
+}

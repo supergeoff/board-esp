@@ -564,3 +564,31 @@ fn a_take_survives_a_socket_lost_before_the_relay_is_linked() {
         "{sent:?}"
     );
 }
+
+#[test]
+fn a_new_loop_is_off_usb_silent_and_without_a_turn() {
+    let mut sim = Sim::new();
+    assert!(!sim.runtime.take_beep());
+    assert_eq!(sim.runtime.relay_turn(), 0);
+    sim.runtime.use_phone(true).unwrap();
+    sim.run(100);
+    assert!(!sim.runtime.scene().get_battery().contains("en charge"));
+}
+
+#[test]
+fn a_first_frame_that_finds_the_badge_asleep_is_black() {
+    let mut runtime = Runtime::new(0).unwrap();
+    let image = runtime.frame(60_000).map(<[u8]>::to_vec);
+    assert_eq!(runtime.status(), "Veille");
+    assert_eq!(image.unwrap()[..4], [0, 0, 0, 255]);
+}
+
+#[test]
+fn a_finger_beyond_the_screen_stops_at_its_last_pixel() {
+    // From 386, the last pixel is 79 away: one short of a swipe.
+    let mut sim = Sim::new();
+    sim.swipe((386.0, 233.0), (1_000.0, 233.0));
+    assert_eq!(sim.status(), "Accueil");
+    sim.swipe((385.0, 233.0), (1_000.0, 233.0));
+    assert_eq!(sim.status(), "Conversations");
+}
