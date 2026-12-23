@@ -49,7 +49,9 @@ pub enum FromPhone {
     Speaking(Turn, bool),
     Approval(Turn),
     Failed(Turn, Failure),
-    CallClosed,
+    /// The call closed. The number is the one of the last `Start` the phone had received then,
+    /// so that the end of an old call does not close a newer one.
+    CallClosed(Turn),
     PairingCode(Option<u32>),
 }
 

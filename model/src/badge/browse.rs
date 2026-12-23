@@ -75,7 +75,8 @@ impl Badge {
 
     /// The phone says the last answer again, which a button can then cut.
     fn replay(&mut self) {
-        if self.screen != Screen::Answer || !self.can_replay || self.voice.is_some() {
+        let ready = self.screen == Screen::Answer && self.can_replay && self.linked;
+        if !ready || self.voice.is_some() {
             return;
         }
         self.muted = false;
@@ -110,12 +111,18 @@ impl Badge {
 
     pub fn ask_forget(&mut self, now_ms: u64) {
         self.tick(now_ms);
+        if self.asleep {
+            return;
+        }
         self.active_ms = now_ms;
         self.forgetting = self.screen() == Screen::Settings;
     }
 
     pub fn answer_forget(&mut self, now_ms: u64, yes: bool) {
         self.tick(now_ms);
+        if self.asleep {
+            return;
+        }
         self.active_ms = now_ms;
         let asked = core::mem::take(&mut self.forgetting);
         if asked && yes {
@@ -171,7 +178,7 @@ impl Badge {
         let busy = self.usb
             || self.call_open
             // A replay is said outside any call.
-            || (self.voice.is_some() && self.linked)
+            || self.saying
             || matches!(
                 self.screen,
                 Screen::Listening | Screen::Working | Screen::Pairing
@@ -472,7 +479,7 @@ mod tests {
         assert_eq!(badge.screen(), Screen::Asleep);
 
         for end in [
-            FromPhone::CallClosed,
+            FromPhone::CallClosed(1),
             FromPhone::Link(false),
             FromPhone::Failed(1, Failure::ModelFailed),
         ] {
@@ -508,7 +515,7 @@ mod tests {
         assert_eq!(listening.screen(), Screen::Listening);
 
         let mut busy = working();
-        busy.phone(300, FromPhone::CallClosed);
+        busy.phone(300, FromPhone::CallClosed(1));
         busy.tick(100_000);
         assert_eq!(busy.screen(), Screen::Working);
 
@@ -530,7 +537,7 @@ mod tests {
     #[test]
     fn a_replay_is_not_slept_through() {
         let mut badge = answered();
-        badge.phone(400, FromPhone::CallClosed);
+        badge.phone(400, FromPhone::CallClosed(1));
         badge.phone(500, FromPhone::Speaking(1, true));
         badge.tick(100_000);
         assert_eq!(badge.screen(), Screen::Answer);
@@ -544,7 +551,7 @@ mod tests {
         let text = String::from("Une question");
         badge.phone(400, FromPhone::Understood(1, text.clone()));
         badge.phone(400, FromPhone::Messages(vec![Message { mine: true, text }]));
-        badge.phone(400, FromPhone::CallClosed);
+        badge.phone(400, FromPhone::CallClosed(1));
         badge.tick(400 + SLEEP_MS);
         assert_eq!(badge.screen(), Screen::Asleep);
         drain(&mut badge);
@@ -598,5 +605,105 @@ mod tests {
         badge.choose(1_100, 0);
         assert_eq!(drain(&mut badge), []);
         assert_eq!(badge.screen(), Screen::Conversations);
+    }
+
+    #[test]
+    fn a_late_answer_stays_on_screen() {
+        for late in [
+            answer(1),
+            FromPhone::Approval(1),
+            FromPhone::Failed(1, Failure::ModelFailed),
+        ] {
+            let mut badge = working();
+            badge.phone(300, FromPhone::CallClosed(1));
+            badge.phone(30_000, late);
+            badge.tick(30_016);
+            assert_ne!(badge.screen(), Screen::Asleep);
+            badge.tick(30_000 + SLEEP_MS);
+            assert_eq!(badge.screen(), Screen::Asleep);
+        }
+    }
+
+    #[test]
+    fn the_end_of_an_old_call_keeps_the_new_one_open() {
+        let mut badge = linked();
+        badge.button(0, Button::Pwr);
+        badge.button(1_000, Button::Boot);
+        badge.button(1_200, Button::Pwr);
+        badge.phone(1_300, FromPhone::CallClosed(1));
+        badge.level(2_000, 0.5);
+        badge.button(3_000, Button::Pwr);
+        badge.phone(20_000, answer(2));
+        badge.tick(100_000);
+        assert_eq!(badge.screen(), Screen::Answer);
+        badge.phone(100_000, FromPhone::CallClosed(2));
+        badge.tick(100_000 + SLEEP_MS);
+        assert_eq!(badge.screen(), Screen::Asleep);
+    }
+
+    #[test]
+    fn a_voice_cut_by_the_link_does_not_keep_awake() {
+        let mut badge = answered();
+        speak(&mut badge);
+        badge.phone(1_000, FromPhone::Link(false));
+        badge.phone(5_000, FromPhone::Link(true));
+        drain(&mut badge);
+        badge.tick(1_000 + SLEEP_MS - 1);
+        assert_eq!(badge.screen(), Screen::Answer);
+        badge.tick(1_000 + SLEEP_MS);
+        assert_eq!(badge.screen(), Screen::Asleep);
+        // BOOT can still cut a voice that may go on.
+        badge.button(20_000, Button::Boot);
+        badge.button(20_100, Button::Boot);
+        assert_eq!(drain(&mut badge), [phone(ToPhone::Mute(1))]);
+    }
+
+    #[test]
+    fn a_badge_that_fell_asleep_forgets_nothing() {
+        let mut badge = confirming();
+        badge.phone(1_000, FromPhone::CallClosed(1));
+        badge.answer_forget(1_050 + SLEEP_MS, true);
+        assert_eq!(drain(&mut badge), []);
+        assert_eq!(badge.screen(), Screen::Asleep);
+    }
+
+    #[test]
+    fn the_end_of_pairing_counts_for_sleep() {
+        let mut badge = linked();
+        badge.phone(0, FromPhone::PairingCode(Some(482_915)));
+        badge.phone(100_000, FromPhone::PairingCode(None));
+        badge.tick(100_000 + SLEEP_MS - 1);
+        assert_eq!(badge.screen(), Screen::Home);
+        badge.tick(100_000 + SLEEP_MS);
+        assert_eq!(badge.screen(), Screen::Asleep);
+    }
+
+    #[test]
+    fn a_link_that_was_never_there_does_not_close_the_call() {
+        let mut badge = Badge::new(0);
+        badge.button(0, Button::Pwr);
+        badge.level(50, 0.5);
+        badge.button(100, Button::Pwr);
+        badge.phone(200, FromPhone::Link(false));
+        badge.phone(300, FromPhone::Link(true));
+        badge.phone(400, answer(1));
+        badge.tick(100_000);
+        assert_eq!(badge.screen(), Screen::Answer);
+    }
+
+    #[test]
+    fn replay_needs_the_phone() {
+        let mut badge = answered();
+        badge.phone(
+            400,
+            FromPhone::Phone {
+                name: String::new(),
+                can_replay: true,
+            },
+        );
+        badge.phone(500, FromPhone::Link(false));
+        drain(&mut badge);
+        swipe(&mut badge, Gesture::Hold(1, 1));
+        assert_eq!(drain(&mut badge), []);
     }
 }

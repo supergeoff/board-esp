@@ -81,6 +81,9 @@ pub struct Badge {
     pub(super) sent: Option<Turn>,
     /// The turn whose voice is being said, so that a button can cut it.
     pub(super) voice: Option<Turn>,
+    /// The voice is heard now, as far as the badge knows: it keeps awake, unlike `voice`,
+    /// which stays after a lost link so that a button can still cut it.
+    pub(super) saying: bool,
     pub(super) linked: bool,
     opened_ms: u64,
     speech_ms: u64,
@@ -119,6 +122,7 @@ impl Badge {
             turn: None,
             sent: None,
             voice: None,
+            saying: false,
             linked: false,
             opened_ms: now_ms,
             speech_ms: now_ms,
@@ -173,18 +177,27 @@ impl Badge {
             FromPhone::Messages(list) => self.messages = list,
             FromPhone::Current { title, .. } => self.title = title,
             FromPhone::Understood(turn, heard) if self.awaits(turn) => self.heard = heard,
-            FromPhone::Answer { turn, text, cut } if self.awaits(turn) => self.answer(text, cut),
-            FromPhone::Speaking(turn, true) if self.sent == Some(turn) => self.voice = Some(turn),
+            FromPhone::Answer { turn, text, cut } if self.awaits(turn) => {
+                self.active_ms = now_ms;
+                self.answer(text, cut);
+            }
+            FromPhone::Speaking(turn, true) if self.sent == Some(turn) => {
+                self.voice = Some(turn);
+                self.saying = true;
+            }
             FromPhone::Speaking(turn, false) if self.voice == Some(turn) => {
-                self.voice = None;
+                self.drop_voice();
                 self.active_ms = now_ms;
             }
-            FromPhone::Approval(turn) if self.awaits(turn) => self.screen = Screen::Approval,
+            FromPhone::Approval(turn) if self.awaits(turn) => {
+                self.active_ms = now_ms;
+                self.screen = Screen::Approval;
+            }
             FromPhone::Failed(turn, failure) if self.turn == Some(turn) => {
                 self.failed(now_ms, failure)
             }
-            FromPhone::CallClosed => {
-                self.voice = None;
+            FromPhone::CallClosed(turn) if turn == self.last_turn => {
+                self.drop_voice();
                 self.end_call(now_ms);
             }
             FromPhone::PairingCode(code) => self.pairing(now_ms, code),
@@ -331,15 +344,20 @@ impl Badge {
         }
     }
 
+    fn drop_voice(&mut self) -> Option<Turn> {
+        self.saying = false;
+        self.voice.take()
+    }
+
     pub(super) fn cut_voice(&mut self) {
-        if let Some(turn) = self.voice.take() {
+        if let Some(turn) = self.drop_voice() {
             self.send(ToPhone::Mute(turn));
         }
     }
 
     /// Cuts the voice being said, or else mutes the awaited one ahead of time.
     fn mute(&mut self) {
-        if let Some(turn) = self.voice.take().or(self.turn) {
+        if let Some(turn) = self.drop_voice().or(self.turn) {
             self.send(ToPhone::Mute(turn));
         }
         self.sent = None;
@@ -395,11 +413,12 @@ impl Badge {
     fn link(&mut self, now_ms: u64, linked: bool) {
         let lost = self.linked && !linked;
         self.linked = linked;
-        if !linked {
-            self.end_call(now_ms);
-        }
         if !lost {
             return;
+        }
+        self.end_call(now_ms);
+        if core::mem::take(&mut self.saying) {
+            self.active_ms = now_ms;
         }
         match self.screen {
             Screen::Listening | Screen::Working | Screen::Approval => {
@@ -421,6 +440,7 @@ impl Badge {
             self.leave_browsing();
             self.screen = Screen::Pairing;
         } else if self.screen == Screen::Pairing {
+            self.active_ms = now_ms;
             self.screen = Screen::Home;
         }
     }
@@ -725,7 +745,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_voice_that_ended_is_not_cut() {
-        for end in [FromPhone::Speaking(1, false), FromPhone::CallClosed] {
+        for end in [FromPhone::Speaking(1, false), FromPhone::CallClosed(1)] {
             let mut badge = answered();
             speak(&mut badge);
             badge.phone(400, end);
