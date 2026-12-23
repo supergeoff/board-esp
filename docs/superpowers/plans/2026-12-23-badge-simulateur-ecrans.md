@@ -100,7 +100,7 @@ pub enum FromPhone {
     Speaking(Turn, bool),
     Approval(Turn),
     Failed(Turn, Failure),
-    CallClosed,
+    CallClosed(Turn),                       // dernier Start reçu ; un ancien numéro est ignoré
     PairingCode(Option<u32>),
 }
 
