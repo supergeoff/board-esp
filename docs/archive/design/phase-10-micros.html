@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Test des microphones Waveshare</title>
+  <link href="https://fonts.googleapis.com/css2?family=Figtree:wght@500..700&amp;display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    body { margin: 0; font-family: Figtree, system-ui, sans-serif; background: #fff; color: #0b0b0b; }
+    .diagram-container { width: 100%; overflow-x: auto; }
+    svg { display: block; width: 100%; min-width: 1280px; height: auto; }
+    @media print { .diagram-container { overflow-x: visible; } svg { min-width: 0; } }
+    text { fill: #0b0b0b; font-weight: 500; }
+    .heading { font-size: 40px; font-weight: 700; letter-spacing: -.02em; }
+    .eyebrow, .name { font-weight: 700; }
+    .eyebrow { font-size: 8px; letter-spacing: .18em; fill: #5c5c5c; }
+    .name { font-size: 16px; }
+    .detail, .key { font-size: 12px; fill: #5c5c5c; }
+    .node { fill: #f3f3f3; stroke: #e2e2e2; }
+    .node.focal { fill: #ececec; stroke: #0b0b0b; stroke-width: 2; }
+    .node.rest { fill: #fff; stroke: #a3a3a3; }
+    .route { fill: none; stroke-width: 2; }
+    .route.touch, .keyline.touch { stroke: #1a4fc0; }
+    .route.auto, .keyline.auto { stroke: #05713a; }
+    .route.limit, .keyline.limit { stroke: #7c4a00; }
+    .return { stroke-dasharray: 5 4; }
+    .arrow-label { font-size: 12px; font-weight: 700; letter-spacing: .06em; }
+    .arrow-label.touch { fill: #1a4fc0; }
+    .arrow-label.auto { fill: #05713a; }
+    .arrow-label.limit { fill: #7c4a00; }
+    .keyline { stroke-width: 2; }
+  </style>
+</head>
+<body>
+<main class="diagram-container">
+  <svg viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="phase-10-micros-title phase-10-micros-desc">
+    <title id="phase-10-micros-title">Test des microphones Waveshare</title>
+    <desc id="phase-10-micros-desc">L’appui tactile lance la capture simultanée de A et B avec l’ES7210 et l’ampli coupé ; si l’appui dure 5 secondes, la prise s’arrête sans reprendre, puis le relâchement déclenche dans les deux cas l’écoute de A puis de B sur le haut-parleur via l’ES8311 avant le retour au repos.</desc>
+    <defs>
+      <marker id="phase-10-micros-touch" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto"><polygon points="0,0 8,3 0,6" fill="#1a4fc0"/></marker>
+      <marker id="phase-10-micros-auto" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto"><polygon points="0,0 8,3 0,6" fill="#05713a"/></marker>
+      <marker id="phase-10-micros-limit" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto"><polygon points="0,0 8,3 0,6" fill="#7c4a00"/></marker>
+    </defs>
+    <rect width="1280" height="720" fill="#fff"/>
+    <text class="eyebrow" x="80" y="72">MACHINE À ÉTATS · TEST LOCAL</text>
+    <text class="heading" x="80" y="124">Test des microphones Waveshare</text>
+    <text class="detail" x="1200" y="124" text-anchor="end">Aucun service externe</text>
+    <line x1="80" y1="160" x2="1200" y2="160" stroke="#e2e2e2"/>
+
+    <path class="route touch" d="M 248 296 H 416" marker-end="url(#phase-10-micros-touch)"/>
+    <path class="route touch" d="M 648 280 H 820" marker-end="url(#phase-10-micros-touch)"/>
+    <path class="route limit" d="M 532 344 V 456" marker-end="url(#phase-10-micros-limit)"/>
+    <path class="route touch" d="M 648 504 H 752 Q 760 504 760 496 V 320 Q 760 312 768 312 H 820" marker-end="url(#phase-10-micros-touch)"/>
+    <path class="route auto" d="M 964 296 H 1060" marker-end="url(#phase-10-micros-auto)"/>
+    <path class="route auto return" d="M 1130 344 V 596 Q 1130 604 1122 604 H 172 Q 164 604 164 596 V 344" marker-end="url(#phase-10-micros-auto)"/>
+
+    <g><rect x="304" y="272" width="56" height="16" fill="#fff"/><text class="arrow-label touch" x="332" y="284" text-anchor="middle">APPUI</text></g>
+    <g><rect x="672" y="256" width="124" height="16" fill="#fff"/><text class="arrow-label touch" x="734" y="268" text-anchor="middle">RELÂCHEMENT</text></g>
+    <g><rect x="540" y="392" width="60" height="16" fill="#fff"/><text class="arrow-label limit" x="542" y="404">LIMITE</text></g>
+    <g><rect x="768" y="400" width="124" height="16" fill="#fff"/><text class="arrow-label touch" x="770" y="412">RELÂCHEMENT</text></g>
+    <g><rect x="988" y="272" width="48" height="16" fill="#fff"/><text class="arrow-label auto" x="1012" y="284" text-anchor="middle">FIN</text></g>
+    <g><rect x="624" y="580" width="48" height="16" fill="#fff"/><text class="arrow-label auto" x="648" y="592" text-anchor="middle">FIN</text></g>
+
+    <g>
+      <rect class="node rest" x="80" y="248" width="168" height="96" rx="10"/>
+      <text class="name" x="100" y="290">Repos</text>
+      <text class="detail" x="100" y="312">Tactile en attente</text>
+    </g>
+    <g>
+      <rect class="node focal" x="416" y="248" width="232" height="96" rx="10"/>
+      <text class="name" x="436" y="290">Capture ES7210</text>
+      <text class="detail" x="436" y="312">A+B simultanées · ampli coupé</text>
+    </g>
+    <g>
+      <rect class="node" x="416" y="456" width="232" height="96" rx="10"/>
+      <text class="name" x="436" y="498">Attente après 5 s</text>
+      <text class="detail" x="436" y="520">Capture arrêtée · ampli coupé</text>
+    </g>
+    <g>
+      <rect class="node" x="820" y="248" width="144" height="96" rx="10"/>
+      <text class="name" x="840" y="290">Écoute A</text>
+      <text class="detail" x="840" y="312">Haut-parleur ES8311</text>
+    </g>
+    <g>
+      <rect class="node" x="1060" y="248" width="140" height="96" rx="10"/>
+      <text class="name" x="1078" y="290">Écoute B</text>
+      <text class="detail" x="1078" y="312">Haut-parleur ES8311</text>
+    </g>
+
+    <g aria-label="Légende">
+      <line x1="80" y1="660" x2="1200" y2="660" stroke="#e2e2e2"/>
+      <line class="keyline touch" x1="80" y1="688" x2="104" y2="688"/><text class="key" x="116" y="692">Geste tactile</text>
+      <line class="keyline auto" x1="264" y1="688" x2="288" y2="688"/><text class="key" x="300" y="692">Fin d’écoute</text>
+      <line class="keyline limit" x1="448" y1="688" x2="472" y2="688"/><text class="key" x="484" y="692">Limite de durée</text>
+    </g>
+  </svg>
+</main>
+</body>
+</html>

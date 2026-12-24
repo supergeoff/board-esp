@@ -45,3 +45,6 @@ board-web/www/pkg/
 
 # Copie de ui/stack-ui/ faite par scripts/web.sh
 board-web/www/stack-ui/
+
+# Mesures, firmwares de test et sauvegardes de la carte, propres à une machine
+.local/
