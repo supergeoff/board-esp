@@ -8,3 +8,5 @@
 - Le dépôt se clone en dépôt Git normal dans le dossier des dépôts de chaque machine (`~/Developer/board-esp` sur le Mac). GitHub est la copie de référence.
 - Les worktrees vont dans `~/.cache/worktrees/board-esp/`, jamais dans le dossier des dépôts, et sont supprimés après la fusion.
 - `.local/`, ignoré par Git, garde les mesures, firmwares de test et sauvegardes de la carte, qui ne sont jamais publiés.
+- L'application Android du badge vit dans le dépôt `supergeoff/relais-app`, cloné à côté de celui-ci (`~/Developer/relais-app` sur le Mac). Son script `scripts/apk.sh` compile l'APK sur la devbox et le rapporte sur le Mac. La carte se flashe depuis le Mac.
+- Un changement des échanges Bluetooth se fait dans les deux dépôts à la fois, avec un commit dans chacun.
