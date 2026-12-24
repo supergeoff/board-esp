@@ -273,7 +273,10 @@ async fn main(spawner: Spawner) -> ! {
             ota::keep_watchdog(Rtc::new(peripherals.RTC_TIMER).rwdt);
             // BLE comes first: its controller must exist before the Wi-Fi controller, as in the
             // esp-hal coex example. Its tasks run in this executor (priority 0), next to Slint.
-            ble::start(spawner, peripherals.BT);
+            // The esp32sim emulator hangs here, so its build skips it.
+            if !cfg!(feature = "sim") {
+                ble::start(spawner, peripherals.BT);
+            }
             // Network tasks run in this executor (priority 0), next to Slint.
             net::start(spawner, peripherals.WIFI, peripherals.FLASH);
             // Saves a changed volume. It starts once the control task has restored the saved one.

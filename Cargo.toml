@@ -19,6 +19,8 @@ required-features = ["bilan"]
 # Measurement program of phase 18, `src/bin/bilan.rs`. `bilan-radios` also starts the BLE and the Wi-Fi.
 bilan = []
 bilan-radios = ["bilan"]
+# Build for the esp32sim emulator, which hangs in the Bluetooth start. See scripts/esp32sim.sh.
+sim = []
 nlms = ["dep:libm", "board-model/nlms"]
 # Test build for the rollback: it panics before its self-test. Never enabled in `main`.
 ota-broken = []

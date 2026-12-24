@@ -1,0 +1,4 @@
+# Émulateur esp32sim : dépendance de développement, récupérée par scripts/esp32sim.sh et jamais
+# copiée dans ce dépôt. Pour passer à une autre version, changer seulement la ligne rev.
+url=https://github.com/mikroverk/esp32sim
+rev=df873fe5de8746952d4bb556fe1c7d1fa2d6b2dc

@@ -79,7 +79,7 @@ La page indique que le réseau, la mise à jour et le BLE sont simulés. Elle n'
 
 **Version.** Le firmware passe en 0.6.1. La table de partitions ne change pas, et aucune release n'est prévue pour cette phase.
 
-**Hors de cette phase.** Sont exclus la publication en ligne, le Bluetooth ou le Wi-Fi réels depuis la page, esp32sim dans le dépôt ou en intégration continue, le déplacement du firmware, le changement de nom du composant `Phase3` et toute nouvelle fonction de la carte.
+**Hors de cette phase.** Sont exclus la publication en ligne, le Bluetooth ou le Wi-Fi réels depuis la page, esp32sim dans le dépôt ou en intégration continue, le déplacement du firmware, le changement de nom du composant `Phase3` et toute nouvelle fonction de la carte. Le 24 décembre 2026, supergeoff a voulu esp32sim comme dépendance de développement du dépôt, sans copie de son code et sans ajout à l'intégration continue.
 
 ## Laissé au constructeur
 
