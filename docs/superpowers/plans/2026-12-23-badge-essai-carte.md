@@ -77,7 +77,7 @@ Une notification de voix fait 166 octets : 50 par seconde, soit 8,3 Ko/s, sous l
 | `model/src/essai.rs` (feature `essai`) | `WakeRecord`, `Command` et `Ring` des relevés. |
 | `src/bin/essai.rs` | Démarrage, ordre des tâches, décision de dormir. |
 | `src/bin/essai/{link,voice,sleep}.rs` | Bluetooth et association ; micro et blocs ; veille et mémoire RTC. |
-| Application `badge-essai`, dépôt local de la machine de développement | `Protocol.kt`, `Adpcm.kt`, `Records.kt` (calculs, sans Android), `LinkService.kt`, `MainActivity.kt`. |
+| Application RELAIS, dépôt GitHub `supergeoff/relais-app` | `Protocol.kt`, `Adpcm.kt`, `Records.kt` (calculs, sans Android), `LinkService.kt`, `LinkState.kt`, `Ui.kt`, `MainActivity.kt`. |
 
 Le firmware part d'un worktree `~/dev/board-esp-essai`, branche `essai-carte` depuis `main`. Les agents lisent le design et ce plan par leur chemin dans la branche `badge-simulateur`, où ce plan est commité.
 
@@ -125,7 +125,7 @@ Le firmware part d'un worktree `~/dev/board-esp-essai`, branche `essai-carte` de
 
 ### Task 4: Application Android
 
-**Files:** projet `badge-essai` sur la machine de développement, paquet `top.supergeoff.badgeessai`. Reprendre la structure Gradle de dictee-app, sans Compose ni dépendance Google.
+**Files:** dépôt `relais-app` (`~/projects/relais-app` sur la machine de développement), paquet `top.supergeoff.badgeessai`. Reprendre la structure Gradle de dictee-app, sans Compose ni dépendance Google.
 
 **Interfaces, Consumes:** le tableau des échanges et `essai-vectors.txt`.
 
