@@ -254,7 +254,7 @@ Cet essai précède la construction de l'application, car il porte le plus gros 
 | --- | --- | --- |
 | Le téléphone verrouillé rejoint le badge au réveil. | Réveils répétés, téléphone en poche, avec mesure du délai. | Garder le badge en veille légère avec une liaison ouverte, et mesurer son autonomie. |
 | Le Bluetooth transporte la voix en direct. | Une minute de voix compressée, avec mesure du débit et des pertes. | Passer au codec Opus, plus lourd mais plus compact. |
-| L'autonomie est acceptable. | Suivi du pourcentage de batterie sur une journée, sans multimètre. | Raccourcir le temps pendant lequel l'appel et le badge restent actifs après une réponse. |
+| L'autonomie est acceptable. | Reportée au produit terminé : suivi du pourcentage de batterie en usage normal, sans multimètre. | Raccourcir le temps pendant lequel l'appel et le badge restent actifs après une réponse. |
 
 supergeoff juge les délais et l'autonomie mesurés. Aucun seuil n'est fixé avant la mesure.
 

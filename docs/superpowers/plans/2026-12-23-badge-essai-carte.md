@@ -148,7 +148,9 @@ Réservée à l'agent principal, avec supergeoff.
 - [ ] **Step 5:** « Essai : 10 réveils », téléphone verrouillé. Si `adb` est disponible, une seconde série avec Doze forcé, puis retour à l'état normal du téléphone.
 - [ ] **Step 6:** continuer si aucune session n'a perdu plus de 1 % de ses blocs et si au moins neuf réveils sur dix aboutissent. Sinon, chercher la cause avant la campagne. Chaque nouveau flash redemande un accord.
 
-### Task 6: Une journée et une nuit
+### Task 6: Une journée et une nuit (abandonnée)
+
+supergeoff a refusé cet essai le 24 décembre 2026 : l'application et le firmware ne sont pas finis. L'autonomie se mesurera pendant l'usage normal du produit terminé.
 
 - [ ] **Step 1:** batterie chargée, USB débranché, « Commencer » puis PWR. Le badge fait 48 sessions en 16 heures, puis 5 réveils espacés de deux heures pendant la nuit.
 - [ ] **Step 2:** le lendemain, « Partager le relevé ». L'agent calcule, avec un script :
