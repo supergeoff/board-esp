@@ -35,7 +35,7 @@ Prérequis : Git, Rust 1.100.1 pour l'émulateur, la chaîne Rust Xtensa d'espup
 scripts/esp32sim.sh --tft-png ecran.png
 ```
 
-La commande émule 10 secondes, ce qui prend environ dix fois plus de temps, puis écrit l'image de la dalle dans `ecran.png`. Les options suivantes sont transmises à l'émulateur, par exemple `--max-seconds 20` ou un fichier de touchers avec `--script`. L'option `--build` s'arrête avant l'émulation. Les ROM de démarrage de la puce sont téléchargées depuis [espressif/esp-rom-elfs](https://github.com/espressif/esp-rom-elfs) (licence Apache-2.0), et elles ne sont pas dans ce dépôt.
+La commande émule 10 secondes, ce qui a pris environ 40 secondes sur un Mac, puis écrit l'image de la dalle dans `ecran.png`. Les options suivantes sont transmises à l'émulateur, par exemple `--max-seconds 20` ou un fichier de touchers avec `--script`. L'option `--build` s'arrête avant l'émulation. Les ROM de démarrage de la puce sont téléchargées depuis [espressif/esp-rom-elfs](https://github.com/espressif/esp-rom-elfs) (licence Apache-2.0), et elles ne sont pas dans ce dépôt.
 
 Le firmware est compilé avec la feature `sim`, qui saute le démarrage du Bluetooth parce qu'il bloque dans l'émulateur. Le Bluetooth est donc absent et l'écran garde la ligne « BLE : démarrage ». Le son n'est pas émulé, si bien que l'écran affiche « Micros indisponibles ». Le réveil de veille n'a pas été essayé.
 
